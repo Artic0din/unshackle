@@ -1724,6 +1724,7 @@ def serialize_title(title: Title_T) -> Dict[str, Any]:
     availability = availability_metadata(_data.get("availability")) if isinstance(_data, dict) else None
     date = _data.get("date") if isinstance(_data, dict) else None
     cover_url = _data.get("cover_url") if isinstance(_data, dict) else None
+    series_cover_url = _data.get("series_cover_url") if isinstance(_data, dict) else None
 
     is_episode = isinstance(title, Episode)
     is_song = isinstance(title, Song)
@@ -1764,6 +1765,8 @@ def serialize_title(title: Title_T) -> Dict[str, Any]:
             result["daily"] = title.daily
         if title.sport:
             result["sport"] = True
+        if isinstance(series_cover_url, str) and series_cover_url:
+            result["series_cover_url"] = series_cover_url
     if is_song:
         for field in SONG_FIELDS:
             result[field] = getattr(title, field, None)

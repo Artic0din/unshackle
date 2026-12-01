@@ -641,6 +641,9 @@ async def search(request: web.Request) -> web.Response:
                       url:
                         type: string
                         description: URL to the title page
+                      image:
+                        type: string
+                        description: Optional URL to artwork or a poster image for the search result
                 count:
                   type: integer
                   description: Number of results returned

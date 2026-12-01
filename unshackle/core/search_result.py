@@ -9,6 +9,7 @@ class SearchResult:
         description: Optional[str] = None,
         label: Optional[str] = None,
         url: Optional[str] = None,
+        image: Optional[str] = None,
     ) -> None:
         """
         A search result for any title type a service can give.
@@ -22,6 +23,7 @@ class SearchResult:
                 title as an informative label or tag, for example "unavailable", the
                 title's price tag, or the region.
             url: A hyperlink to the search result or title's page.
+            image: An optional URL to artwork or a poster image for the search result.
         """
         if not isinstance(id_, (str, int)):
             raise TypeError(f"Expected id_ to be a {str} or {int}, not {type(id_)}")
@@ -33,22 +35,28 @@ class SearchResult:
             raise TypeError(f"Expected label to be a {str}, not {type(label)}")
         if not isinstance(url, (str, type(None))):
             raise TypeError(f"Expected url to be a {str}, not {type(url)}")
+        if not isinstance(image, (str, type(None))):
+            raise TypeError(f"Expected image to be a {str}, not {type(image)}")
 
         self.id = id_
         self.title = title
         self.description = description
         self.label = label
         self.url = url
+        self.image = image
 
     def to_dict(self) -> dict[str, Union[str, int, None]]:
         """The result as the REST API returns it."""
-        return {
+        result: dict[str, Union[str, int, None]] = {
             "id": self.id,
             "title": self.title,
             "description": self.description,
             "label": self.label,
             "url": self.url,
         }
+        if self.image:
+            result["image"] = self.image
+        return result
 
 
 __all__ = ("SearchResult",)

@@ -626,6 +626,9 @@ def apply_title_fields(title: Title_T, info: Dict[str, Any]) -> None:
             setattr(title, key, info[key])
 
     extra = {k: info[k] for k in ("date", "cover_url") if info.get(k) is not None}
+    series_cover_url = info.get("series_cover_url")
+    if isinstance(title, Episode) and isinstance(series_cover_url, str) and series_cover_url:
+        extra["series_cover_url"] = series_cover_url
     availability = availability_metadata(info.get("availability"))
     if availability is not None:
         extra["availability"] = availability
@@ -1250,8 +1253,14 @@ class RemoteService:
                 self.client.tunnel.stop()
         self.save_returned_cache(response.get("cache") or {}, profile)
         for result in response.get("results") or []:
+            image = result.get("image")
             yield SearchResult(
-                result["id"], result["title"], result.get("description"), result.get("label"), result.get("url")
+                result["id"],
+                result["title"],
+                result.get("description"),
+                result.get("label"),
+                result.get("url"),
+                image=image if isinstance(image, str) else None,
             )
 
     def client_login(self, profile: Optional[str]) -> Dict[str, Any]:

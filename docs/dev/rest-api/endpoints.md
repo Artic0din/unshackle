@@ -174,12 +174,16 @@ For a service with `anonymous_search`, the server does not log in and ignores `c
           "title": "Planet Earth",
           "description": "A nature documentary series.",
           "label": "Available",
-          "url": "https://example.com/title/12345"
+          "url": "https://example.com/title/12345",
+          "image": "https://example.com/poster.jpg"
         }
       ],
       "count": 1
     }
     ```
+
+Each result carries `id`, `title`, `description`, `label`, and `url`.
+When the service sets `image` on a `SearchResult`, the result also includes `image` (a poster or artwork URL); results without `image` omit the key.
 
 | Status | Error code | Meaning |
 | --- | --- | --- |
@@ -289,6 +293,7 @@ These keys are sent only when the title carries them, so a title without them se
 | `absolute` | integer | episode | Absolute episode number across all seasons. |
 | `daily` | boolean | episode | The episode is daily/date-based. Set from the title, or from the service's `DAILY` class attribute. |
 | `sport` | boolean | episode | The episode is a sports event, so it uses the `sports` output template when one is set. Sent only when true. |
+| `series_cover_url` | string | episode | Optional series-level poster or artwork URL read from `title.data["series_cover_url"]`, forwarded through remote services. |
 | `anime` | boolean | episode, movie | The title is anime, so metadata lookups prefer AniList. Set from the title, or from the service's `ANIME` class attribute. |
 
 !!! info "`part` on a split episode"

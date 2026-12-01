@@ -348,6 +348,16 @@ Only these allowlisted fields reach the REST API as `availability`, including
 through remote title reconstruction. The CLI's `--list-titles` does not display
 them, and nothing in core reads them to select or authorize downloads.
 
+### Optional artwork metadata
+
+A service may set `title.data["cover_url"]` to a poster or thumbnail URL for
+that title (for example a movie poster or episode still).
+On an `Episode`, it may also set `title.data["series_cover_url"]` to a
+non-empty URL string for the show's series-level poster.
+`series_cover_url` is sent on `POST /api/list-titles` only for episodes that
+set it (and forwarded through remote title reconstruction); episodes without it
+and non-episode titles omit the key.
+
 Common constructor fields:
 
 === "Movie"
@@ -669,8 +679,14 @@ def search(self) -> Generator[SearchResult, None, None]:
                                params={"q": self.title}).json()
     for r in results["entries"]:
         yield SearchResult(id_=r["id"], title=r["title"],
-                           description=r.get("description"), url=r.get("url"))
+                           description=r.get("description"), url=r.get("url"),
+                           image=r.get("image"))
 ```
+
+`image` is optional: pass a poster or artwork URL string when the search response
+includes one.
+`POST /api/search` returns `"image"` only when set, so services that leave it
+unset serialize identically to before.
 
 ---
 
