@@ -1532,7 +1532,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Optional availability metadata">
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#optional-artwork-metadata" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Optional artwork metadata
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Optional artwork metadata">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -2295,7 +2306,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Optional availability metadata">
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#optional-artwork-metadata" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Optional artwork metadata
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Optional artwork metadata">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -2808,6 +2830,14 @@ return at least one title. If you return none, unshackle treats the ID as invali
 <p>Only these allowlisted fields reach the REST API as <code>availability</code>, including
 through remote title reconstruction. The CLI's <code>--list-titles</code> does not display
 them, and nothing in core reads them to select or authorize downloads.</p>
+<h3 id="optional-artwork-metadata">Optional artwork metadata<a class="headerlink" href="#optional-artwork-metadata" title="Permanent link">&para;</a></h3>
+<p>A service may set <code>title.data["cover_url"]</code> to a poster or thumbnail URL for
+that title (for example a movie poster or episode still).
+On an <code>Episode</code>, it may also set <code>title.data["series_cover_url"]</code> to a
+non-empty URL string for the show's series-level poster.
+<code>series_cover_url</code> is sent on <code>POST /api/list-titles</code> only for episodes that
+set it (and forwarded through remote title reconstruction); episodes without it
+and non-episode titles omit the key.</p>
 <p>Common constructor fields:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="1:3"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><input id="__tabbed_1_3" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">Movie</label><label for="__tabbed_1_2">Episode</label><label for="__tabbed_1_3">Song</label></div>
 <div class="tabbed-content">
@@ -3131,8 +3161,13 @@ or a region from <code>authenticate()</code> fails or gives results for the wron
 </span><span id="__span-20-3"><a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a>                               <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"q"</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">title</span><span class="p">})</span><span class="o">.</span><span class="n">json</span><span class="p">()</span>
 </span><span id="__span-20-4"><a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a>    <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">results</span><span class="p">[</span><span class="s2">"entries"</span><span class="p">]:</span>
 </span><span id="__span-20-5"><a id="__codelineno-20-5" name="__codelineno-20-5" href="#__codelineno-20-5"></a>        <span class="k">yield</span> <span class="n">SearchResult</span><span class="p">(</span><span class="n">id_</span><span class="o">=</span><span class="n">r</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span> <span class="n">title</span><span class="o">=</span><span class="n">r</span><span class="p">[</span><span class="s2">"title"</span><span class="p">],</span>
-</span><span id="__span-20-6"><a id="__codelineno-20-6" name="__codelineno-20-6" href="#__codelineno-20-6"></a>                           <span class="n">description</span><span class="o">=</span><span class="n">r</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"description"</span><span class="p">),</span> <span class="n">url</span><span class="o">=</span><span class="n">r</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"url"</span><span class="p">))</span>
+</span><span id="__span-20-6"><a id="__codelineno-20-6" name="__codelineno-20-6" href="#__codelineno-20-6"></a>                           <span class="n">description</span><span class="o">=</span><span class="n">r</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"description"</span><span class="p">),</span> <span class="n">url</span><span class="o">=</span><span class="n">r</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"url"</span><span class="p">),</span>
+</span><span id="__span-20-7"><a id="__codelineno-20-7" name="__codelineno-20-7" href="#__codelineno-20-7"></a>                           <span class="n">image</span><span class="o">=</span><span class="n">r</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"image"</span><span class="p">))</span>
 </span></code></pre></div>
+<p><code>image</code> is optional: pass a poster or artwork URL string when the search response
+includes one.
+<code>POST /api/search</code> returns <code>"image"</code> only when set, so services that leave it
+unset serialize identically to before.</p>
 <hr />
 <h2 id="minimal-service-skeleton">Minimal service skeleton<a class="headerlink" href="#minimal-service-skeleton" title="Permanent link">&para;</a></h2>
 <p>A complete, minimal single-manifest service. Save as
