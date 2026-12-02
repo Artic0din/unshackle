@@ -24,6 +24,7 @@ from subtitle_filter import Subtitles
 from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.session import AnySession
+from unshackle.core.tracks.subtitle_template import render_track_name
 from unshackle.core.tracks.track import Track
 from unshackle.core.utilities import PYMP4_LOCK, try_ensure_utf8, with_script
 from unshackle.core.utils.subprocess import log_tool_run
@@ -247,7 +248,9 @@ class Subtitle(Track):
         return "forced" if self.forced else "sdh" if (self.sdh or self.cc) else "normal"
 
     def get_track_name(self) -> Optional[str]:
-        """Return the base Track Name."""
+        """Return the base Track Name, or the `subtitle.track_name_template` name when one is set."""
+        if template := config.subtitle.get("track_name_template"):
+            return render_track_name(template, self) or None
         track_name = super().get_track_name() or ""
         flag = self.cc and "CC" or self.sdh and "SDH" or self.forced and "Forced"
         if flag:

@@ -92,6 +92,8 @@ Subtitle selection happens through `dl` flags. The most important is language se
 | `-ns`, `--no-subs` | Do not download subtitle tracks at all. |
 | `--sub-format` | Output subtitle format / conversion target (see [conversion](#converting-subtitle-formats)). |
 | `--sub-font` | Font for subtitles converted to ASS; implies `--sub-format ass` (see [custom font and style](#custom-font-and-style)). |
+| `--sub-track-name-template` | Name muxed subtitle tracks from a template (see [name templates](#name-templates)). |
+| `--sub-file-name-template` | Name sidecar and `--no-mux` subtitle files from a template (see [name templates](#name-templates)). |
 | `--skip-subtitle-errors` | Skip a subtitle that fails to download instead of aborting the whole title. |
 
 ### Choosing languages
@@ -413,6 +415,38 @@ The pattern is `{base}.{language}[.forced][.sdh].{extension}`. The
 [`sidecar_format`](#subtitle-configuration) config key sets the sidecar file format. Use
 a format name like `srt` or `vtt`, or `original` to keep each subtitle in its downloaded
 format.
+
+### Name templates
+
+Two templates rename subtitles when you set them.
+Unset, unshackle keeps the names above.
+
+```yaml title="unshackle.yaml"
+subtitle:
+  track_name_template: "{name} [{variant}]"   # English [Full], English [SDH], English [Forced]
+  file_name_template: "{base}.{tag}{flag}"    # Show.S01E01.1080p.WEB.EN.sdh.srt
+```
+
+`track_name_template` names muxed subtitle tracks.
+`file_name_template` names sidecar files and `--no-mux` subtitle files, without the extension, which unshackle adds.
+`--sub-track-name-template` and `--sub-file-name-template` override them for one download, and an empty value turns one off.
+
+| Variable | Track | File | Value for an `en-US` SDH subtitle |
+|---|---|---|---|
+| `{name}` | yes | yes | `English (United States)` |
+| `{native}` | yes | | The name in the language itself, such as `español` |
+| `{tag}` | yes | yes | `EN-US` |
+| `{code}` / `{CODE}` | yes | yes | `en` / `EN` |
+| `{region}` | yes | yes | `US`, or empty without a region |
+| `{variant}` | yes | yes | `Full`, `SDH`, `CC` or `Forced` |
+| `{base}` | | yes | The output file name without its extension |
+| `{flag}` | | yes | empty, `.sdh`, `.cc` or `.forced` |
+| `{bracket}` | | yes | empty, `[SDH]`, `[CC]` or `[Forced]` |
+
+unshackle refuses a template with any other variable, a format spec or conversion such as `{name:>5}` or `{name!r}`, or attribute or index access such as `{name.upper}`.
+A template cannot contain a control character such as a tab, newline or NUL byte.
+A file name template also cannot contain `/`, `\`, `:` or `..`, or give an empty name, and unshackle drops `/`, `\`, `:` and control characters from the values it fills in.
+When two subtitles of one download get the same file name, the later ones get `.2`, `.3` and so on before the extension.
 
 ## Custom font and style
 

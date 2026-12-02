@@ -52,6 +52,7 @@ from unshackle.core.titles.availability import availability_metadata
 from unshackle.core.titles.music import MUSIC_DATA_KEYS, SONG_FIELDS, song_metadata
 from unshackle.core.titles.title import rename
 from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
+from unshackle.core.tracks.subtitle_template import TemplateError, check_file_name_template, check_track_name_template
 from unshackle.core.tunnel import (
     HEARTBEAT,
     MAX_MESSAGE,
@@ -101,6 +102,8 @@ DEFAULT_DOWNLOAD_PARAMS = {
     "exact_lang": False,
     "sub_format": None,
     "sub_font": None,
+    "subtitle_track_name_template": None,
+    "subtitle_file_name_template": None,
     "video_only": False,
     "audio_only": False,
     "subs_only": False,
@@ -155,14 +158,20 @@ DEFAULT_DOWNLOAD_PARAMS = {
 }
 
 API_SHAPED_DL_PARAMS = frozenset({"slow", "wanted"})
+# "" in one of these turns the config template off, as on the CLI, so it is kept rather than read as unset.
+SUBTITLE_TEMPLATE_PARAMS = {
+    "subtitle_track_name_template": check_track_name_template,
+    "subtitle_file_name_template": check_file_name_template,
+}
 
 
 def cast_dl_params(cli: click.Command, params: Dict[str, Any]) -> Dict[str, Any]:
     """Cast each ``DEFAULT_DOWNLOAD_PARAMS`` parameter in ``params`` by its dl click type, under its dl option name.
 
     A missing, ``None`` or empty-string parameter, and an empty ``range``, take the API default, so
-    ``output_dir: ""`` is not the working directory. An ``API_SHAPED_DL_PARAMS`` value stays as sent. A parameter
-    outside ``DEFAULT_DOWNLOAD_PARAMS`` never reaches dl, so a new CLI option is closed to API clients by default.
+    ``output_dir: ""`` is not the working directory; a ``SUBTITLE_TEMPLATE_PARAMS`` ``""`` stays ``""``. An
+    ``API_SHAPED_DL_PARAMS`` value stays as sent. A parameter outside ``DEFAULT_DOWNLOAD_PARAMS`` never reaches dl,
+    so a new CLI option is closed to API clients by default.
     Raises ``click.BadParameter``.
     """
     from unshackle.commands.dl import DL_OPTION_ALIASES
@@ -171,7 +180,7 @@ def cast_dl_params(cli: click.Command, params: Dict[str, Any]) -> Dict[str, Any]
     to_cast: Dict[str, Any] = {}
     for key, default in DEFAULT_DOWNLOAD_PARAMS.items():
         value = params.get(key)
-        if value is None or value == "" or (key == "range" and value == []):
+        if value is None or (value == "" and key not in SUBTITLE_TEMPLATE_PARAMS) or (key == "range" and value == []):
             value = default
         (kept if value is None or key in API_SHAPED_DL_PARAMS else to_cast)[DL_OPTION_ALIASES.get(key, key)] = value
     try:
@@ -2456,6 +2465,17 @@ def validate_download_parameters(data: Dict[str, Any]) -> Optional[str]:
         value = data.get(key)
         if value is not None and (not isinstance(value, list) or not all(isinstance(v, str) for v in value)):
             return f"{key} must be an array of language strings"
+
+    for key, check in SUBTITLE_TEMPLATE_PARAMS.items():
+        template = data.get(key)
+        if template is None:
+            continue
+        if not isinstance(template, str):
+            return f"{key} must be a string"
+        try:
+            check(template)
+        except TemplateError as e:
+            return f"Invalid {key}: {e}"
 
     from unshackle.commands.dl import dl, subtitle_look
 

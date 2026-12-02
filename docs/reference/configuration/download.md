@@ -194,6 +194,8 @@ in or writes them as sidecar files. See [Subtitles](../../guide/subtitles.md) fo
 | `conversion_method` | str | `"auto"` | Subtitle conversion backend. |
 | `output_mode` | str | `"mux"` | `mux` embeds subtitles in the MKV; `sidecar` writes separate files; `both` writes sidecars and still muxes. |
 | `sidecar_format` | str | `"srt"` | Format for sidecar files when `output_mode` is `sidecar` or `both`. |
+| `track_name_template` | str | *(unset)* | Name for muxed subtitle tracks, such as `{name} [{variant}]`. Unset keeps the default names. See [name templates](../../guide/subtitles.md#name-templates). |
+| `file_name_template` | str | *(unset)* | Name for sidecar and `--no-mux` subtitle files without the extension, such as `{base}.{tag}{flag}`. Unset keeps `{base}.{language}[.forced][.sdh]`. |
 | `type_priority` | list | *(unset)* | Ordered ranking of subtitle types (`forced`, `normal`, `sdh`; CC counts as SDH). Types you leave out fall to the end. |
 | `group_by` | str | `"type"` | Which key groups the subtitle tracks. `type` puts all forced tracks together, then all normal, then all SDH. `language` keeps each language next to its own variants. |
 | `language_priority` | list | *(unset)* | Languages to sort to the top, in the order you give. The rest keep the default order: original language first, then alphabetical. Nothing is removed. |

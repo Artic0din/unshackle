@@ -1050,6 +1050,12 @@ async def download(request: web.Request) -> web.Response:
               sub_font:
                 type: string
                 description: Font for subtitles converted to ASS, implies sub_format ASS (default - None)
+              subtitle_track_name_template:
+                type: string
+                description: Template for muxed subtitle track names, such as "{name} [{variant}]" (default - None)
+              subtitle_file_name_template:
+                type: string
+                description: Template for sidecar and no-mux subtitle file names without the extension, such as "{base}.{tag}{flag}" (default - None)
               video_only:
                 type: boolean
                 description: Only download video tracks (default - false)

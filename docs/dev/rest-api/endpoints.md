@@ -467,6 +467,8 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
 | `exact_lang` | boolean | `false` | A language tag without a region never falls back to another variant. A tag with a region is always exact. |
 | `sub_format` | string | `null` | Output subtitle format. |
 | `sub_font` | string | `null` | Font for subtitles converted to ASS; implies `sub_format` ASS. With another `sub_format` the request returns `400`. |
+| `subtitle_track_name_template` | string | `null` | Template for muxed subtitle track names, as `--sub-track-name-template`. `""` turns off `subtitle.track_name_template`. A non-string or invalid template returns `400`. |
+| `subtitle_file_name_template` | string | `null` | Template for sidecar and no-mux subtitle file names, as `--sub-file-name-template`. `""` turns off `subtitle.file_name_template`. A non-string or invalid template returns `400`. |
 | `video_only` / `audio_only` / `subs_only` / `chapters_only` | boolean | `false` | Track-type restriction (at most one). |
 | `no_subs` / `no_audio` / `no_chapters` / `no_video` / `no_attachments` | boolean | `false` | Skip a track type. |
 | `skip_subtitle_errors` | boolean | `false` | Skip a subtitle that fails to download and keep the other tracks. |

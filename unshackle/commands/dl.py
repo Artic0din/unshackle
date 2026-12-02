@@ -104,6 +104,12 @@ from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.dv_fixup import apply_dv_fixup
 from unshackle.core.tracks.hybrid import Hybrid
 from unshackle.core.tracks.subtitle_convert import PYCAPTION_WRITERS, SUBSTATION, build_ass_style
+from unshackle.core.tracks.subtitle_template import (
+    TemplateError,
+    check_file_name_template,
+    check_track_name_template,
+    render_file_stem,
+)
 from unshackle.core.tracks.track import (
     Track,
     assert_fragments_decrypted,
@@ -617,6 +623,53 @@ def track_file_suffix(track: Any) -> str:
     return ""
 
 
+def track_file_stem(track: Any, base: str) -> str:
+    """The name of a track file saved on its own, without its extension."""
+    if isinstance(track, Subtitle) and (template := config.subtitle.get("file_name_template")):
+        return render_file_stem(template, track, base)
+    return f"{base}{track_file_suffix(track)}"
+
+
+def unique_path(path: Path, used: set[Path]) -> Path:
+    """`path`, or `<stem>.2<ext>`, `<stem>.3<ext>`... when an earlier file of the same batch took it; records the
+    answer in `used`, so two files of one download that get the same name (even differing only in case on
+    case-insensitive filesystems) never overwrite each other."""
+    used_keys = {str(p).casefold() for p in used}
+    candidate, n = path, 2
+    while str(candidate).casefold() in used_keys:
+        candidate = path.with_name(f"{path.stem}.{n}{path.suffix}")
+        n += 1
+    used.add(candidate)
+    return candidate
+
+
+def no_mux_path(directory: Path, base: str, track: Any, path: Path, media_info: MediaInfo, used: set[Path]) -> Path:
+    """Where `--no-mux` saves the file at `path` (of `track`, None when no track owns it)."""
+    name = (
+        f"{track_file_stem(track, base)}{no_mux_extension(track, path, media_info)}"
+        if track
+        else f"{base}{path.suffix}"
+    )
+    return unique_path(directory / name, used)
+
+
+def apply_subtitle_templates(track_name_template: Optional[str], file_name_template: Optional[str]) -> None:
+    """Put the typed subtitle name templates over the config ones, then check both."""
+    for key, typed, check in (
+        ("track_name_template", track_name_template, check_track_name_template),
+        ("file_name_template", file_name_template, check_file_name_template),
+    ):
+        if typed is not None:
+            config.subtitle[key] = typed
+        value = config.subtitle.get(key) or ""
+        try:
+            if not isinstance(value, str):
+                raise TemplateError("must be text")
+            check(value)
+        except TemplateError as e:
+            raise TemplateError(f"subtitle.{key}: {e}") from e
+
+
 def no_mux_extension(track: Any, path: Path, media_info: MediaInfo) -> str:
     """The extension of a track file saved on its own: .ts for MPEG-TS, .m4a for an audio track in MPEG-4."""
     container = media_info.general_tracks[0].format if media_info.general_tracks else None
@@ -808,7 +861,7 @@ class dl:
         target_codec: Optional[Subtitle.Codec] = None,
         source_path: Optional[Path] = None,
     ) -> Path:
-        """Make the sidecar path: {base}.{lang}[.forced][.sdh].{ext}"""
+        """Make the sidecar path: {base}.{lang}[.forced][.sdh].{ext}, or `subtitle.file_name_template`.{ext}"""
         lang_suffix = str(subtitle.language) if subtitle.language else "und"
         forced_suffix = ".forced" if subtitle.forced else ""
         sdh_suffix = ".sdh" if (subtitle.sdh or subtitle.cc) else ""
@@ -817,25 +870,50 @@ class dl:
         if not target_codec and not subtitle.codec and source_path and source_path.suffix:
             extension = source_path.suffix.lstrip(".")
 
-        filename = f"{base_filename}.{lang_suffix}{forced_suffix}{sdh_suffix}.{extension}"
-        return output_dir / filename
+        stem = f"{base_filename}.{lang_suffix}{forced_suffix}{sdh_suffix}"
+        if template := config.subtitle.get("file_name_template"):
+            stem = render_file_stem(template, subtitle, base_filename)
+        return output_dir / f"{stem}.{extension}"
 
     def output_subtitle_sidecars(
+        self,
+        subtitles: list[Subtitle],
+        targets: list[tuple[Optional[Path], str, Path]],
+        sidecar_format: str,
+        original_paths: Optional[dict[str, Path]] = None,
+        used: Optional[set[Path]] = None,
+    ) -> dict[Optional[Path], list[Path]]:
+        """
+        Output subtitles as sidecar files beside each (mux output, its base file name, its directory) target,
+        converting if needed, and return the files saved for each mux output.
+
+        Each target names its sidecars from its own base. Conversion runs on a temp copy, so each subtitle's own
+        file stays untouched and mkvmerge can still mux it.
+        """
+        saved: dict[Optional[Path], list[Path]] = {}
+        reserved = used if used is not None else set()
+        config.directories.temp.mkdir(parents=True, exist_ok=True)
+        for muxed_path, base_filename, output_dir in targets:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if created := self.output_target_sidecars(
+                subtitles, base_filename, output_dir, sidecar_format, original_paths, reserved
+            ):
+                saved[muxed_path] = created
+                self.log.info(f"Saved {len(created)} sidecar subtitle files")
+        return saved
+
+    def output_target_sidecars(
         self,
         subtitles: list[Subtitle],
         base_filename: str,
         output_dir: Path,
         sidecar_format: str,
-        original_paths: Optional[dict[str, Path]] = None,
+        original_paths: Optional[dict[str, Path]],
+        used: Optional[set[Path]] = None,
     ) -> list[Path]:
-        """
-        Output subtitles as sidecar files, converting if needed.
-
-        Conversion runs on a temp copy, so each subtitle's own file stays untouched and mkvmerge can still mux it.
-        """
         created_paths: list[Path] = []
-        taken: set[Path] = set()
-        config.directories.temp.mkdir(parents=True, exist_ok=True)
+        if used is None:
+            used = set()
 
         for subtitle in subtitles:
             source_path = subtitle.path
@@ -855,11 +933,11 @@ class dl:
             else:
                 target_codec = Subtitle.Codec.from_mime(sidecar_format)
 
-            sidecar_path = free_path(
+            sidecar_path = unique_path(
                 self.generate_sidecar_subtitle_path(
                     subtitle, base_filename, output_dir, target_codec, source_path=source_path
                 ),
-                taken,
+                used,
             )
 
             if not target_codec or subtitle.codec == target_codec:
@@ -904,6 +982,7 @@ class dl:
         sample: Optional[tuple[int, int]],
         sample_dir: str,
         record: bool,
+        used: Optional[set[Path]] = None,
     ) -> dict[Optional[Path], list[Path]]:
         """Save the subtitles of ``title`` as sidecar files beside each muxed file, and return them by muxed file.
 
@@ -938,30 +1017,15 @@ class dl:
             sidecar_targets.append((muxed_path, base_filename, sidecar_dir))
 
         with console.status("Saving subtitle sidecar files..."):
-            first_path, first_base, first_dir = sidecar_targets[0]
-            first_dir.mkdir(parents=True, exist_ok=True)
-            created = self.output_subtitle_sidecars(
-                subtitles,
-                first_base,
-                first_dir,
-                sidecar_format,
-                original_paths=original_paths or None,
+            sidecar_files.update(
+                self.output_subtitle_sidecars(
+                    subtitles,
+                    sidecar_targets,
+                    sidecar_format,
+                    original_paths=original_paths or None,
+                    used=used,
+                )
             )
-            if created:
-                sidecar_files[first_path] = list(created)
-                self.log.info(f"Saved {len(created)} sidecar subtitle files")
-
-            for sidecar_path, base_filename, sidecar_dir in sidecar_targets[1:]:
-                sidecar_dir.mkdir(parents=True, exist_ok=True)
-                copies = []
-                for source in created:
-                    target = sidecar_dir / f"{base_filename}{source.name[len(first_base) :]}"
-                    if target != source:
-                        shutil.copy2(source, target)
-                    copies.append(target)
-                if copies:
-                    sidecar_files[sidecar_path] = copies
-                    self.log.info(f"Saved {len(copies)} sidecar subtitle files")
 
         for paths in sidecar_files.values() if record else []:
             for path in paths:
@@ -1277,6 +1341,23 @@ class dl:
         type=str,
         default=None,
         help="Font for subtitles converted to ASS, with the subtitle.ass_style look. Implies --sub-format ASS.",
+    )
+    @click.option(
+        "--sub-track-name-template",
+        "subtitle_track_name_template",
+        type=str,
+        default=None,
+        help="Name muxed subtitle tracks from {name} {native} {tag} {code} {CODE} {region} {variant}, "
+        "for example '{name} [{variant}]'. Overrides subtitle.track_name_template.",
+    )
+    @click.option(
+        "--sub-file-name-template",
+        "subtitle_file_name_template",
+        type=str,
+        default=None,
+        help="Name sidecar and --no-mux subtitle files from {base} {tag} {code} {CODE} {name} {region} {flag} "
+        "{bracket} {variant}, for example '{base}.{tag}{flag}'; the extension is added. "
+        "Overrides subtitle.file_name_template.",
     )
     @click.option("-V", "--video-only", is_flag=True, default=False, help="Only download video tracks.")
     @click.option("-A", "--audio-only", is_flag=True, default=False, help="Only download audio tracks.")
@@ -1960,6 +2041,8 @@ class dl:
         exact_lang: bool,
         sub_format: Optional[Union[Subtitle.Codec, str]],
         sub_font: Optional[str],
+        subtitle_track_name_template: Optional[str],
+        subtitle_file_name_template: Optional[str],
         video_only: bool,
         audio_only: bool,
         subs_only: bool,
@@ -2201,6 +2284,7 @@ class dl:
                 typed_font="sub_font" in self.typed_params,
                 typed_format="sub_format" in self.typed_params,
             )
+            apply_subtitle_templates(subtitle_track_name_template, subtitle_file_name_template)
         except ValueError as e:
             self.log.error(str(e))
             sys.exit(1)
@@ -2556,6 +2640,8 @@ class dl:
             if not mux_skipped(no_mux, title):
                 settle_post_script_group(title)
 
+        used_no_mux_paths: set[Path] = set()
+        used_sidecar_paths: set[Path] = set()
         for i, title in enumerate(titles):
             v_lang, a_lang, s_lang, range_ = base_selection
             if not title_wanted(title, wanted):
@@ -3997,6 +4083,7 @@ class dl:
                                     sample,
                                     sample_dir,
                                     record=not mux_subtitles,
+                                    used=used_sidecar_paths,
                                 )
 
                             for track in title.tracks:
@@ -4061,11 +4148,9 @@ class dl:
                             base_filename = sample_name(base_filename, title)
 
                         track = next((t for t in title.tracks if t.path == track_path), None)
-                        if track:
-                            ext = no_mux_extension(track, track_path, media_info)
-                            final_path = final_dir / f"{base_filename}{track_file_suffix(track)}{ext}"
-                        else:
-                            final_path = final_dir / f"{base_filename}{track_path.suffix}"
+                        final_path = no_mux_path(
+                            final_dir, base_filename, track, track_path, media_info, used_no_mux_paths
+                        )
 
                         final_path = free_path(final_path, saved_paths)
                         shutil.move(track_path, final_path)

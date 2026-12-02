@@ -1229,6 +1229,8 @@ authoritative list.
 | `--forced-s-lang` | `-fsl` | Forced subtitle language(s); implies `-fs`. `-` excludes. |
 | `--sub-format` | | Output subtitle format. |
 | `--sub-font` | | Font for subtitles converted to ASS; implies `--sub-format ASS`. |
+| `--sub-track-name-template` | | Template for muxed subtitle track names, such as `{name} [{variant}]`. |
+| `--sub-file-name-template` | | Template for sidecar and `--no-mux` subtitle file names, such as `{base}.{tag}{flag}`. |
 | `--wanted` | `-w` | Episode/season range, an air date, or a track number for a music release (`1-5`, `2x3`). |
 | `--daily` | | Fill missing air dates from TVDB during `--enrich`. |
 | `--select-titles` | | Interactively pick episodes or films. |
