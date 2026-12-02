@@ -778,6 +778,7 @@ class Tracks:
         progress: Optional[partial] = None,
         skip_subtitles: bool = False,
         output_path: Optional[Path] = None,
+        embedded_audio: bool = True,
     ) -> tuple[Path, int, list[str]]:
         """
         Multiplex the Tracks into an MP4 Container with MP4Box.
@@ -825,11 +826,14 @@ class Tracks:
             delay = round((track.sample_start - sample_base) * 1000) if config.sample else 0
             moov = read_top_level_box(source, b"moov")
             flags = "" if moov else ":tkhd=enable,movie,preview:ID=-1"
-            cl.extend(["-add", f"{source}:lang={track.mux_language}{flags}" + (f":delay={delay}" if delay else "")])
+            selector = "#video" if isinstance(track, Video) and not embedded_audio else ""
+            cl.extend(
+                ["-add", f"{source}{selector}:lang={track.mux_language}{flags}" + (f":delay={delay}" if delay else "")]
+            )
             name = "" if isinstance(track, Video) else (track.get_track_name() or "")
             if name:
                 names.extend(["-name", f"{track_id + 1}={name}"])
-            track_id += mp4_track_count(moov)
+            track_id += 1 if selector else mp4_track_count(moov)
 
         if not track_id:
             raise ValueError("No tracks provided, at least one track must be provided.")
@@ -1008,6 +1012,7 @@ class Tracks:
                 progress=progress,
                 skip_subtitles=skip_subtitles,
                 output_path=output_path,
+                embedded_audio=embedded_audio,
             )
 
         if not binaries.MKVToolNix:
@@ -1131,6 +1136,8 @@ class Tracks:
                         f"{a}:{vt.is_original_lang}",
                     ]
                 )
+            if skip_subtitles:
+                video_args.append("--no-subtitles")
 
             cl.extend(video_args + ["(", str(source), ")"])
 

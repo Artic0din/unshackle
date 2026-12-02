@@ -834,6 +834,7 @@ class dl:
         Conversion runs on a temp copy, so each subtitle's own file stays untouched and mkvmerge can still mux it.
         """
         created_paths: list[Path] = []
+        taken: set[Path] = set()
         config.directories.temp.mkdir(parents=True, exist_ok=True)
 
         for subtitle in subtitles:
@@ -854,8 +855,11 @@ class dl:
             else:
                 target_codec = Subtitle.Codec.from_mime(sidecar_format)
 
-            sidecar_path = self.generate_sidecar_subtitle_path(
-                subtitle, base_filename, output_dir, target_codec, source_path=source_path
+            sidecar_path = free_path(
+                self.generate_sidecar_subtitle_path(
+                    subtitle, base_filename, output_dir, target_codec, source_path=source_path
+                ),
+                taken,
             )
 
             if not target_codec or subtitle.codec == target_codec:

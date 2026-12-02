@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import itertools
 import logging
 from pathlib import Path
@@ -253,3 +254,71 @@ def test_temp_files_are_deleted_and_user_files_kept(tmp_path: Path, monkeypatch:
     delete_title_temp_files(tracks, {"s": original})
 
     assert (font.exists(), original.exists(), user_font.exists()) == (False, False, True)
+
+
+def test_skip_subtitles_excludes_embedded_subtitles_from_video_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[str] = []
+
+    class FakePopen:
+        def __init__(self, cmd: list[str], **_: Any) -> None:
+            captured.extend(cmd)
+            self.stdout = io.StringIO("")
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr("unshackle.core.tracks.tracks.binaries.MKVToolNix", Path("/usr/bin/mkvmerge"))
+    monkeypatch.setattr("unshackle.core.tracks.tracks.subprocess.Popen", FakePopen)
+    monkeypatch.setattr("unshackle.core.tracks.tracks.file_track_ids", lambda _: {"video": 0, "subtitles": 2})
+
+    track = downloaded(
+        Video(url="https://x.example/v", language="en", codec=Video.Codec.AVC, id_="v"), tmp_path / "v.ts"
+    )
+    Tracks(track).mux("Show", delete=False, skip_subtitles=True)
+    assert captured.index("--no-subtitles") < captured.index(str(tmp_path / "v.ts"))
+
+
+def test_mp4_mux_excludes_embedded_audio_when_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[str] = []
+
+    class FakePopen:
+        def __init__(self, cmd: list[str], **_: Any) -> None:
+            captured.extend(cmd)
+            self.stdout = io.StringIO("")
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr("unshackle.core.tracks.tracks.binaries.MP4Box", Path("/usr/bin/MP4Box"))
+    monkeypatch.setattr("unshackle.core.tracks.tracks.subprocess.Popen", FakePopen)
+    monkeypatch.setattr("unshackle.core.tracks.tracks.prepare_for_mp4box", lambda path, *_: path)
+    monkeypatch.setattr("unshackle.core.tracks.tracks.read_top_level_box", lambda *_: None)
+    monkeypatch.setattr("unshackle.core.tracks.tracks.has_second_view", lambda *_: True)
+
+    track = Video(url="https://x.example/v", language="en", codec=Video.Codec.HEVC, id_="v")
+    track.stereo = True
+    downloaded(track, tmp_path / "v3d.mp4")
+    Tracks(track).mux("Show", delete=False, audio_expected=False, embedded_audio=False)
+    add_arg = captured[captured.index("-add") + 1]
+    assert add_arg.startswith(f"{tmp_path / 'v3d.mp4'}#video:")
+
+
+def test_duplicate_sidecars_keep_both_files_and_record_both(tmp_path: Path, downloader: dl) -> None:
+    title = movie()
+    s1 = downloaded(
+        Subtitle(url="https://x.example/s1", language="en", codec=Subtitle.Codec.SubRip, id_="s1"), tmp_path / "s1.srt"
+    )
+    s2 = downloaded(
+        Subtitle(url="https://x.example/s2", language="en", codec=Subtitle.Codec.SubRip, id_="s2"), tmp_path / "s2.srt"
+    )
+    title.tracks.subtitles = [s1, s2]
+
+    saved = downloader.save_sidecars(title, [], "srt", {}, True, True, None, "", record=True)
+
+    out = tmp_path / "out"
+    expected = [out / f"{title}.en.srt", out / f"{title}.en.2.srt"]
+    assert saved == {None: expected}
+    assert [p.read_text() for p in expected] == ["s1", "s2"]
+    assert downloader.completed_files == expected
