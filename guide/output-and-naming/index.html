@@ -3454,6 +3454,24 @@ wrong colours.</p>
 <td>Merge audio tracks of the same kind so multiple languages sit in one file.</td>
 </tr>
 <tr>
+<td><code>mux_video</code></td>
+<td>bool</td>
+<td><code>true</code></td>
+<td>Mux video tracks. Set to <code>false</code> to save them as separate files beside the muxed file.</td>
+</tr>
+<tr>
+<td><code>mux_audio</code></td>
+<td>bool</td>
+<td><code>true</code></td>
+<td>Mux audio tracks. Set to <code>false</code> to save them as separate files beside the muxed file.</td>
+</tr>
+<tr>
+<td><code>mux_subtitles</code></td>
+<td>bool</td>
+<td><code>true</code></td>
+<td>Mux subtitle tracks. Set to <code>false</code> to write them as sidecar files, as <code>subtitle.output_mode: sidecar</code> does.</td>
+</tr>
+<tr>
 <td><code>default_language</code></td>
 <td>map</td>
 <td><em>(unset)</em></td>
@@ -3488,6 +3506,13 @@ wrong colours.</p>
 <li>unshackle writes the chapters from the title's chapter list (see <a href="#chapters-naming">Chapters</a> below).</li>
 </ul>
 <p>The <code>--no-mux</code> flag skips muxing entirely and writes the individual track files, each with a track-type suffix, into the same output/folder structure. An audio track in an MP4 container gets the <code>.m4a</code> extension. A track that shaka-packager decrypts has its date set to 1970-01-01; other tracks keep the date of the source file.</p>
+<p>The <code>--no-mux-video</code>, <code>--no-mux-audio</code> and <code>--no-mux-subtitles</code> flags, and the <code>muxing.mux_video</code>, <code>mux_audio</code> and <code>mux_subtitles</code> config keys, leave one track type out of the mux.
+unshackle muxes the other types into the container and saves each left-out track beside it, named like a <code>--no-mux</code> track file.
+When two left-out tracks would share a name, the second gets <code>.2</code> before its extension, the third <code>.3</code>, and so on.
+With audio left out, the container also drops any audio stream inside the video file.
+Subtitles left out become sidecar files in the <code>subtitle.sidecar_format</code>.
+When no track of a muxed type was downloaded, unshackle makes no container and saves every track as with <code>--no-mux</code>.
+Leaving out all three types is the same as <code>--no-mux</code>.</p>
 <h2 id="sample-files">Sample files<a class="headerlink" href="#sample-files" title="Permanent link">&para;</a></h2>
 <p><a href="../cli-reference/#output-muxing-files"><code>--sample</code></a> and <code>--include-sample</code> write a sample into a
 <code>Sample</code> folder inside the output folder of the title. The sample keeps the filename of the
