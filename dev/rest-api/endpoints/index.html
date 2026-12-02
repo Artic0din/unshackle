@@ -3357,6 +3357,13 @@
 <td>Force-disable all proxy use.</td>
 </tr>
 <tr>
+<td><code>language</code> / <code>country</code></td>
+<td>string</td>
+<td>no</td>
+<td><code>null</code></td>
+<td>Language tag (<code>en-GB</code>) and two-letter country code (<code>GB</code>) for the service. Each overrides <code>services.&lt;TAG&gt;.default_language</code> / <code>default_country</code>.</td>
+</tr>
+<tr>
 <td><code>credentials</code>, <code>cookies</code>, <code>cache</code></td>
 <td>-</td>
 <td>no</td>
@@ -3411,7 +3418,7 @@ When the service sets <code>image</code> on a <code>SearchResult</code>, the res
 <tr>
 <td><code>400</code></td>
 <td><code>INVALID_PARAMETERS</code></td>
-<td>Missing <code>query</code>.</td>
+<td>Missing <code>query</code>, or an invalid <code>language</code> or <code>country</code>.</td>
 </tr>
 <tr>
 <td><code>400</code></td>
@@ -3478,6 +3485,12 @@ When the service sets <code>image</code> on a <code>SearchResult</code>, the res
 <td>string</td>
 <td>no</td>
 <td>Preferred CDM type.</td>
+</tr>
+<tr>
+<td><code>language</code> / <code>country</code></td>
+<td>string</td>
+<td>no</td>
+<td>As on <code>search</code>. An invalid value is <code>400 INVALID_PARAMETERS</code>.</td>
 </tr>
 <tr>
 <td><code>credentials</code>, <code>cookies</code>, <code>cache</code></td>
@@ -3717,7 +3730,7 @@ ignore it safely. See <a href="../../creating-a-service/#split-episodes">Split e
 <td>Part index of a split episode (combined with <code>season</code> and <code>episode</code>).</td>
 </tr>
 <tr>
-<td><code>profile</code>, <code>proxy</code>, <code>no_proxy</code>, <code>cdm_type</code></td>
+<td><code>profile</code>, <code>proxy</code>, <code>no_proxy</code>, <code>cdm_type</code>, <code>language</code>, <code>country</code></td>
 <td>-</td>
 <td>no</td>
 <td>As on <code>list-titles</code>.</td>
@@ -3946,6 +3959,12 @@ ignore it safely. See <a href="../../creating-a-service/#split-episodes">Split e
 <td>integer</td>
 <td><code>null</code></td>
 <td>Only the N newest episodes. A positive integer. When set, it overrides <code>latest_episode</code>.</td>
+</tr>
+<tr>
+<td><code>language</code> / <code>country</code></td>
+<td>string</td>
+<td><code>null</code></td>
+<td>As on <code>search</code>. Without <code>lang</code>, <code>a_lang</code> or <code>s_lang</code>, the language also selects the tracks, as <code>lang</code> would.</td>
 </tr>
 <tr>
 <td><code>lang</code> / <code>v_lang</code> / <code>a_lang</code> / <code>s_lang</code></td>

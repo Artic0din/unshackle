@@ -2137,6 +2137,17 @@
   the query asked of the proxy provider instead. It has no effect when you give <code>-p</code> a full proxy URL.</li>
 <li><strong><code>title_map</code></strong>: an exact-match rename map applied to fetched titles (source name →
   desired name), so a service that names a title differently from your library still matches.</li>
+<li><strong><code>default_language</code></strong> and <strong><code>default_country</code></strong>: the language and country this service uses
+  for search, title and track listing, and downloads, such as <code>en-GB</code> and <code>AU</code>.
+  The language is a BCP 47 tag, and the country is a two-letter ISO 3166-1 code; unshackle refuses the config otherwise.
+  Quote a language YAML reads as a boolean, such as <code>'no'</code> for Norwegian.
+  An API key's own <code>service_config</code> block takes the same check.
+  The <code>serve:</code> download defaults never set them.
+  A <code>--language</code> or <code>--country</code> option on <code>dl</code> or <code>search</code>, or a <code>language</code> or <code>country</code> field on a REST API call, overrides them for that run.
+  The service reads the result as <code>self.default_language</code> and <code>self.default_country</code>, and in <code>self.config</code>.
+  One service's values never apply to another service.
+  When a download sets no <code>-l</code>, <code>-al</code> or <code>-sl</code>, <code>default_language</code> also selects the tracks, as <code>-l</code> would.
+  <code>--language</code> outranks <code>dl.lang</code> there, and <code>dl.lang</code> outranks <code>default_language</code>.</li>
 <li><strong><code>dl</code></strong>: per-service download defaults, using the same keys as the global
   <a href="../download/#dl"><code>dl</code></a> block. Set <code>remote: true</code> to send the <code>dl</code> and <code>search</code> runs of that
   service to a <a href="#remote_services">remote server</a> without <code>--remote</code>. Add <code>server</code> to select one of
@@ -2157,6 +2168,9 @@ rather than in the service's own <code>config.yaml</code>, which holds shared de
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">      </span><span class="s">"nordvpn:ca"</span><span class="p p-Indicator">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ca-toronto</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">    </span><span class="nt">title_map</span><span class="p">:</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">      </span><span class="s">"My</span><span class="nv"> </span><span class="s">Show:</span><span class="nv"> </span><span class="s">The</span><span class="nv"> </span><span class="s">Movie"</span><span class="p p-Indicator">:</span><span class="w"> </span><span class="s">"My</span><span class="nv"> </span><span class="s">Show</span><span class="nv"> </span><span class="s">Presents</span><span class="nv"> </span><span class="s">The</span><span class="nv"> </span><span class="s">Movie"</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">  </span><span class="nt">EXAMPLE2</span><span class="p">:</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="w">    </span><span class="nt">default_language</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">en-GB</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="w">    </span><span class="nt">default_country</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">GB</span>
 </span></code></pre></div>
 <h2 id="credentials"><code>credentials</code><a class="headerlink" href="#credentials" title="Permanent link">&para;</a></h2>
 <ul>
