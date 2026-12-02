@@ -103,6 +103,13 @@ from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
 from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.dv_fixup import apply_dv_fixup
 from unshackle.core.tracks.hybrid import Hybrid
+from unshackle.core.tracks.priority import (
+    parse_acodec_priority,
+    parse_channel_priority,
+    parse_range_priority,
+    parse_vcodec_priority,
+    requested_ranges,
+)
 from unshackle.core.tracks.subtitle_convert import PYCAPTION_WRITERS, SUBSTATION, build_ass_style
 from unshackle.core.tracks.subtitle_template import (
     TemplateError,
@@ -143,13 +150,17 @@ from unshackle.core.utilities import (
 from unshackle.core.utils import tags
 from unshackle.core.utils.bitrate import apply_real_bitrates
 from unshackle.core.utils.click_types import (
+    ACODEC_PRIORITY,
     AUDIO_CODEC_LIST,
+    CHANNEL_PRIORITY,
     LANGUAGE_RANGE,
     QUALITY_LIST,
+    RANGE_PRIORITY,
     SAMPLE_RANGE,
     SEASON_RANGE,
     SLOW_DELAY_RANGE,
     SUBTITLE_CODEC,
+    VCODEC_PRIORITY,
     VIDEO_CODEC_LIST,
     ContextData,
     MultipleChoice,
@@ -678,6 +689,37 @@ def no_mux_extension(track: Any, path: Path, media_info: MediaInfo) -> str:
     return ".m4a" if isinstance(track, Audio) and path.suffix == ".mp4" and container == "MPEG-4" else path.suffix
 
 
+# Each priority list's dl param, the config section and key it falls back to, and its parser.
+PRIORITY_CONFIG: dict[str, tuple[str, str, Callable[[Any], list[str]]]] = {
+    "range_priority": ("video", "range_priority", parse_range_priority),
+    "vcodec_priority": ("video", "codec_priority", parse_vcodec_priority),
+    "acodec_priority": ("audio", "codec_priority", parse_acodec_priority),
+    "audio_quality_priority": ("audio", "channel_priority", parse_channel_priority),
+}
+
+
+def apply_priority_lists(params: dict[str, Any], range_auto: bool) -> None:
+    """Fill each priority list the run left unset (None) from the config, and turn an AUTO range into a fallback list.
+
+    An explicit empty list clears the config's list for the run.
+
+    With ``range_auto`` (no ``-r`` from the CLI, ``dl:``, ``serve:`` or the service config) and a range priority, the service
+    is asked for every range the list can use and ``range_fallback`` tells it and dl to treat them as fallbacks.
+    ``--generate-dv`` keeps the default range, since it turns a named HDR10 range into a hybrid run.
+    Raises ``click.UsageError`` for an unknown config value.
+    """
+    for name, (section, key, parse) in PRIORITY_CONFIG.items():
+        if params.get(name) is not None:
+            continue
+        try:
+            params[name] = parse(getattr(config, section).get(key))
+        except ValueError as e:
+            raise click.UsageError(f"{section}.{key} in your config: {e}") from e
+    params["range_fallback"] = range_auto and bool(params["range_priority"]) and not params.get("generate_dv")
+    if params["range_fallback"]:
+        params["range_"] = requested_ranges(params["range_priority"])
+
+
 def apply_service_dl_overrides(ctx: click.Context, service_dl_config: dict[str, Any], log: logging.Logger) -> None:
     """Apply ``services.<TAG>.dl`` config onto ``ctx.params``. Explicit CLI/env values win.
     The config replaces defaults and global ``dl:`` default_map values.
@@ -1120,6 +1162,33 @@ class dl:
         is_flag=True,
         default=False,
         help="Exclude Dolby Atmos audio tracks when selecting audio.",
+    )
+    @click.option(
+        "--range-priority",
+        type=RANGE_PRIORITY,
+        default=None,
+        help="Ranges AUTO tries in order when -r is not given, e.g. 'DV+HDR10+,DV,HDR10,SDR'. "
+        "Defaults to video.range_priority.",
+    )
+    @click.option(
+        "--vcodec-priority",
+        type=VCODEC_PRIORITY,
+        default=None,
+        help="Video codecs AUTO prefers in order when -v is not given, e.g. 'HEVC,AVC,OTHER'. "
+        "Defaults to video.codec_priority.",
+    )
+    @click.option(
+        "--acodec-priority",
+        type=ACODEC_PRIORITY,
+        default=None,
+        help="Audio formats AUTO prefers in order, e.g. 'ATMOS,EC3,AC3,AAC'. Defaults to audio.codec_priority.",
+    )
+    @click.option(
+        "--audio-quality-priority",
+        type=CHANNEL_PRIORITY,
+        default=None,
+        help="Channel layouts AUTO prefers in order, bitrate breaking ties, e.g. '7.1,5.1,2.0'. "
+        "Defaults to audio.channel_priority.",
     )
     @click.option(
         "--split-audio",
@@ -1662,7 +1731,14 @@ class dl:
 
         self.service = Services.get_tag(ctx.invoked_subcommand)
         self.vault_service = Services.get_vault_tag(self.service)
-        apply_service_dl_overrides(ctx, (ci_get(config.services, self.service) or {}).get("dl") or {}, self.log)
+        is_relayed = bool(ctx.params.get("remote"))
+        service_dl_config = {} if is_relayed else ((ci_get(config.services, self.service) or {}).get("dl") or {})
+        range_auto = (
+            ctx.get_parameter_source("range_") in (None, ParameterSource.DEFAULT)
+            and normalize_dl_config(service_dl_config).get("range_") is None
+        )
+        apply_service_dl_overrides(ctx, service_dl_config, self.log)
+        apply_priority_lists(ctx.params, range_auto)
 
         # Refresh locals Click bound before the overrides ran.
         no_proxy = ctx.params.get("no_proxy", no_proxy)
@@ -2089,6 +2165,11 @@ class dl:
         no_postscript: bool = False,
         all_drm: bool = False,
         generate_dv: bool = False,
+        range_priority: Optional[list[str]] = None,
+        vcodec_priority: Optional[list[str]] = None,
+        acodec_priority: Optional[list[str]] = None,
+        audio_quality_priority: Optional[list[str]] = None,
+        range_fallback: bool = False,
         *_: Any,
         **__: Any,
     ) -> None:
@@ -2604,6 +2685,9 @@ class dl:
             return list(unique.values())
 
         base_selection = (v_lang, a_lang, s_lang, range_)
+        # AUTO ranks a field by its priority list only when the run did not name values for it
+        auto_ranges = (range_priority or []) if range_fallback else []
+        auto_vcodecs = None if vcodec else (vcodec_priority or [])
 
         post_script_pending: dict[Any, int] = {}
         for candidate in titles:
@@ -2864,7 +2948,8 @@ class dl:
                     by_language=resolve_sort_langs(
                         [*audio_priority, *(a_lang or lang)], title.language, exact=exact_lang
                     ),
-                    codec_priority=config.audio.get("codec_priority"),
+                    codec_priority=acodec_priority,
+                    channel_priority=audio_quality_priority,
                     exact_match=exact_lang,
                 )
                 title.tracks.sort_subtitles(
@@ -2986,7 +3071,8 @@ class dl:
                             )
                             continue
 
-                    if keep_videos and range_:
+                    # a fallback range list skips no title: select_videos ranks what the service returned
+                    if keep_videos and range_ and not range_fallback:
                         # Special handling for HYBRID - don't filter, keep all HDR10 and DV tracks
                         if Video.Range.HYBRID not in range_:
                             dv_has_hdr10p = any(x.hdr10plus for x in title.tracks.videos)
@@ -3182,13 +3268,23 @@ class dl:
                                 video_requests,
                                 exact_lang,
                                 worst,
+                                auto_ranges,
+                                auto_vcodecs,
                             )
 
                         title.tracks.videos = Tracks.merge_video_selections(hybrid_selected, non_hybrid_selected)
                         Tracks.flag_hybrid_ingredients(hybrid_selected, non_hybrid_selected)
                     elif keep_videos:
                         title.tracks.videos = select_videos(
-                            title.tracks.videos, effective_quality, range_, vcodec, video_requests, exact_lang, worst
+                            title.tracks.videos,
+                            effective_quality,
+                            [] if range_fallback else range_,
+                            vcodec,
+                            video_requests,
+                            exact_lang,
+                            worst,
+                            auto_ranges,
+                            auto_vcodecs,
                         )
 
                     if keep_videos and any(r == Video.Range.HYBRID for r in range_):
@@ -3213,6 +3309,8 @@ class dl:
                                     video_requests,
                                     exact_lang,
                                     worst,
+                                    auto_ranges,
+                                    auto_vcodecs,
                                 )
                             else:
                                 skip_title(title, gate_failure)

@@ -157,6 +157,8 @@ class TrackRequest:
     ranges: list[Video.Range] = [Video.Range.SDR]
     best_available: bool = False
     generate_dv: bool = False                 # --generate-dv: make Dolby Vision when a title has no DV track
+    range_fallback: bool = False              # ranges come from range_priority: skip a missing one
+    qualities: list[int] = []                 # -q heights, empty == the best there is
 ```
 
 !!! note "`generate_dv` and a hand-made HYBRID"

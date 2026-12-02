@@ -83,6 +83,10 @@ unshackle dl [OPTIONS] SERVICE [SERVICE ARGS...]
 | `--generate-dv` | off | With `-r HYBRID`, make Dolby Vision from the HDR10+ metadata or the decoded video when a title has no Dolby Vision track. With `-r HDR10` or `-r HDR10P`, make it for that base and ignore a Dolby Vision track. See [Dolby Vision without a DV track](downloading.md#dolby-vision-without-a-dv-track). |
 | `-c`, `--channels` | - | Audio channels; matches sub-layouts (5.1 ≈ 6.0). |
 | `-naa`, `--noatmos` | off | Exclude Dolby Atmos audio tracks. |
+| `--range-priority` | `video.range_priority` | Ranges AUTO tries in order when no `-r` is set, e.g. `DV+HDR10+,DV,HDR10,SDR`. See [`video`](../reference/configuration/download.md#video). |
+| `--vcodec-priority` | `video.codec_priority` | Video codecs AUTO prefers in order when no `-v` is set, e.g. `HEVC,AVC,OTHER`. |
+| `--acodec-priority` | `audio.codec_priority` | Audio formats AUTO prefers in order, e.g. `ATMOS,EC3,AC3,AAC`. |
+| `--audio-quality-priority` | `audio.channel_priority` | Channel layouts AUTO prefers in order, e.g. `7.1,5.1,2.0`. Bitrate breaks ties. |
 | `--worst` | off | Pick the lowest-bitrate video at each requested resolution, or at the lowest resolution if none is set. |
 | `--best-available`, `--warn-only` | off | Warn and continue when a requested resolution, range, video language, or audio language is absent, instead of failing. With `--all-drm`, also when one DRM system does not license. |
 | `-rvb`, `--real-video-bitrate` | off | Probe real media size for true video bitrates, overriding the manifest. |

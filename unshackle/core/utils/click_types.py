@@ -8,6 +8,12 @@ from click.shell_completion import CompletionItem
 
 from unshackle.core.constants import DEFAULT_SAMPLE
 from unshackle.core.tracks.audio import Audio
+from unshackle.core.tracks.priority import (
+    parse_acodec_priority,
+    parse_channel_priority,
+    parse_range_priority,
+    parse_vcodec_priority,
+)
 from unshackle.core.tracks.subtitle import Subtitle
 from unshackle.core.tracks.video import Video
 
@@ -534,6 +540,22 @@ class SampleRange(click.ParamType):
         return (int(match.group(1)), int(match.group(2)))
 
 
+class PriorityList(click.ParamType):
+    """An ordered fallback priority list, comma-separated or a list, parsed by one of the ``priority`` parsers."""
+
+    def __init__(self, name: str, parse: Callable[[Any], list[str]]) -> None:
+        self.name = name
+        self.parse = parse
+
+    def convert(
+        self, value: Any, param: Optional[click.Parameter] = None, ctx: Optional[click.Context] = None
+    ) -> list[str]:
+        try:
+            return self.parse(value)
+        except ValueError as e:
+            self.fail(str(e), param, ctx)
+
+
 SEASON_RANGE = SeasonRange()
 LANGUAGE_RANGE = LanguageRange()
 QUALITY_LIST = QualityList()
@@ -542,3 +564,7 @@ VIDEO_CODEC_LIST = MultipleVideoCodecChoice(Video.Codec)
 SUBTITLE_CODEC = SubtitleCodecChoice(Subtitle.Codec)
 SLOW_DELAY_RANGE = SlowDelayRange()
 SAMPLE_RANGE = SampleRange()
+RANGE_PRIORITY = PriorityList("range_priority", parse_range_priority)
+VCODEC_PRIORITY = PriorityList("vcodec_priority", parse_vcodec_priority)
+ACODEC_PRIORITY = PriorityList("acodec_priority", parse_acodec_priority)
+CHANNEL_PRIORITY = PriorityList("channel_priority", parse_channel_priority)

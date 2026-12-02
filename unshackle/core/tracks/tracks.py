@@ -28,6 +28,7 @@ from unshackle.core.events import events
 from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.audio import Audio
 from unshackle.core.tracks.chapters import Chapter, Chapters
+from unshackle.core.tracks.priority import audio_format_rank, channel_rank, prefer_videos, range_formats
 from unshackle.core.tracks.subtitle import Subtitle
 from unshackle.core.tracks.track import (
     Track,
@@ -106,24 +107,31 @@ def select_videos(
     requests: Optional[list[str]],
     exact: bool,
     worst: bool,
+    range_priority: Sequence[str] = (),
+    codec_priority: Optional[Sequence[str]] = None,
 ) -> list[Video]:
     """One ``pick_video`` pick for each quality, range, codec and language group of the pool, without repeats.
 
     An empty quality, range or codec list puts no limit on that field. The groups come from ``video_language_groups``.
+    Each group's candidates go through ``prefer_videos`` with the priority lists first.
     """
     selected: list[Video] = []
     for res, range_, codec, group in product(
         qualities or (None,), ranges or (None,), codecs or (None,), video_language_groups(pool, requests, exact)
     ):
         match = pick_video(
-            [
-                v
-                for v in pool
-                if (not res or at_resolution(v, res))
-                and (not range_ or v.range == range_)
-                and (not codec or v.codec == codec)
-                and (group is None or str(v.language) in group)
-            ],
+            prefer_videos(
+                [
+                    v
+                    for v in pool
+                    if (not res or at_resolution(v, res))
+                    and (not range_ or v.range == range_)
+                    and (not codec or v.codec == codec)
+                    and (group is None or str(v.language) in group)
+                ],
+                range_priority,
+                codec_priority,
+            ),
             worst,
         )
         if match and match not in selected:
@@ -400,7 +408,8 @@ class Tracks:
         """Add a provided track to its appropriate array.
 
         A track whose ID is already in the collection raises ValueError. With `warn_only`
-        set, this method skips such a track and logs how many it skipped.
+        set, this method skips such a track and logs how many it skipped, except that a video
+        which carries more range formats than the held one replaces it.
         """
         if isinstance(tracks, Tracks):
             if tracks.manifest_url and not self.manifest_url:
@@ -409,7 +418,17 @@ class Tracks:
 
         duplicates = 0
         for track in flatten(tracks):
-            if self.exists(by_id=track.id):
+            held = next((x for x in self if x.id == track.id), None)
+            if held is not None:
+                if (
+                    warn_only
+                    and isinstance(track, Video)
+                    and isinstance(held, Video)
+                    and range_formats(track) > range_formats(held)
+                ):
+                    # one stream that a second manifest names more range formats of, such as DV+HDR10 for DV
+                    self.videos[self.videos.index(held)] = track
+                    continue
                 if not warn_only:
                     raise ValueError(f"Duplicate track ID {track.id}: track IDs must be unique and stable")
                 duplicates += 1
@@ -440,7 +459,7 @@ class Tracks:
             return (
                 Video,
                 track.codec,
-                track.range,
+                track.range_label,
                 track.stereo,
                 track.width,
                 track.height,
@@ -517,19 +536,23 @@ class Tracks:
         by_language: Optional[Sequence[Union[str, Language]]] = None,
         codec_priority: Optional[Sequence[str]] = None,
         exact_match: bool = False,
+        channel_priority: Optional[Sequence[str]] = None,
     ) -> None:
-        """Sort audio tracks by bitrate, codec priority, Atmos, descriptive, and optionally language."""
+        """Sort audio tracks by bitrate, channel priority, codec priority, Atmos, descriptive, and optionally language.
+
+        Both priority lists take the canonical names from ``unshackle.core.tracks.priority``. An unlisted value
+        sorts after every listed one. With codec_priority set, Atmos tracks rank where it lists ATMOS, or as
+        unlisted when it does not. Without it, Atmos tracks come first.
+        """
         if not self.audio:
             return
-        # bitrate (highest first)
         self.audio.sort(key=lambda x: float(x.bitrate or 0.0), reverse=True)
-        # codec priority (listed codecs ranked in order; unlisted fall to end with bitrate order preserved)
+        if channel_priority:
+            self.audio.sort(key=lambda x: channel_rank(x, channel_priority))
         if codec_priority:
-            rank = {str(c).upper(): i for i, c in enumerate(codec_priority)}
-            default_rank = len(rank)
-            self.audio.sort(key=lambda x: rank.get(x.codec.name if x.codec else "", default_rank))
-        # Atmos tracks first (prioritize over higher bitrate non-Atmos)
-        self.audio.sort(key=lambda x: not x.atmos)
+            self.audio.sort(key=lambda x: audio_format_rank(x, codec_priority))
+        else:
+            self.audio.sort(key=lambda x: not x.atmos)
         self.audio.sort(key=lambda x: x.descriptive)
         for language in reversed(by_language or []):
             if str(language) in ("all", "best"):

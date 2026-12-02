@@ -555,11 +555,18 @@ def perform_download(
     # apply to defaults but never clobber client-sent values.
     from click.core import ParameterSource
 
+    # A serve: value is configured like a dl: value, so it counts as DEFAULT_MAP: a service dl override still
+    # replaces it, and an AUTO range priority list does not.
+    serve_keys = {key for key, value in (config.serve or {}).items() if value is not None}
     for param_name in ctx.params:
         source_key = "range" if param_name == "range_" else param_name
-        ctx.set_parameter_source(
-            param_name, ParameterSource.COMMANDLINE if source_key in client_keys else ParameterSource.DEFAULT
-        )
+        if source_key in client_keys:
+            source = ParameterSource.COMMANDLINE
+        elif source_key in serve_keys:
+            source = ParameterSource.DEFAULT_MAP
+        else:
+            source = ParameterSource.DEFAULT
+        ctx.set_parameter_source(param_name, source)
 
     dl_instance = dl(ctx=ctx, proxy_providers=None if params.get("server_proxy") is True else [], **ctx.params)
     # Per-request credential ("user:pass"); feed it into the map get_credentials() reads so a

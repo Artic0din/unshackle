@@ -157,6 +157,7 @@ class Config:
             setattr(self.filenames, name, filename)
 
         self.audio: dict = kwargs.get("audio") or {}
+        self.video: dict = kwargs.get("video") or {}
         self.headers: dict = kwargs.get("headers") or {}
         self.key_vaults: list[dict[str, Any]] = kwargs.get("key_vaults", [])
         self.vault_timeout: float = kwargs.get("vault_timeout", 10.0)

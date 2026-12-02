@@ -85,6 +85,10 @@ DEFAULT_DOWNLOAD_PARAMS = {
     "range": ["SDR"],
     "channels": None,
     "no_atmos": False,
+    "range_priority": None,
+    "vcodec_priority": None,
+    "acodec_priority": None,
+    "audio_quality_priority": None,
     "wanted": [],
     "latest_episode": False,
     "latest_episodes": None,
@@ -169,18 +173,23 @@ def cast_dl_params(cli: click.Command, params: Dict[str, Any]) -> Dict[str, Any]
     """Cast each ``DEFAULT_DOWNLOAD_PARAMS`` parameter in ``params`` by its dl click type, under its dl option name.
 
     A missing, ``None`` or empty-string parameter, and an empty ``range``, take the API default, so
-    ``output_dir: ""`` is not the working directory; a ``SUBTITLE_TEMPLATE_PARAMS`` ``""`` stays ``""``. An
-    ``API_SHAPED_DL_PARAMS`` value stays as sent. A parameter outside ``DEFAULT_DOWNLOAD_PARAMS`` never reaches dl,
-    so a new CLI option is closed to API clients by default.
+    ``output_dir: ""`` is not the working directory; a ``SUBTITLE_TEMPLATE_PARAMS`` ``""`` stays ``""``. A priority
+    list keeps ``""`` and ``[]``, which clear the config's list for the job. An ``API_SHAPED_DL_PARAMS`` value stays
+    as sent. A parameter outside ``DEFAULT_DOWNLOAD_PARAMS`` never reaches dl, so a new CLI option is closed to API
+    clients by default.
     Raises ``click.BadParameter``.
     """
-    from unshackle.commands.dl import DL_OPTION_ALIASES
+    from unshackle.commands.dl import DL_OPTION_ALIASES, PRIORITY_CONFIG
 
     kept: Dict[str, Any] = {}
     to_cast: Dict[str, Any] = {}
     for key, default in DEFAULT_DOWNLOAD_PARAMS.items():
         value = params.get(key)
-        if value is None or (value == "" and key not in SUBTITLE_TEMPLATE_PARAMS) or (key == "range" and value == []):
+        if (
+            value is None
+            or (value == "" and key not in SUBTITLE_TEMPLATE_PARAMS and key not in PRIORITY_CONFIG)
+            or (key == "range" and value == [])
+        ):
             value = default
         (kept if value is None or key in API_SHAPED_DL_PARAMS else to_cast)[DL_OPTION_ALIASES.get(key, key)] = value
     try:
@@ -2477,7 +2486,14 @@ def validate_download_parameters(data: Dict[str, Any]) -> Optional[str]:
         except TemplateError as e:
             return f"Invalid {key}: {e}"
 
-    from unshackle.commands.dl import dl, subtitle_look
+    from unshackle.commands.dl import PRIORITY_CONFIG, dl, subtitle_look
+
+    # JSON false, 0 or [5.1] would otherwise read as an empty list or a layout
+    for key in PRIORITY_CONFIG:
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                return f"{key} must be an array of strings or a comma-separated string"
 
     try:
         params = cast_dl_params(dl.cli, data)
@@ -2677,9 +2693,21 @@ async def download_handler(data: Dict[str, Any], request: Optional[web.Request] 
         }
         if service_params is not None:
             params_with_defaults["service_params"] = service_params
-        params_with_defaults["client_keys"] = sorted(
-            [*params_with_defaults, "server_proxy"] if server else filtered_params
-        )
+        # the serve: and services.<TAG>.dl: values are cast when the job runs, so a bad one fails here instead
+        from unshackle.commands.dl import dl as dl_command
+
+        try:
+            cast_dl_params(dl_command.cli, params_with_defaults)
+        except click.BadParameter as e:
+            raise APIError(
+                APIErrorCode.INVALID_PARAMETERS,
+                e.message,
+                details={"service": normalized_service, "title_id": title_id},
+            ) from e
+        # A relayed job counts every key as sent, except a range the caller left out: that one stays AUTO,
+        # so a range priority list still applies.
+        relayed_keys = [key for key in params_with_defaults if key != "range" or key in filtered_params]
+        params_with_defaults["client_keys"] = sorted([*relayed_keys, "server_proxy"] if server else filtered_params)
         return await enqueue_job(normalized_service, title_id, params_with_defaults, request, gate_service=service_tag)
 
     except APIError:
@@ -3794,6 +3822,7 @@ SESSION_TRANSPORT_KEYS = {
     "quality",
     "best_available",
     "generate_dv",
+    "range_fallback",
     "dl_params",
 }
 
@@ -4113,6 +4142,7 @@ def create_service_instance(
         "quality": requested_heights(data.get("quality")),
         "best_available": data.get("best_available", False),
         "generate_dv": data.get("generate_dv", False),
+        "range_fallback": data.get("range_fallback") is True,
         **forwarded_dl_params(data),
     }
 

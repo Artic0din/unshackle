@@ -980,6 +980,35 @@ async def download(request: web.Request) -> web.Response:
               no_atmos:
                 type: boolean
                 description: Exclude Atmos audio tracks (default - false)
+              range_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Ranges AUTO tries in order when range is not sent: DV+HDR10+, DV+HDR10, DV, HDR10+, HDR10, VIVID,
+                  HLG, SDR. The service is asked for each, and the best one the title has wins at each resolution
+                  (default - the server's video.range_priority; [] clears it)
+              vcodec_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Video codecs AUTO prefers in order when vcodec is not sent, e.g. ["HEVC", "AVC", "OTHER"]; OTHER
+                  ranks every unlisted codec (default - the server's video.codec_priority; [] clears it)
+              acodec_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Audio formats AUTO prefers in order: ATMOS and the acodec names, e.g. ["ATMOS", "EAC3", "AAC"]
+                  (default - the server's audio.codec_priority; [] clears it)
+              audio_quality_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Channel layouts AUTO prefers in order, bitrate breaking ties, e.g. ["7.1", "5.1", "2.0", "1.0"]
+                  (default - the server's audio.channel_priority; [] clears it)
               wanted:
                 type: array
                 items:

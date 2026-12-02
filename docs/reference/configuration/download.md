@@ -265,27 +265,73 @@ subtitle:
 
 - **Type:** `dict` &nbsp;·&nbsp; **Default:** `{}`
 
-Audio handling options. The most notable sub-key is **`codec_priority`**, an ordered list of
-audio codecs used to break ties in track selection. **`language_priority`** is an ordered list
-of languages that sort to the top of the audio tracks.
+Audio handling options. **`codec_priority`** is an ordered list of audio formats: `ATMOS` and the
+`-a` codec names (`EAC3`, `AC3`, `AAC`, `FLAC`, `OPUS`, `DTS` and the rest).
+**`channel_priority`** is an ordered list of channel layouts, such as `7.1`, `5.1`, `2.0` and `1.0`.
+**`language_priority`** is an ordered list of languages that sort to the top of the audio tracks.
+`--acodec-priority` and `--audio-quality-priority` override the two priority lists for one run.
 
 ```yaml
 audio:
   codec_priority:
+    - ATMOS
     - EAC3
     - AC3
+    - AAC
+  channel_priority:
+    - "7.1"
+    - "5.1"
+    - "2.0"
   language_priority:
     - orig
     - en
 ```
 
-!!! note "`codec_priority` is a soft priority: nothing is dropped"
-    `codec_priority` outranks bitrate: any listed codec sorts above every unlisted one, and among
-    listed codecs the list order decides. Bitrate order survives only within a single codec rank.
-    Nothing is ever removed. Two higher-level rules still override it: **Atmos
-    tracks always take precedence over `codec_priority`**, and **audio-description tracks are
-    always forced to the end** regardless of it. When `codec_priority` is unset, tracks sort by
-    bitrate alone, with those same Atmos/descriptive rules still applied.
+!!! note "The priority lists are soft: nothing is dropped"
+    The track AUTO picks for each language is the first one in this order: format by
+    `codec_priority`, then layout by `channel_priority`, then bitrate.
+    A listed value sorts above every unlisted one, so an unlisted value is used only when the title
+    has no listed one. Nothing is ever removed.
+    An Atmos track ranks where `codec_priority` lists `ATMOS`.
+    When the list leaves `ATMOS` out, Atmos tracks rank as unlisted, after every listed format.
+    When the list is unset, Atmos tracks come before every other track, as before.
+    A layout matches the way `-c` does, so `5.1` also matches `6.0`.
+    Audio-description tracks always sort to the end.
+    An unknown entry stops the run with an error.
+
+## `video`
+
+- **Type:** `dict` &nbsp;·&nbsp; **Default:** `{}`
+
+Ordered fallback lists for AUTO video selection.
+`--range-priority` and `--vcodec-priority` override them for one run, and the API takes them as
+`range_priority` and `vcodec_priority`.
+An empty value (`--range-priority ""`, or `[]` or `""` over the API) clears the config's list for that run.
+Leaving the flag or field out keeps the config's list.
+The same holds for the two `audio` lists.
+
+```yaml
+video:
+  range_priority: [DV+HDR10+, DV+HDR10, DV, HDR10+, HDR10, HLG, SDR]
+  codec_priority: [AVC, HEVC, VP8, VP9, AV1, OTHER]
+```
+
+| Sub-key | Values | Applies when |
+|---------|--------|--------------|
+| `range_priority` | `DV+HDR10+`, `DV+HDR10`, `DV`, `HDR10+`, `HDR10`, `VIVID`, `HLG`, `SDR` | No `-r` is set on the CLI, in `dl:`, in `serve:` or in the service's `dl:`, and no `--generate-dv`. |
+| `codec_priority` | The `-v` codec names, and `OTHER` for every unlisted codec | No `-v` is set. |
+
+With `range_priority`, the service is asked for every range the list names, and a range the title
+lacks is skipped instead of failing the run.
+`DV+HDR10+` and `DV+HDR10` are Dolby Vision tracks that carry an HDR10+ or HDR10 base.
+At each resolution and requested language, AUTO keeps the tracks of the highest-listed range, then of the
+highest-listed codec, then takes the highest bitrate.
+A request for `en` ranks `en-GB` and `en-AU` tracks together.
+Without `codec_priority` or `-v`, every codec competes, so a listed HDR10 track beats a higher-bitrate SDR one.
+A value the list leaves out is used only when the title has nothing listed at that resolution.
+When no listed range returns any video, or none at a resolution `-q` asks for, SDR is fetched as the last fallback.
+An explicit `-r` or `-v`, even with several values, still takes one track of each value.
+`HYBRID` is not a priority entry, because building a hybrid is an explicit `-r HYBRID` choice.
 
 ## `muxing`
 
