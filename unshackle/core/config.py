@@ -10,8 +10,8 @@ from typing import Any, Optional, Union
 
 import pycountry
 import yaml
-from appdirs import AppDirs
 from langcodes import standardize_tag, tag_is_valid
+from platformdirs import PlatformDirs
 
 from unshackle.core.service_repo import is_repo_spec
 from unshackle.core.utils.collections import ci_get
@@ -143,7 +143,7 @@ def cdm_entry_names_device(entry: Any, profile: Optional[str] = None) -> bool:
 class Config:
     class _Directories:
         # default directories, do not modify here, set via config
-        app_dirs = AppDirs("unshackle", False)
+        app_dirs = PlatformDirs("unshackle", appauthor=False)
         core_dir = Path(__file__).resolve().parent
         namespace_dir = core_dir.parent
         commands = namespace_dir / "commands"
