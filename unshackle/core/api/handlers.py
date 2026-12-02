@@ -38,7 +38,7 @@ from unshackle.core.approval import ApprovalNotice
 from unshackle.core.binaries import binary_version
 from unshackle.core.cacher import Cacher
 from unshackle.core.cdm.detect import cdm_type_stub, is_playready_cdm
-from unshackle.core.config import config, load_yaml, normalize_service_locale
+from unshackle.core.config import EXISTING_FILE_POLICIES, config, load_yaml, normalize_service_locale
 from unshackle.core.constants import AUDIO_CODEC_MAP, DYNAMIC_RANGE_MAP, VIDEO_CODEC_MAP, AnyTrack
 from unshackle.core.drm import BlowfishStripe, cbcs, is_null_key
 from unshackle.core.manifests.snapshot import capture
@@ -145,6 +145,7 @@ DEFAULT_DOWNLOAD_PARAMS = {
     "mux_video": None,
     "mux_audio": None,
     "mux_subtitles": None,
+    "existing_file_policy": None,
     "sample": None,
     "include_sample": False,
     "workers": None,
@@ -2482,6 +2483,11 @@ def validate_download_parameters(data: Dict[str, Any]) -> Optional[str]:
         if not target.is_relative_to(root):
             return "output_dir must be a path under the server's downloads directory."
         data["output_dir"] = str(target)
+
+    # cast_dl_params reads "" as unsent, so an empty policy would otherwise fall back to the config silently
+    policy = data.get("existing_file_policy")
+    if policy is not None and (not isinstance(policy, str) or policy not in EXISTING_FILE_POLICIES):
+        return f"Invalid existing_file_policy: must be one of {', '.join(EXISTING_FILE_POLICIES)}, not {policy!r}"
 
     if data.get("all_drm") and data.get("cdm"):
         return "all_drm needs a CDM for each DRM system, so it cannot be used with cdm, which selects one device."

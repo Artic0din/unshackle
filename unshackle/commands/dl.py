@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import html
 import logging
 import math
@@ -9,12 +10,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from concurrent import futures
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import date, timedelta
 from functools import partial
@@ -25,11 +27,12 @@ from operator import attrgetter
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Callable, Collection, Optional, Sequence, TypedDict, Union, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import click
 import mediaexport
 from click.core import ParameterSource
+from filelock import FileLock
 from langcodes import Language, tag_is_valid
 from pymediainfo import MediaInfo
 from rich.console import Group
@@ -44,7 +47,14 @@ from rich.tree import Tree
 from unshackle.core import __version__, binaries, providers
 from unshackle.core.cdm import DecryptLabsRemoteCDM
 from unshackle.core.cdm.detect import cdm_type_stub, is_playready_cdm, is_remote_cdm, is_widevine_cdm
-from unshackle.core.config import cdm_entry_names_device, config, load_yaml, resolve_cdm_name, resolve_decryption
+from unshackle.core.config import (
+    EXISTING_FILE_POLICIES,
+    cdm_entry_names_device,
+    config,
+    load_yaml,
+    resolve_cdm_name,
+    resolve_decryption,
+)
 from unshackle.core.console import GradientPulseBarColumn, SyncLive, console, listing_panel, print_listing
 from unshackle.core.constants import (
     DEFAULT_SAMPLE,
@@ -536,6 +546,149 @@ def mux_skipped(no_mux: bool, title: Any) -> bool:
     return no_mux and not isinstance(title, Song)
 
 
+def place_output(source: Path, target: Path, policy: str, copy: bool = False) -> Optional[Path]:
+    """Move (or copy) ``source`` to ``target`` under an existing-file policy and return where it landed.
+
+    ``replace`` overwrites, ``skip`` leaves an existing ``target`` and returns None, and ``keep_both`` takes
+    the first free ``<stem> (n)<suffix>``. A move consumes ``source`` even when it is skipped. The file is renamed
+    or hard-linked into place from a temp file in the same folder, so no partial file appears at ``target``
+    and a symlink there is replaced, not followed. A directory at ``target`` raises ``IsADirectoryError``.
+    """
+    if target.is_dir() and not target.is_symlink():
+        raise IsADirectoryError(errno.EISDIR, "A directory is in the way of the output file", str(target))
+    if policy == "skip" and (target.exists() or target.is_symlink()):
+        if not copy:
+            source.unlink(missing_ok=True)
+        return None
+    staged: Optional[Path] = None
+    try:
+        if copy:
+            staged = stage_beside(source, target)
+        try:
+            placed = put_file(staged or source, target, policy)
+        except OSError as e:
+            if staged or e.errno != errno.EXDEV:
+                raise
+            staged = stage_beside(source, target)
+            placed = put_file(staged, target, policy)
+    finally:
+        if staged:
+            staged.unlink(missing_ok=True)
+    if not copy:
+        source.unlink(missing_ok=True)
+    return placed
+
+
+def stage_beside(source: Path, target: Path) -> Path:
+    """Copy ``source`` to a hidden temp file in ``target``'s folder, so it can be renamed or linked into place."""
+    fd, name = tempfile.mkstemp(prefix=".unshackle-stage-", suffix=".part", dir=target.parent)
+    os.close(fd)
+    staged = Path(name)
+    try:
+        shutil.copy2(source, staged)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return staged
+
+
+COUNTER_TAIL = re.compile(r"^(.*?)( \(\d+\))$")
+
+
+def fit_utf8_name(stem: str, suffix: str, limit: int = 255) -> str:
+    """Trim ``stem`` cleanly on UTF-8 boundaries so ``stem + suffix`` fits in ``limit`` bytes, keeping any `` (n)`` tail."""
+    if len(f"{stem}{suffix}".encode("utf-8")) <= limit:
+        return f"{stem}{suffix}"
+    if match := COUNTER_TAIL.match(stem):
+        stem, counter = match.group(1), match.group(2)
+        suffix = f"{counter}{suffix}"
+    suffix_bytes = suffix.encode("utf-8")
+    if len(suffix_bytes) >= limit:
+        suffix = suffix_bytes[: max(0, limit - 1)].decode("utf-8", errors="ignore")
+        suffix_bytes = suffix.encode("utf-8")
+    budget = max(1, limit - len(suffix_bytes))
+    stem_bytes = stem.encode("utf-8")
+    if len(stem_bytes) > budget:
+        stem = stem_bytes[:budget].decode("utf-8", errors="ignore").rstrip(" .") or "f"
+    return f"{stem}{suffix}"
+
+
+def numbered_candidate(target: Path, n: int) -> Path:
+    """Build ``<stem> (n)<suffix>`` fitting within the 255-byte POSIX/Windows filename limit."""
+    counter = f" ({n})"
+    suffix = target.suffix
+    max_suffix = 255 - len(counter.encode("utf-8")) - 1
+    suffix_bytes = suffix.encode("utf-8")
+    if len(suffix_bytes) > max_suffix:
+        suffix = suffix_bytes[:max_suffix].decode("utf-8", errors="ignore")
+    return target.with_name(fit_utf8_name(target.stem, f"{counter}{suffix}"))
+
+
+@contextmanager
+def placement_lock(directory: Path) -> Iterator[None]:
+    """Serialize output placement in ``directory`` across all processes without creating dotfiles on POSIX."""
+    try:
+        import fcntl
+    except ImportError:
+        with FileLock(str(directory / ".unshackle-place.lock")):
+            yield
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except PermissionError:
+        with FileLock(str(directory / ".unshackle-place.lock")):
+            yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def put_file(source: Path, target: Path, policy: str) -> Optional[Path]:
+    """Put ``source`` at ``target`` under ``policy``, leaving ``source`` in place unless renamed into place.
+
+    Raises ``OSError`` with ``EXDEV`` when ``source`` is on another filesystem and must be staged first.
+    """
+    with placement_lock(target.parent):
+        if policy == "replace":
+            os.replace(source, target)
+            return target
+        candidate, n = target, 0
+        while not claim_name(source, candidate):
+            if policy == "skip":
+                return None
+            n += 1
+            candidate = numbered_candidate(target, n)
+        return candidate
+
+
+def claim_name(source: Path, candidate: Path) -> bool:
+    """Link ``source`` to ``candidate`` only if nothing is there; False when the name is taken.
+
+    Caller holds ``placement_lock(candidate.parent)``, so both ``os.link`` and the no-hardlink ``os.replace``
+    fallback are serialized against concurrent ``replace``, ``skip``, and ``keep_both`` writers.
+    """
+    try:
+        os.link(source, candidate)
+        return True
+    except FileExistsError:
+        return False
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        if e.errno == errno.EXDEV:
+            raise
+    if candidate.exists() or candidate.is_symlink():
+        return False
+    os.replace(source, candidate)
+    return True
+
+
 def take_unmuxable_audio(tracks: Tracks) -> list[Audio]:
     """Remove and return the Audio Vivid tracks, which no muxer carries, to be saved beside the output."""
     kept = [a for a in tracks.audio if a.codec == Audio.Codec.AV3A]
@@ -933,10 +1086,11 @@ class dl:
         if not target_codec and not subtitle.codec and source_path and source_path.suffix:
             extension = source_path.suffix.lstrip(".")
 
-        stem = f"{base_filename}.{lang_suffix}{forced_suffix}{sdh_suffix}"
         if template := config.subtitle.get("file_name_template"):
             stem = render_file_stem(template, subtitle, base_filename)
-        return output_dir / f"{stem}.{extension}"
+            return output_dir / fit_utf8_name(stem, f".{extension}")
+        tail = f".{lang_suffix}{forced_suffix}{sdh_suffix}.{extension}"
+        return output_dir / fit_utf8_name(base_filename, tail)
 
     def output_subtitle_sidecars(
         self,
@@ -945,13 +1099,14 @@ class dl:
         sidecar_format: str,
         original_paths: Optional[dict[str, Path]] = None,
         used: Optional[set[Path]] = None,
+        policy: str = "replace",
     ) -> dict[Optional[Path], list[Path]]:
         """
         Output subtitles as sidecar files beside each (mux output, its base file name, its directory) target,
         converting if needed, and return the files saved for each mux output.
 
         Each target names its sidecars from its own base. Conversion runs on a temp copy, so each subtitle's own
-        file stays untouched and mkvmerge can still mux it.
+        file stays untouched and mkvmerge can still mux it. ``policy`` is the existing-file policy for each sidecar.
         """
         saved: dict[Optional[Path], list[Path]] = {}
         reserved = used if used is not None else set()
@@ -959,7 +1114,7 @@ class dl:
         for muxed_path, base_filename, output_dir in targets:
             output_dir.mkdir(parents=True, exist_ok=True)
             if created := self.output_target_sidecars(
-                subtitles, base_filename, output_dir, sidecar_format, original_paths, reserved
+                subtitles, base_filename, output_dir, sidecar_format, original_paths, reserved, policy=policy
             ):
                 saved[muxed_path] = created
                 self.log.info(f"Saved {len(created)} sidecar subtitle files")
@@ -971,9 +1126,16 @@ class dl:
         base_filename: str,
         output_dir: Path,
         sidecar_format: str,
-        original_paths: Optional[dict[str, Path]],
+        original_paths: Optional[dict[str, Path]] = None,
         used: Optional[set[Path]] = None,
+        policy: str = "replace",
     ) -> list[Path]:
+        """
+        Output subtitles as sidecar files, converting if needed, and return the paths written.
+
+        Conversion runs on a temp copy, so each subtitle's own file stays untouched and mkvmerge can still mux it.
+        ``policy`` is the existing-file policy for each sidecar, see ``place_output``.
+        """
         created_paths: list[Path] = []
         if used is None:
             used = set()
@@ -1003,8 +1165,9 @@ class dl:
                 used,
             )
 
+            placed: Optional[Path] = None
             if not target_codec or subtitle.codec == target_codec:
-                shutil.copy2(source_path, sidecar_path)
+                placed = place_output(source_path, sidecar_path, policy, copy=True)
             else:
                 temp_path = config.directories.temp / f"sidecar_{subtitle.id}{source_path.suffix}"
                 shutil.copy2(source_path, temp_path)
@@ -1024,13 +1187,16 @@ class dl:
                 try:
                     temp_sub.convert(target_codec, forced=True)
                     if temp_sub.path and temp_sub.path.exists():
-                        shutil.copy2(temp_sub.path, sidecar_path)
+                        placed = place_output(temp_sub.path, sidecar_path, policy, copy=True)
                 finally:
                     if temp_sub.path and temp_sub.path.exists():
                         temp_sub.path.unlink(missing_ok=True)
                     temp_path.unlink(missing_ok=True)
 
-            created_paths.append(sidecar_path)
+            if placed:
+                created_paths.append(placed)
+            elif sidecar_path.exists():
+                self.log.info(f"Skipped {sidecar_path.name}: it already exists")
 
         return created_paths
 
@@ -1046,6 +1212,7 @@ class dl:
         sample_dir: str,
         record: bool,
         used: Optional[set[Path]] = None,
+        policy: str = "replace",
     ) -> dict[Optional[Path], list[Path]]:
         """Save the subtitles of ``title`` as sidecar files beside each muxed file, and return them by muxed file.
 
@@ -1087,6 +1254,7 @@ class dl:
                     sidecar_format,
                     original_paths=original_paths or None,
                     used=used,
+                    policy=policy,
                 )
             )
 
@@ -1095,6 +1263,79 @@ class dl:
                 if path not in self.completed_files:
                     self.completed_files.append(path)
         return sidecar_files
+
+    def place_muxed_output(
+        self,
+        muxed_path: Path,
+        final_path: Path,
+        policy: str,
+        sidecar_subtitles: list[Subtitle],
+        sidecar_format: str,
+        original_paths: dict[str, Path],
+        standalone: list[Any],
+        *,
+        record_sidecars: bool = False,
+        used_sidecar_paths: Optional[set[Path]] = None,
+    ) -> tuple[Optional[Path], list[Path]]:
+        """Place one muxed output under ``policy``, then its sidecar subtitles and standalone tracks beside it.
+
+        Returns where the output landed (None when ``skip`` left an existing file) and the files placed beside
+        it, named after the placed file so a ``keep_both`` copy gets matching sidecars. Sidecar sources are only
+        copied, so a later output still has them. ``standalone`` tracks go with the first output placed and are
+        emptied then; the caller deletes whatever no output took.
+        """
+        placed = place_output(muxed_path, final_path, policy)
+        if not placed:
+            self.log.info(f"Skipped {final_path.name}: it already exists")
+            return None, []
+        self.completed_files.append(placed)
+        beside: list[Path] = []
+        if sidecar_subtitles:
+            with console.status("Saving subtitle sidecar files..."):
+                beside = self.output_target_sidecars(
+                    sidecar_subtitles,
+                    placed.stem,
+                    placed.parent,
+                    sidecar_format,
+                    original_paths=original_paths or None,
+                    used=used_sidecar_paths,
+                    policy=policy,
+                )
+            if beside:
+                self.log.info(f"Saved {len(beside)} sidecar subtitle files")
+                if record_sidecars:
+                    for path in beside:
+                        if path not in self.completed_files:
+                            self.completed_files.append(path)
+        used_standalone: set[Path] = {placed}
+        for kept in standalone:
+            assert kept.path is not None
+            ext = no_mux_extension(kept, kept.path, MediaInfo.parse(kept.path))
+            kept_target = free_path(
+                placed.with_name(fit_utf8_name(placed.stem, f"{track_file_suffix(kept)}{ext}")),
+                used_standalone,
+            )
+            kept_path = place_output(kept.path, kept_target, policy)
+            if not kept_path:
+                self.log.info(f"Skipped {kept_target.name}: it already exists")
+                continue
+            used_standalone.add(kept_path)
+            self.completed_files.append(kept_path)
+            beside.append(kept_path)
+            vivid = isinstance(kept, Audio) and kept.codec == Audio.Codec.AV3A
+            self.log.info(f"Saved {kept_path.name}{': no muxer carries Audio Vivid' if vivid else ''}")
+        standalone.clear()
+        return placed, beside
+
+    def save_lyrics(self, lyrics: str, staged: Path, target: Path, policy: str) -> Optional[Path]:
+        """Write synced lyrics to ``staged`` (a temp path unique to this job) and place them at ``target``."""
+        staged.write_text(f"{lyrics}\n", encoding="utf-8")
+        placed = place_output(staged, target, policy)
+        if placed:
+            self.log.info(f"Saved lyrics to {placed.name}")
+        else:
+            self.log.info(f"Skipped {target.name}: it already exists")
+        return placed
 
     def post_script_ids(self) -> dict[str, Any]:
         """Tagging IDs as they stand right now.
@@ -1586,6 +1827,13 @@ class dl:
         "--mux-subtitles/--no-mux-subtitles",
         default=None,
         help="Mux subtitle tracks, or save them as sidecar files. Defaults to config muxing.mux_subtitles (on).",
+    )
+    @click.option(
+        "--existing-file-policy",
+        type=click.Choice(EXISTING_FILE_POLICIES),
+        default=None,
+        help="When an output file already exists: replace it, skip the new one, or keep both with a numbered name. "
+        "Defaults to config existing_file_policy (replace).",
     )
     @click.option(
         "--sample",
@@ -2211,9 +2459,11 @@ class dl:
         acodec_priority: Optional[list[str]] = None,
         audio_quality_priority: Optional[list[str]] = None,
         range_fallback: bool = False,
+        existing_file_policy: Optional[str] = None,
         *_: Any,
         **__: Any,
     ) -> None:
+        existing_file_policy = existing_file_policy or config.existing_file_policy
         if all_drm:
             DOWNLOAD_ALL_DRM.set()
         else:
@@ -4243,24 +4493,18 @@ class dl:
                             if mux_failed:
                                 sys.exit(1)
 
-                            if sidecars_wanted:
-                                sidecar_files = self.save_sidecars(
-                                    title,
-                                    muxed_paths,
-                                    sidecar_format,
-                                    sidecar_original_paths,
-                                    no_folder,
-                                    no_source,
-                                    sample,
-                                    sample_dir,
-                                    record=not mux_subtitles,
-                                    used=used_sidecar_paths,
-                                )
-
+                            # sidecar sources outlive the mux: each placed output gets its own sidecars
+                            sidecar_subtitles = (
+                                [s for s in title.tracks.subtitles if s.path and s.path.exists()]
+                                if sidecars_wanted
+                                else []
+                            )
                             for track in title.tracks:
-                                track.delete()
+                                if track not in sidecar_subtitles and track not in standalone:
+                                    track.delete()
 
-                            delete_title_temp_files(title.tracks, sidecar_original_paths)
+                            for attachment in title.tracks.attachments:
+                                attachment.delete()
                     finally:
                         # Hybrid() writes a temp HEVC per resolution, so delete each one here.
                         for temp_path in hybrid_temp_paths:
@@ -4324,9 +4568,13 @@ class dl:
                         )
 
                         final_path = free_path(final_path, saved_paths)
-                        shutil.move(track_path, final_path)
-                        self.completed_files.append(final_path)
-                        self.log.debug(f"Saved: {final_path.name}")
+                        placed = place_output(track_path, final_path, existing_file_policy)
+                        if not placed:
+                            self.log.info(f"Skipped {final_path.name}: it already exists")
+                            continue
+                        saved_paths.add(placed)
+                        self.completed_files.append(placed)
+                        self.log.debug(f"Saved: {placed.name}")
                     # plan_mux can skip the mux after fonts were attached and original subtitles copied.
                     delete_title_temp_files(title.tracks, sidecar_original_paths)
                 else:
@@ -4359,23 +4607,24 @@ class dl:
                             while final_path in used_final_paths:
                                 final_path = final_dir / f"{final_filename.rstrip()}{sep}{i}{muxed_path.suffix}"
                                 i += 1
-
-                        try:
-                            os.replace(muxed_path, final_path)
-                        except OSError:
-                            if final_path.exists():
-                                final_path.unlink()
-                            shutil.move(muxed_path, final_path)
                         used_final_paths.add(final_path)
-                        self.completed_files.append(final_path)
-                        for kept, kept_path in zip(
-                            standalone, save_standalone(final_path, standalone, used_final_paths)
-                        ):
-                            self.completed_files.append(kept_path)
-                            sidecar_files.setdefault(muxed_path, []).append(kept_path)
-                            vivid = isinstance(kept, Audio) and kept.codec == Audio.Codec.AV3A
-                            self.log.info(f"Saved {kept_path.name}{': no muxer carries Audio Vivid' if vivid else ''}")
-                        standalone = []
+                        placed, beside = self.place_muxed_output(
+                            muxed_path,
+                            final_path,
+                            existing_file_policy,
+                            sidecar_subtitles,
+                            sidecar_format,
+                            sidecar_original_paths,
+                            standalone,
+                            record_sidecars=not mux_subtitles,
+                            used_sidecar_paths=used_sidecar_paths,
+                        )
+                        if not placed:
+                            continue
+                        final_path = placed
+                        used_final_paths.add(final_path)
+                        if beside:
+                            sidecar_files.setdefault(muxed_path, []).extend(beside)
                         if muxed_path not in tagged_paths:
                             tags.tag_file(
                                 final_path,
@@ -4388,12 +4637,17 @@ class dl:
                                 session=service.session,
                             )
                         if include_sample:
-                            self.write_sample(final_path, title, media_info)
+                            self.write_sample(final_path, title, media_info, existing_file_policy)
                         if isinstance(title, Song) and title.synced_lyrics and title.lyrics_suffix:
-                            lyrics_path = final_path.with_suffix(title.lyrics_suffix)
-                            lyrics_path.write_text(f"{title.synced_lyrics}\n", encoding="utf-8")
-                            sidecar_files.setdefault(muxed_path, []).append(lyrics_path)
-                            self.log.info(f"Saved lyrics to {lyrics_path.name}")
+                            lyrics_target = final_path.with_name(fit_utf8_name(final_path.stem, title.lyrics_suffix))
+                            lyrics_path = self.save_lyrics(
+                                title.synced_lyrics,
+                                muxed_path.with_suffix(title.lyrics_suffix),
+                                lyrics_target,
+                                existing_file_policy,
+                            )
+                            if lyrics_path:
+                                sidecar_files.setdefault(muxed_path, []).append(lyrics_path)
 
                         post_script_context = build_context(
                             title,
@@ -4410,6 +4664,11 @@ class dl:
                         post_script_sample = post_script_context
                         if final_path.parent not in post_script_folders:
                             post_script_folders.append(final_path.parent)
+
+                # standalone tracks no placed output took, and the sidecar sources every output copied from
+                for unused in (*standalone, *sidecar_subtitles):
+                    unused.delete()
+                delete_title_temp_files(title.tracks, sidecar_original_paths)
 
                 if not skip_mux:
                     settle_post_script_group(title)
@@ -4454,11 +4713,12 @@ class dl:
 
         console.print(Padding(f"Processed all titles in [progress.elapsed]{dl_time}", (0, 5, 1, 5)))
 
-    def write_sample(self, source: Path, title: Title_T, media_info: MediaInfo) -> None:
+    def write_sample(self, source: Path, title: Title_T, media_info: MediaInfo, policy: str = "replace") -> None:
         """Cut a 60 second sample from a finished file into a ``Sample`` folder next to it.
 
         The sample starts 2 minutes in. A file shorter than 3 minutes gives its middle 60 seconds.
         mkvmerge cuts only Matroska: an MP4 (3D video, or audio Matroska cannot carry) gets no sample.
+        ``policy`` is the existing-file policy for the sample, see ``place_output``.
         """
         if source.suffix.lower() != ".mkv":
             self.log.warning(f"No sample for {source.name}: mkvmerge cuts only Matroska files")
@@ -4469,22 +4729,30 @@ class dl:
         length = end - start
         if duration < end:
             start = max(0.0, (duration - length) / 2)
-        output = source.parent / SAMPLE_DIR / f"{sample_name(source.stem, title)}{source.suffix}"
+        sep = config.get_template_separator(template_type(title))
+        output = source.parent / SAMPLE_DIR / fit_utf8_name(source.stem, f"{sep}SAMPLE{source.suffix}")
         output.parent.mkdir(exist_ok=True)
-        with processing_slot("mux", config.mux_concurrency):
-            returncode = subprocess.run(
-                [
-                    str(binaries.MKVToolNix),
-                    "-q",
-                    "-o",
-                    str(output),
-                    "--split",
-                    f"parts:{start:.3f}s-{start + length:.3f}s",
-                    source,
-                ]
-            ).returncode
-        if returncode > 1 or not output.exists():
-            self.log.warning(f"mkvmerge wrote no sample for {source.name}")
+        config.directories.temp.mkdir(parents=True, exist_ok=True)
+        staged = config.directories.temp / f"sample_{uuid4().hex}{source.suffix}"
+        try:
+            with processing_slot("mux", config.mux_concurrency):
+                returncode = subprocess.run(
+                    [
+                        str(binaries.MKVToolNix),
+                        "-q",
+                        "-o",
+                        str(staged),
+                        "--split",
+                        f"parts:{start:.3f}s-{start + length:.3f}s",
+                        source,
+                    ]
+                ).returncode
+            if returncode > 1 or not staged.exists():
+                self.log.warning(f"mkvmerge wrote no sample for {source.name}")
+            elif not place_output(staged, output, policy):
+                self.log.info(f"Skipped {output.name}: it already exists")
+        finally:
+            staged.unlink(missing_ok=True)
 
     def anime_hint(self, title: Optional[Title_T] = None) -> bool:
         """Whether metadata lookups for this title should prefer AniList."""

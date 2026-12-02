@@ -459,6 +459,26 @@ dual_multi_mode: strict
     Norwegian `nb` (Bokmål) and `nn` (Nynorsk) count as `no`.
     Cantonese (`yue`) stays separate, so `cmn` and `yue` audio give `{dual}`.
 
+## `existing_file_policy`
+
+- **Type:** `str` &nbsp;·&nbsp; **Default:** `replace`
+
+What unshackle does when a finished file's destination already exists.
+It applies to muxed files, `--no-mux` track files, sidecar subtitles, Audio Vivid tracks, `--include-sample` samples and synced lyrics.
+Sidecars are named after the file they sit beside, so a `keep_both` copy `Movie (1).mkv` gets `Movie (1).en.srt`.
+A directory at the destination stops the run instead of being replaced.
+`--existing-file-policy` overrides it for one run, and `existing_file_policy` for one REST download.
+
+| Value | Action |
+|-------|--------|
+| `replace` | Overwrite the existing file, without a prompt. |
+| `skip` | Leave the existing file and discard the new one. The skipped file is not in the run's output files. |
+| `keep_both` | Write the new file as `<name> (1).<ext>`, or the first free `(n)`. |
+
+```yaml
+existing_file_policy: keep_both
+```
+
 ## `hdr10plus_probe`
 
 - **Type:** `bool` &nbsp;·&nbsp; **Default:** `true`

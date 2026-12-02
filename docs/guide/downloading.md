@@ -859,6 +859,7 @@ By default, `mkvmerge` muxes the tracks of a movie or an episode into a single M
 | --- | --- | --- |
 | `--no-mux` | Do not mux; keep the individual track files. | - |
 | `--no-mux-video` / `--no-mux-audio` / `--no-mux-subtitles` | Leave one track type out of the mux and save its tracks as separate files. | config `muxing.mux_video` / `mux_audio` / `mux_subtitles` (on) |
+| `--existing-file-policy` | When an output file already exists: `replace` it, `skip` the new one, or `keep_both` with a numbered name. | config [`existing_file_policy`](../reference/configuration/download.md#existing_file_policy) (`replace`) |
 | `--sample` | Download a short sample: 60 seconds from 2 minutes in, or `--sample START-END` for a window in seconds. | - |
 | `--include-sample` | Download the full title, then also cut a 60 second sample from each muxed file into a `Sample` folder. | - |
 | `--split-audio` | Write a separate output file per audio codec instead of merging all audio. | config `muxing.merge_audio` (on) |

@@ -1196,6 +1196,11 @@ async def download(request: web.Request) -> web.Response:
               mux_subtitles:
                 type: boolean
                 description: Mux subtitles tracks, or save them as sidecar files beside the muxed file. Overrides config `muxing.mux_subtitles` (default - null)
+              existing_file_policy:
+                type: string
+                nullable: true
+                enum: [replace, skip, keep_both, null]
+                description: When an output file already exists, replace it, skip the new one, or keep both with a numbered name (default - config existing_file_policy, replace)
               include_sample:
                 type: boolean
                 description: Also cut a 60 second sample from each muxed file into a Sample folder next to it (default - false)

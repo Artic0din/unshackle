@@ -14,6 +14,7 @@ This changelog is automatically generated using [git-cliff](https://git-cliff.or
 - Added provider login without a title and device approval prompts that can show a URL, code and expiry time.
 - *auth*: Expose redacted authentication lifecycle observations
 - *runtime*: Added `decryption.concurrency` to cap decryptions at once, made `muxing.concurrency` cap merges across concurrent jobs, and applied `network.connect_timeout` and `network.read_timeout` to requests sessions.
+- *dl*: Added `--existing-file-policy`, `existing_file_policy` config and REST parameter to replace, skip or keep both when an output file already exists
 
 ### Bug Fixes
 

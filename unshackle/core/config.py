@@ -41,6 +41,7 @@ LANGUAGE_KEYS = frozenset(
 )
 
 OPAQUE_KEYS = frozenset({"tag_rules"})
+EXISTING_FILE_POLICIES = ("replace", "skip", "keep_both")
 
 
 def restore_bool_languages(data: Any) -> Any:
@@ -284,6 +285,13 @@ class Config:
         self.hdr10plus_probe: bool = kwargs.get("hdr10plus_probe", True)
         if not isinstance(self.hdr10plus_probe, bool):
             raise SystemExit(f"ERROR: hdr10plus_probe must be true or false, not {self.hdr10plus_probe!r}")
+        policy = kwargs.get("existing_file_policy")
+        self.existing_file_policy: str = "replace" if policy is None else policy
+        if not isinstance(self.existing_file_policy, str) or self.existing_file_policy not in EXISTING_FILE_POLICIES:
+            raise SystemExit(
+                f"ERROR: existing_file_policy must be one of {', '.join(EXISTING_FILE_POLICIES)}, "
+                f"not {self.existing_file_policy!r}"
+            )
         self.output_template: dict = kwargs.get("output_template") or {}
         folder_cfg = self.output_template.pop("folder", "")
         self.folder_template: str = ""
