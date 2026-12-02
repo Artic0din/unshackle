@@ -1,21 +1,28 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 
-@pytest.mark.parametrize("xdg", [False, True])
+@pytest.mark.parametrize("xdg", ["unset", "explicit", "empty", "padded"])
 @pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Only Linux and macOS are supported")
-def test_user_paths_preserve_existing_locations(tmp_path, xdg):
+def test_user_paths_preserve_existing_locations(tmp_path: Path, xdg: str) -> None:
     env = dict(os.environ, HOME=str(tmp_path))
     env.pop("XDG_CONFIG_HOME", None)
     env.pop("XDG_DATA_HOME", None)
-    if xdg:
-        env.update(XDG_CONFIG_HOME=str(tmp_path / "config"), XDG_DATA_HOME=str(tmp_path / "data"))
-
-    config_root = tmp_path / ("config" if xdg else ".config")
-    data_root = tmp_path / ("data" if xdg else ".local/share")
+    config_root = tmp_path / ".config"
+    data_root = tmp_path / ".local/share"
+    if xdg == "explicit":
+        config_root, data_root = tmp_path / "config", tmp_path / "data"
+        env.update(XDG_CONFIG_HOME=str(config_root), XDG_DATA_HOME=str(data_root))
+    elif xdg == "empty":
+        config_root = data_root = Path()
+        env.update(XDG_CONFIG_HOME="", XDG_DATA_HOME="")
+    elif xdg == "padded":
+        config_root, data_root = tmp_path / "config ", tmp_path / "data "
+        env.update(XDG_CONFIG_HOME=str(config_root), XDG_DATA_HOME=str(data_root))
     if sys.platform == "darwin":
         config_root = data_root = tmp_path / "Library/Application Support"
 

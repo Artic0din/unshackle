@@ -11,10 +11,10 @@ from typing import Any, Optional, Union
 import pycountry
 import yaml
 from langcodes import standardize_tag, tag_is_valid
-from platformdirs import PlatformDirs
 
 from unshackle.core.service_repo import is_repo_spec
 from unshackle.core.utils.collections import ci_get
+from unshackle.core.utils.user_paths import USER_CONFIG_DIR
 
 # YAML reads a bare `no` (Norwegian) or `yes` (Nyankpa) as a boolean, so `lang: no` would
 # silently drop the language. These two are the only valid language tags that YAML coerces,
@@ -143,7 +143,6 @@ def cdm_entry_names_device(entry: Any, profile: Optional[str] = None) -> bool:
 class Config:
     class _Directories:
         # default directories, do not modify here, set via config
-        app_dirs = PlatformDirs("unshackle", appauthor=False)
         core_dir = Path(__file__).resolve().parent
         namespace_dir = core_dir.parent
         commands = namespace_dir / "commands"
@@ -522,7 +521,7 @@ def load_yaml(path: Path, text: Optional[str] = None) -> Any:
 WORKER_CONFIG_ENV = "UNSHACKLE_WORKER_CONFIG"
 # noinspection PyProtectedMember
 PACKAGE_CONFIG_PATH = Config._Directories.namespace_dir / Config._Filenames.root_config
-USER_CONFIG_PATH = Path(Config._Directories.app_dirs.user_config_dir) / Config._Filenames.root_config
+USER_CONFIG_PATH = USER_CONFIG_DIR / Config._Filenames.root_config
 # noinspection PyProtectedMember
 POSSIBLE_CONFIG_PATHS = (
     PACKAGE_CONFIG_PATH,
