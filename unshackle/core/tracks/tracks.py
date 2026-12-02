@@ -959,6 +959,7 @@ class Tracks:
         title_language: Optional[Language] = None,
         skip_subtitles: bool = False,
         output_path: Optional[Path] = None,
+        embedded_audio: bool = True,
     ) -> tuple[Path, int, list[str]]:
         """
         Multiplex all the Tracks into a Matroska Container file.
@@ -980,6 +981,7 @@ class Tracks:
             output_path: Explicit destination for the muxed container. When None (default)
                 unshackle derives the path from the first track, so callers muxing several track groups that
                 share a video list must pass distinct paths to avoid clobbering each other.
+            embedded_audio: Keep the audio streams inside the video files. False leaves them out of the container.
         """
         if self.videos and not self.audio and audio_expected:
             video_track = None
@@ -1116,7 +1118,9 @@ class Tracks:
                 )
 
             a = ids.get("audio")
-            if vt.data.get("audio_language") and a is not None:
+            if not embedded_audio:
+                video_args.append("--no-audio")
+            elif vt.data.get("audio_language") and a is not None:
                 video_args.extend(
                     [
                         "--language",

@@ -531,10 +531,13 @@ def mux_switches(
 ) -> tuple[bool, bool, bool, bool]:
     """Resolve ``(no_mux, mux_video, mux_audio, mux_subtitles)``. An unset flag takes its ``muxing.mux_<type>`` config,
     on by default, and muxing no track type is --no-mux."""
-    video, audio, subtitles = (
-        muxing.get(f"mux_{kind}", True) if flag is None else flag
-        for kind, flag in (("video", mux_video), ("audio", mux_audio), ("subtitles", mux_subtitles))
-    )
+    resolved = []
+    for kind, flag in (("video", mux_video), ("audio", mux_audio), ("subtitles", mux_subtitles)):
+        setting = muxing.get(f"mux_{kind}")
+        if setting is not None and not isinstance(setting, bool):
+            raise click.ClickException(f"muxing.mux_{kind} must be true or false, not {setting!r}")
+        resolved.append(flag if flag is not None else setting is not False)
+    video, audio, subtitles = resolved
     return no_mux or not (video or audio or subtitles), video, audio, subtitles
 
 
@@ -549,7 +552,7 @@ def plan_mux(
     """Return whether to skip the mux, and take out of ``title.tracks`` the tracks saved on their own beside it.
 
     Audio Vivid comes out, and so does the video or audio a switch leaves out of the mux, except for a Song, which
-    has no mux step. When nothing muxable is left, every track goes back and the mux is skipped, as with --no-mux.
+    has no mux step. When no track is left to mux, every track goes back and the mux is skipped, as with --no-mux.
     """
     if mux_skipped(no_mux, title):
         return True, []
@@ -564,10 +567,42 @@ def plan_mux(
     if switched and not mux_audio:
         standalone += tracks.audio
         tracks.audio = []
-    if standalone and not (tracks.videos or tracks.audio or (subtitles_muxed and tracks.subtitles)):
+    if (standalone or tracks.subtitles) and not (
+        tracks.videos or tracks.audio or (subtitles_muxed and tracks.subtitles)
+    ):
         tracks.videos, tracks.audio = videos, audio
         return True, []
     return False, standalone
+
+
+def free_path(path: Path, taken: set[Path]) -> Path:
+    """Claim ``path``, or ``<stem>.2<ext>``, ``<stem>.3<ext>``... when this download already saved a file there."""
+    candidate, n = path, 2
+    while candidate in taken:
+        candidate = path.with_name(f"{path.stem}.{n}{path.suffix}")
+        n += 1
+    taken.add(candidate)
+    return candidate
+
+
+def save_standalone(final_path: Path, tracks: list[Union[Video, Audio]], taken: set[Path]) -> list[Path]:
+    """Move each track saved on its own beside ``final_path``, under a name no other file of this download has."""
+    saved = []
+    for track in tracks:
+        assert track.path is not None
+        ext = no_mux_extension(track, track.path, MediaInfo.parse(track.path))
+        path = free_path(final_path.with_name(f"{final_path.stem}{track_file_suffix(track)}{ext}"), taken)
+        shutil.move(track.path, path)
+        saved.append(path)
+    return saved
+
+
+def delete_title_temp_files(tracks: Tracks, sidecar_original_paths: dict[str, Path]) -> None:
+    """Delete the attachments in temp, subtitle fonts included, and the temp copies of the original subtitles."""
+    for attachment in tracks.attachments:
+        attachment.delete()
+    for temp_path in sidecar_original_paths.values():
+        temp_path.unlink(missing_ok=True)
 
 
 def track_file_suffix(track: Any) -> str:
@@ -853,6 +888,82 @@ class dl:
             created_paths.append(sidecar_path)
 
         return created_paths
+
+    def save_sidecars(
+        self,
+        title: Title_T,
+        muxed_paths: Sequence[Optional[Path]],
+        sidecar_format: str,
+        original_paths: dict[str, Path],
+        no_folder: bool,
+        no_source: bool,
+        sample: Optional[tuple[int, int]],
+        sample_dir: str,
+        record: bool,
+    ) -> dict[Optional[Path], list[Path]]:
+        """Save the subtitles of ``title`` as sidecar files beside each muxed file, and return them by muxed file.
+
+        The subtitles are read here, so a closed caption extracted after the download is saved too. ``record``
+        adds the sidecars to the completed files, for subtitles the user left out of the mux.
+        """
+        subtitles = [s for s in title.tracks.subtitles if s.path and s.path.exists()]
+        sidecar_files: dict[Optional[Path], list[Path]] = {}
+        if not subtitles:
+            return sidecar_files
+        sidecar_targets: list[tuple[Optional[Path], str, Path]] = []
+        for muxed_path in muxed_paths or [None]:
+            media_info = MediaInfo.parse(muxed_path) if muxed_path else None
+            if media_info:
+                base_filename = title.get_filename(media_info, show_service=not no_source)
+                if sample:
+                    base_filename = sample_name(base_filename, title)
+            else:
+                base_filename = str(title)
+
+            sidecar_dir = self.output_dir or config.directories.downloads
+            if (
+                not no_folder
+                and media_info
+                and (
+                    isinstance(title, (Episode, Song))
+                    or (isinstance(title, Movie) and config.get_folder_template("movies"))
+                )
+            ):
+                sidecar_dir /= title.get_filename(media_info, show_service=not no_source, folder=True)
+            sidecar_dir /= sample_dir
+            sidecar_targets.append((muxed_path, base_filename, sidecar_dir))
+
+        with console.status("Saving subtitle sidecar files..."):
+            first_path, first_base, first_dir = sidecar_targets[0]
+            first_dir.mkdir(parents=True, exist_ok=True)
+            created = self.output_subtitle_sidecars(
+                subtitles,
+                first_base,
+                first_dir,
+                sidecar_format,
+                original_paths=original_paths or None,
+            )
+            if created:
+                sidecar_files[first_path] = list(created)
+                self.log.info(f"Saved {len(created)} sidecar subtitle files")
+
+            for sidecar_path, base_filename, sidecar_dir in sidecar_targets[1:]:
+                sidecar_dir.mkdir(parents=True, exist_ok=True)
+                copies = []
+                for source in created:
+                    target = sidecar_dir / f"{base_filename}{source.name[len(first_base) :]}"
+                    if target != source:
+                        shutil.copy2(source, target)
+                    copies.append(target)
+                if copies:
+                    sidecar_files[sidecar_path] = copies
+                    self.log.info(f"Saved {len(copies)} sidecar subtitle files")
+
+        for paths in sidecar_files.values() if record else []:
+            for path in paths:
+                if path not in self.completed_files:
+                    self.completed_files.append(path)
+        return sidecar_files
 
     def post_script_ids(self) -> dict[str, Any]:
         """Tagging IDs as they stand right now.
@@ -3459,15 +3570,13 @@ class dl:
                 sidecar_mode = subtitle_output_mode(mux_subtitles)
                 sidecar_format = config.subtitle.get("sidecar_format", "srt")
                 skip_subtitle_mux = sidecar_mode == "sidecar" and (title.tracks.videos or title.tracks.audio)
-                sidecar_subtitles: list[Subtitle] = []
+                sidecars_wanted = sidecar_mode in ("sidecar", "both") and not no_mux
                 sidecar_original_paths: dict[str, Path] = {}
                 sidecar_files: dict[Optional[Path], list[Path]] = {}
-                if sidecar_mode in ("sidecar", "both") and not no_mux:
-                    sidecar_subtitles = [s for s in title.tracks.subtitles if s.path and s.path.exists()]
-                    if sidecar_format == "original":
-                        config.directories.temp.mkdir(parents=True, exist_ok=True)
-                        for subtitle in sidecar_subtitles:
-                            assert subtitle.path is not None
+                if sidecars_wanted and sidecar_format == "original":
+                    config.directories.temp.mkdir(parents=True, exist_ok=True)
+                    for subtitle in title.tracks.subtitles:
+                        if subtitle.path and subtitle.path.exists():
                             original_path = (
                                 config.directories.temp / f"sidecar_original_{subtitle.id}{subtitle.path.suffix}"
                             )
@@ -3625,7 +3734,9 @@ class dl:
                 muxed_audio_codecs: dict[Path, Optional[Audio.Codec]] = {}
                 tagged_paths: set[Path] = set()
                 append_audio_codec_suffix = True
-                skip_mux, standalone = plan_mux(title, no_mux, mux_video, mux_audio, sidecar_mode != "sidecar")
+                skip_mux, standalone = plan_mux(
+                    title, no_mux, mux_video, mux_audio, subtitles_muxed=mux_subtitles and not skip_subtitle_mux
+                )
 
                 if skip_mux:
                     for track in title.tracks:
@@ -3691,6 +3802,7 @@ class dl:
                             progress=partial(progress.update, task_id=task_id),
                             delete=False,
                             audio_expected=audio_expected,
+                            embedded_audio=mux_audio,
                             title_language=title.language,
                             skip_subtitles=skip_subtitle_mux,
                             output_path=unique_mux_output(task_tracks, mux_index),
@@ -3870,65 +3982,23 @@ class dl:
                             if mux_failed:
                                 sys.exit(1)
 
-                            if sidecar_subtitles and not no_mux:
-                                sidecar_targets: list[tuple[Optional[Path], str, Path]] = []
-                                for muxed_path in muxed_paths or [None]:
-                                    media_info = MediaInfo.parse(muxed_path) if muxed_path else None
-                                    if media_info:
-                                        base_filename = title.get_filename(media_info, show_service=not no_source)
-                                        if sample:
-                                            base_filename = sample_name(base_filename, title)
-                                    else:
-                                        base_filename = str(title)
-
-                                    sidecar_dir = self.output_dir or config.directories.downloads
-                                    if (
-                                        not no_folder
-                                        and media_info
-                                        and (
-                                            isinstance(title, (Episode, Song))
-                                            or (isinstance(title, Movie) and config.get_folder_template("movies"))
-                                        )
-                                    ):
-                                        sidecar_dir /= title.get_filename(
-                                            media_info, show_service=not no_source, folder=True
-                                        )
-                                    sidecar_dir /= sample_dir
-                                    sidecar_targets.append((muxed_path, base_filename, sidecar_dir))
-
-                                with console.status("Saving subtitle sidecar files..."):
-                                    first_path, first_base, first_dir = sidecar_targets[0]
-                                    first_dir.mkdir(parents=True, exist_ok=True)
-                                    created = self.output_subtitle_sidecars(
-                                        sidecar_subtitles,
-                                        first_base,
-                                        first_dir,
-                                        sidecar_format,
-                                        original_paths=sidecar_original_paths or None,
-                                    )
-                                    if created:
-                                        sidecar_files[first_path] = list(created)
-                                        self.log.info(f"Saved {len(created)} sidecar subtitle files")
-
-                                    for sidecar_path, base_filename, sidecar_dir in sidecar_targets[1:]:
-                                        sidecar_dir.mkdir(parents=True, exist_ok=True)
-                                        copies = []
-                                        for source in created:
-                                            target = sidecar_dir / f"{base_filename}{source.name[len(first_base) :]}"
-                                            if target != source:
-                                                shutil.copy2(source, target)
-                                            copies.append(target)
-                                        if copies:
-                                            sidecar_files[sidecar_path] = copies
-                                            self.log.info(f"Saved {len(copies)} sidecar subtitle files")
+                            if sidecars_wanted:
+                                sidecar_files = self.save_sidecars(
+                                    title,
+                                    muxed_paths,
+                                    sidecar_format,
+                                    sidecar_original_paths,
+                                    no_folder,
+                                    no_source,
+                                    sample,
+                                    sample_dir,
+                                    record=not mux_subtitles,
+                                )
 
                             for track in title.tracks:
                                 track.delete()
 
-                            for attachment in title.tracks.attachments:
-                                attachment.delete()
-                            for temp_path in sidecar_original_paths.values():
-                                temp_path.unlink(missing_ok=True)
+                            delete_title_temp_files(title.tracks, sidecar_original_paths)
                     finally:
                         # Hybrid() writes a temp HEVC per resolution, so delete each one here.
                         for temp_path in hybrid_temp_paths:
@@ -3978,6 +4048,7 @@ class dl:
                     final_dir /= sample_dir
                     final_dir.mkdir(parents=True, exist_ok=True)
 
+                    saved_paths: set[Path] = set()
                     for track_path in muxed_paths:
                         fix_data_reference_indexes(track_path)
                         media_info = MediaInfo.parse(track_path)
@@ -3992,12 +4063,12 @@ class dl:
                         else:
                             final_path = final_dir / f"{base_filename}{track_path.suffix}"
 
+                        final_path = free_path(final_path, saved_paths)
                         shutil.move(track_path, final_path)
                         self.completed_files.append(final_path)
                         self.log.debug(f"Saved: {final_path.name}")
-                    # plan_mux can skip the mux after the sidecar step copied the original subtitles.
-                    for temp_path in sidecar_original_paths.values():
-                        temp_path.unlink(missing_ok=True)
+                    # plan_mux can skip the mux after fonts were attached and original subtitles copied.
+                    delete_title_temp_files(title.tracks, sidecar_original_paths)
                 else:
                     used_final_paths: set[Path] = set()
                     for muxed_path in muxed_paths:
@@ -4037,11 +4108,9 @@ class dl:
                             shutil.move(muxed_path, final_path)
                         used_final_paths.add(final_path)
                         self.completed_files.append(final_path)
-                        for kept in standalone:
-                            assert kept.path is not None
-                            ext = no_mux_extension(kept, kept.path, MediaInfo.parse(kept.path))
-                            kept_path = final_path.with_name(f"{final_path.stem}{track_file_suffix(kept)}{ext}")
-                            shutil.move(kept.path, kept_path)
+                        for kept, kept_path in zip(
+                            standalone, save_standalone(final_path, standalone, used_final_paths)
+                        ):
                             self.completed_files.append(kept_path)
                             sidecar_files.setdefault(muxed_path, []).append(kept_path)
                             vivid = isinstance(kept, Audio) and kept.codec == Audio.Codec.AV3A

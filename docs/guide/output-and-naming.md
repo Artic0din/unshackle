@@ -522,6 +522,8 @@ The `--no-mux` flag skips muxing entirely and writes the individual track files,
 
 The `--no-mux-video`, `--no-mux-audio` and `--no-mux-subtitles` flags, and the `muxing.mux_video`, `mux_audio` and `mux_subtitles` config keys, leave one track type out of the mux.
 unshackle muxes the other types into the container and saves each left-out track beside it, named like a `--no-mux` track file.
+When two left-out tracks would share a name, the second gets `.2` before its extension, the third `.3`, and so on.
+With audio left out, the container also drops any audio stream inside the video file.
 Subtitles left out become sidecar files in the `subtitle.sidecar_format`.
 When no track of a muxed type was downloaded, unshackle makes no container and saves every track as with `--no-mux`.
 Leaving out all three types is the same as `--no-mux`.

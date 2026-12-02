@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import itertools
-from typing import Any, Iterable
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Iterable
 
+import click
 import pytest
 
 from tests.core.test_music_tagger_roundtrip import make_song
-from unshackle.commands.dl import dl, mux_switches, plan_mux, subtitle_output_mode
+from unshackle.commands.dl import (
+    delete_title_temp_files,
+    dl,
+    mux_switches,
+    plan_mux,
+    save_standalone,
+    subtitle_output_mode,
+)
 from unshackle.core.api.handlers import cast_dl_params, validate_download_parameters
 from unshackle.core.config import config
 from unshackle.core.titles.movie import Movie
-from unshackle.core.tracks import Audio, Subtitle, Tracks, Video
+from unshackle.core.tracks import Attachment, Audio, Subtitle, Tracks, Video
 
 
 def movie() -> Movie:
@@ -116,3 +127,129 @@ def test_api_forwards_each_switch() -> None:
     cast = cast_dl_params(dl.cli, {"mux_video": True, "mux_audio": "false"})
     assert (cast["mux_video"], cast["mux_audio"], cast["mux_subtitles"]) == (True, False, None)
     assert validate_download_parameters({"mux_subtitles": False}) is None
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, [], {}])
+def test_a_mux_switch_config_that_is_not_a_boolean_is_an_error(value: object) -> None:
+    with pytest.raises(click.ClickException, match="muxing.mux_audio must be true or false"):
+        mux_switches({"mux_audio": value}, False, None, None, None)
+
+
+def test_a_null_mux_switch_config_means_on() -> None:
+    assert mux_switches({"mux_video": None}, False, None, None, None) == (False, True, True, True)
+
+
+def test_subs_only_with_subtitles_not_muxed_skips_the_container() -> None:
+    title = movie()
+    title.tracks.videos, title.tracks.audio = [], []
+    assert plan_mux(title, False, True, True, subtitles_muxed=False) == (True, [])
+    assert ids(title.tracks) == ["s"]
+    # subtitle.output_mode sidecar alone still muxes a subtitle-only download into a .mks
+    assert plan_mux(title, False, True, True, subtitles_muxed=True) == (False, [])
+
+
+def downloaded(track: Any, path: Path) -> Any:
+    path.write_bytes(track.id.encode())
+    track.path = path
+    return track
+
+
+def test_standalone_tracks_with_the_same_name_never_overwrite_each_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("unshackle.commands.dl.MediaInfo.parse", lambda path: SimpleNamespace(general_tracks=[]))
+    tracks = [
+        downloaded(
+            Video(url="https://x.example/1", language="en", codec=Video.Codec.HEVC, height=1080, id_="v1080"),
+            tmp_path / "a.mkv",
+        ),
+        downloaded(
+            Video(url="https://x.example/2", language="en", codec=Video.Codec.HEVC, height=720, id_="v720"),
+            tmp_path / "b.mkv",
+        ),
+        downloaded(
+            Audio(url="https://x.example/3", language="en", codec=Audio.Codec.EC3, id_="a1"), tmp_path / "c.mka"
+        ),
+        downloaded(
+            Audio(url="https://x.example/4", language="en", codec=Audio.Codec.EC3, id_="a2"), tmp_path / "d.mka"
+        ),
+    ]
+    final = tmp_path / "out" / "Movie.mka"
+    final.parent.mkdir()
+    saved = save_standalone(final, tracks, {final})
+    assert [p.name for p in saved] == ["Movie.HEVC.mkv", "Movie.HEVC.2.mkv", "Movie.en.EC3.mka", "Movie.en.EC3.2.mka"]
+    assert [p.read_text() for p in saved] == ["v1080", "v720", "a1", "a2"]
+
+
+def test_no_mux_audio_leaves_the_audio_inside_the_video_out(tmp_path: Path, mux_args: Callable[..., list[str]]) -> None:
+    def video() -> Video:
+        track = Video(url="https://x.example/v", language="en", codec=Video.Codec.AVC, id_="v")
+        track.data["audio_language"] = "en"
+        return downloaded(track, tmp_path / "v.ts")
+
+    kept = mux_args(Tracks(video()), {"video": 0, "audio": 1}, audio_expected=False)
+    assert "--no-audio" not in kept and "1:en" in kept
+    dropped = mux_args(Tracks(video()), {"video": 0, "audio": 1}, audio_expected=False, embedded_audio=False)
+    assert dropped.index("--no-audio") < dropped.index(str(tmp_path / "v.ts"))
+    assert "1:en" not in dropped and "--track-name" not in dropped
+
+
+@pytest.fixture
+def downloader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dl:
+    monkeypatch.setattr(config.directories, "temp", tmp_path / "temp")
+    instance = dl.__new__(dl)
+    instance.log = logging.getLogger("test")
+    instance.output_dir = tmp_path / "out"
+    instance.completed_files = []
+    return instance
+
+
+def test_sidecars_include_a_caption_extracted_after_download_and_are_recorded_once(
+    tmp_path: Path, downloader: dl
+) -> None:
+    title = movie()
+    title.tracks.subtitles = [
+        downloaded(
+            Subtitle(url="https://x.example/s", language="en", codec=Subtitle.Codec.SubRip, id_="s"), tmp_path / "s.srt"
+        )
+    ]
+    # ccextractor adds its caption to the title after the download, as the dl command does
+    cc = downloaded(
+        Subtitle(url="https://x.example/cc", language="en", codec=Subtitle.Codec.SubRip, id_="cc"), tmp_path / "cc.srt"
+    )
+    cc.cc = True
+    title.tracks.add(cc)
+    first = tmp_path / "out" / f"{title}.en.srt"
+    downloader.completed_files.append(first)
+
+    saved = downloader.save_sidecars(title, [], "srt", {}, True, True, None, "", record=True)
+
+    sidecars = [first, tmp_path / "out" / f"{title}.en.sdh.srt"]
+    assert saved == {None: sidecars}
+    assert [p.read_text() for p in sidecars] == ["s", "cc"]
+    assert downloader.completed_files == sidecars
+
+
+def test_sidecars_beside_muxed_subtitles_are_not_recorded(tmp_path: Path, downloader: dl) -> None:
+    title = movie()
+    title.tracks.subtitles = [
+        downloaded(
+            Subtitle(url="https://x.example/s", language="en", codec=Subtitle.Codec.SubRip, id_="s"), tmp_path / "s.srt"
+        )
+    ]
+    assert downloader.save_sidecars(title, [], "srt", {}, True, True, None, "", record=False)
+    assert downloader.completed_files == []
+
+
+def test_temp_files_are_deleted_and_user_files_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(config.directories, "temp", temp)
+    font, user_font, original = temp / "font_Arial.ttf", tmp_path / "Mine.ttf", temp / "sidecar_original_s.vtt"
+    for path in (font, user_font, original):
+        path.write_bytes(b"x")
+    tracks = Tracks([Attachment(path=font, mime_type="font/ttf"), Attachment(path=user_font, mime_type="font/ttf")])
+
+    delete_title_temp_files(tracks, {"s": original})
+
+    assert (font.exists(), original.exists(), user_font.exists()) == (False, False, True)
