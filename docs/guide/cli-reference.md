@@ -156,6 +156,9 @@ Keep only certain track types, or skip certain track types.
 | `--no-folder` | Disable folder creation for TV shows. |
 | `--no-source` | Remove the source tag from the filename/path. |
 | `--no-mux` | Do not mux; keep individual track files. |
+| `--mux-video` / `--no-mux-video` | Mux video tracks, or save them as separate files beside the muxed file. Defaults to config `muxing.mux_video`. |
+| `--mux-audio` / `--no-mux-audio` | Mux audio tracks, or save them as separate files beside the muxed file. Defaults to config `muxing.mux_audio`. |
+| `--mux-subtitles` / `--no-mux-subtitles` | Mux subtitle tracks, or save them as sidecar files. Defaults to config `muxing.mux_subtitles`. |
 | `--sample` | Download a short sample and write it with a `SAMPLE` tag on the filename in a `Sample` folder inside the output folder. Bare `--sample` = 60 seconds from 2 minutes in; `--sample 0-60` = a custom window in seconds. |
 | `--include-sample` | Download the full title, then also cut a 60 second sample from each muxed file into a `Sample` folder next to it. |
 | `--tag` | Group tag override. |

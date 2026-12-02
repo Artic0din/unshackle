@@ -1147,6 +1147,15 @@ async def download(request: web.Request) -> web.Response:
               no_mux:
                 type: boolean
                 description: Do not mux tracks into a container file (default - false)
+              mux_video:
+                type: boolean
+                description: Mux video tracks, or save them as separate files beside the muxed file. Overrides config `muxing.mux_video` (default - null)
+              mux_audio:
+                type: boolean
+                description: Mux audio tracks, or save them as separate files beside the muxed file. Overrides config `muxing.mux_audio` (default - null)
+              mux_subtitles:
+                type: boolean
+                description: Mux subtitles tracks, or save them as sidecar files beside the muxed file. Overrides config `muxing.mux_subtitles` (default - null)
               include_sample:
                 type: boolean
                 description: Also cut a 60 second sample from each muxed file into a Sample folder next to it (default - false)
