@@ -2828,7 +2828,7 @@ bitrate alone, with those same Atmos/descriptive rules still applied.</p>
 <td><code>concurrency</code></td>
 <td>int</td>
 <td><code>4</code></td>
-<td>How many mkvmerge processes run at the same time when a title muxes more than one output file (one per video variant or audio codec). Each process uses one CPU core, so this shortens the mux step on an SSD. Set it to <code>1</code> on a hard disk, where parallel writes are slower.</td>
+<td>How many muxes run at the same time. The limit is shared by every unshackle process that uses the same temp directory, so concurrent <code>serve</code> jobs count against it too. Each mux uses one CPU core, so a higher value shortens the mux step on an SSD. Set it to <code>1</code> on a hard disk, where parallel writes are slower. Must be a positive whole number.</td>
 </tr>
 </tbody>
 </table>

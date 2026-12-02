@@ -2119,7 +2119,8 @@
 <ul>
 <li><strong>Type:</strong> <code>dict</code> &nbsp;·&nbsp; <strong>Default:</strong> <code>{}</code></li>
 </ul>
-<p>TLS-fingerprinting and HTTP client settings for the rnet-based HTTP session.</p>
+<p>TLS-fingerprinting and HTTP client settings for the rnet-based HTTP session.
+<code>connect_timeout</code> and <code>read_timeout</code> also apply to requests sessions.</p>
 <table>
 <thead>
 <tr>
@@ -2152,13 +2153,13 @@
 <td><code>connect_timeout</code></td>
 <td>int</td>
 <td><code>10</code></td>
-<td>Connect timeout in seconds.</td>
+<td>Connect timeout in seconds. Must be a positive whole number.</td>
 </tr>
 <tr>
 <td><code>read_timeout</code></td>
 <td>int</td>
 <td><code>30</code></td>
-<td>Read timeout in seconds (max gap between response chunks). Applies to every request of an rnet session, segment downloads included.</td>
+<td>Read timeout in seconds (max gap between response chunks). Applies to every request of an rnet or requests session, segment downloads included. Must be a positive whole number.</td>
 </tr>
 <tr>
 <td><code>timeout</code></td>

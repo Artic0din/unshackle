@@ -1252,6 +1252,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="decryption">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#decryptionconcurrency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        decryption.concurrency
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2125,6 +2142,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="decryption">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#decryptionconcurrency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        decryption.concurrency
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2440,6 +2474,22 @@ retry needs shaka-packager installed.</p>
 </div>
 </div>
 </div>
+<h3 id="decryptionconcurrency"><code>decryption.concurrency</code><a class="headerlink" href="#decryptionconcurrency" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Type:</strong> positive <code>int</code> &nbsp;·&nbsp; <strong>Default:</strong> unset (no limit)</li>
+</ul>
+<p>The most mp4decrypt, shaka-packager and MonaLisa decryptions that run at the same time.
+The limit covers whole-file and per-segment decryption, and it is shared by every unshackle
+process that uses the same temp directory, so concurrent <code>serve</code> jobs count against one limit.
+It also caps the threads of <a href="#decrypt_segments"><code>decrypt_segments</code></a>.
+Set it under the dict form of <code>decryption</code>.
+unshackle exits with an error when the value is not a positive whole number,
+and a <code>serve</code> config reload with such a value keeps the running config.
+When a reload changes the limit, jobs started before and after it together stay within the lower limit.</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="nt">decryption</span><span class="p">:</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span><span class="nt">default</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mp4decrypt</span>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="w">  </span><span class="nt">concurrency</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2</span>
+</span></code></pre></div>
 <h2 id="decrypt_segments"><code>decrypt_segments</code><a class="headerlink" href="#decrypt_segments" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Type:</strong> <code>bool</code> &nbsp;·&nbsp; <strong>Default:</strong> <code>false</code></li>
@@ -2459,7 +2509,7 @@ cannot key by KID when no content key has that KID.</p>
 <a href="../download/#continue_downloads"><code>continue_downloads</code></a> cannot reuse its segments, because a reused segment
 is already decrypted.</p>
 </div>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="nt">decrypt_segments</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nt">decrypt_segments</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span></code></pre></div>
 
 
