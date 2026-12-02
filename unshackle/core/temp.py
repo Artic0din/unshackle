@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import itertools
 import logging
+import math
 import os
 import shutil
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -20,6 +23,10 @@ LOCK_NAME = ".lock"
 STALE_GRACE = 60.0
 RESUME_STASH = "resume"
 STASH_MAX_AGE = 7 * 24 * 3600
+SLOTS_DIR = "slots"
+SLOT_POLL = 0.1
+CLAIM_POLL = 0.002  # the claim lock is held for one claim, and every decryption takes it
+UNLIMITED = "unlimited"
 
 log = logging.getLogger("temp")
 
@@ -149,6 +156,75 @@ def task_temp_dir(task_id: Optional[str] = None) -> Iterator[Path]:
         config.directories.temp = root
         lock.release()
         shutil.rmtree(task_dir, ignore_errors=True)
+
+
+@contextmanager
+def processing_slot(kind: str, limit: Optional[int]) -> Iterator[None]:
+    """Hold one of ``limit`` slots of ``kind`` for the block, waiting for a free one. None is no limit.
+
+    Each slot is a lock file beside the task dirs, so every thread and process on this temp root,
+    concurrent serve jobs included, counts against the same limit. The OS frees a killed holder's lock.
+    Holders started under different limits, as after a config reload, all wait for the strictest one.
+    An unlimited holder takes a slot too, and a waiting capped claimant registers its cap via a waiter
+    lock so an unlimited worker cannot admit new work ahead of a stricter pending cap.
+    """
+    temp = config.directories.temp
+    slots = (temp.parent if temp.name.startswith(TASK_PREFIX) else temp) / SLOTS_DIR
+    slots.mkdir(parents=True, exist_ok=True)
+    waiter: Optional[FileLock] = None
+    try:
+        while True:
+            # one claim at a time, so waiter registration and admission are serialized together
+            with FileLock(slots / f"{kind}.lock", poll_interval=CLAIM_POLL):
+                if limit is not None and waiter is None:
+                    waiter_path = slots / f"{kind}-want-{limit}-{os.getpid()}-{threading.get_ident()}.lock"
+                    waiter = FileLock(waiter_path)
+                    waiter.acquire()
+                slot = claim_slot(slots, kind, limit)
+                if slot and waiter is not None:
+                    waiter.release()
+                    waiter = None
+            if slot:
+                try:
+                    yield
+                finally:
+                    slot.release()
+                return
+            time.sleep(SLOT_POLL)
+    finally:
+        if waiter is not None:
+            waiter.release()
+
+
+def claim_slot(slots: Path, kind: str, limit: Optional[int]) -> Optional[FileLock]:
+    """Lock a free ``<kind>-<limit>-<i>.lock`` slot, or None while the holders fill the strictest active or pending limit."""
+    held_limits: list[float] = []
+    pending_limits: list[float] = []
+    for path in slots.glob(f"{kind}-*-*.lock"):
+        parts = path.stem.split("-")
+        is_waiter = len(parts) >= 4 and parts[1] == "want"
+        probe = FileLock(path)
+        try:
+            probe.acquire(timeout=0)
+        except Timeout:
+            if is_waiter:
+                pending_limits.append(int(parts[2]))
+            else:
+                held = parts[-2]
+                held_limits.append(math.inf if held == UNLIMITED else int(held))
+        else:
+            probe.release()
+    effective = min([math.inf if limit is None else limit, *held_limits, *pending_limits])
+    if len(held_limits) >= effective:
+        return None
+    for i in itertools.count() if limit is None else range(limit):
+        slot = FileLock(slots / f"{kind}-{UNLIMITED if limit is None else limit}-{i}.lock")
+        try:
+            slot.acquire(timeout=0)
+        except Timeout:
+            continue
+        return slot
+    return None
 
 
 def with_task_temp(fn: Callable[P, R]) -> Callable[P, R]:

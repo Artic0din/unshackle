@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import os
 import re
 import warnings
 from pathlib import Path
@@ -67,6 +69,22 @@ def resolve_decryption(decryption_map: dict, default: str, service: str) -> str:
     return ci_get(decryption_map, service, default)
 
 
+def check_positive(key: str, value: Any, whole: bool) -> None:
+    """Raise ValueError naming ``key`` unless ``value`` is a finite positive number (an int when ``whole``).
+
+    ValueError, not SystemExit, so a serve config reload rejects the file and keeps running.
+    """
+    kind = int if whole else (int, float)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, kind)
+        or (isinstance(value, float) and not math.isfinite(value))
+        or value <= 0
+        or value > 2_147_483_647
+    ):
+        raise ValueError(f"{key} must be a positive {'whole number' if whole else 'number'}, not {value!r}")
+
+
 def resolve_cdm_name(cdm: dict, service: str, override: Any = None) -> Any:
     """Find a service's top-level CDM entry (case-insensitive), with default fallback."""
     return override or ci_get(cdm, service) or ci_get(cdm, "default")
@@ -117,10 +135,16 @@ class Config:
     repack: bool = False
 
     def __init__(self, **kwargs: Any) -> None:
+        # the file text this config was read from; serve hands it to job workers, so a rejected reload reaches none
+        self.yaml_text: Optional[str] = None
         self.dl: dict = kwargs.get("dl") or {}
         self.cdm: dict = kwargs.get("cdm") or {}
         self.chapter_fallback_name: str = kwargs.get("chapter_fallback_name") or ""
         self.network: dict = kwargs.get("network") or kwargs.get("curl_impersonate") or {}
+        for key in ("connect_timeout", "read_timeout"):
+            if key in self.network:
+                # whole: rnet takes only integer seconds, and both HTTP stacks must time out alike
+                check_positive(f"network.{key}", self.network[key], whole=True)
         self.curl_impersonate: dict = self.network
         if "curl_impersonate" in kwargs and "network" not in kwargs:
             warnings.warn(
@@ -161,13 +185,21 @@ class Config:
         self.key_vaults: list[dict[str, Any]] = kwargs.get("key_vaults", [])
         self.vault_timeout: float = kwargs.get("vault_timeout", 10.0)
         self.muxing: dict = kwargs.get("muxing") or {}
+        # merges at once, across every unshackle process that shares the temp root
+        self.mux_concurrency: int = self.muxing.get("concurrency", 4)
+        check_positive("muxing.concurrency", self.mux_concurrency, whole=True)
         self.proxy_providers: dict = kwargs.get("proxy_providers") or {}
         self.remote_services: dict = kwargs.get("remote_services") or {}
         self.serve: dict = kwargs.get("serve") or {}
         self.services: dict = kwargs.get("services") or {}
         decryption_cfg = kwargs.get("decryption") or {}
+        # decryptions at once, across every unshackle process that shares the temp root; None is no cap
+        self.decryption_concurrency: Optional[int] = None
         if isinstance(decryption_cfg, dict):
             self.decryption_map = {k.upper(): v for k, v in decryption_cfg.items()}
+            self.decryption_concurrency = self.decryption_map.pop("CONCURRENCY", None)
+            if self.decryption_concurrency is not None:
+                check_positive("decryption.concurrency", self.decryption_concurrency, whole=True)
             self.decryption = self.decryption_map.get("DEFAULT", "shaka")
         else:
             self.decryption_map = {}
@@ -382,7 +414,10 @@ class Config:
             raise FileNotFoundError(f"Config file path ({path}) was not found")
         if not path.is_file():
             raise FileNotFoundError(f"Config file path ({path}) is not to a file.")
-        return cls(**restore_bool_languages(load_yaml(path) or {}))
+        text = path.read_text(encoding="utf8")
+        loaded = cls(**restore_bool_languages(load_yaml(path, text) or {}))
+        loaded.yaml_text = text
+        return loaded
 
 
 def duplicate_key_lines(root: Any) -> list[tuple[int, int]]:
@@ -416,9 +451,9 @@ def duplicate_key_lines(root: Any) -> list[tuple[int, int]]:
 _warned: set[str] = set()
 
 
-def load_yaml(path: Path) -> Any:
-    """yaml.safe_load a file, and warn with the lines of each duplicate key, which PyYAML takes silently."""
-    loader = yaml.SafeLoader(path.read_text(encoding="utf8"))
+def load_yaml(path: Path, text: Optional[str] = None) -> Any:
+    """yaml.safe_load a file, or its ``text`` already read, and warn with the lines of each duplicate key."""
+    loader = yaml.SafeLoader(path.read_text(encoding="utf8") if text is None else text)
     try:
         node = loader.get_single_node()
         if node is None:
@@ -434,6 +469,8 @@ def load_yaml(path: Path) -> Any:
         loader.dispose()
 
 
+# a serve job worker reads the config serve runs, which this names, not the file on disk
+WORKER_CONFIG_ENV = "UNSHACKLE_WORKER_CONFIG"
 # noinspection PyProtectedMember
 PACKAGE_CONFIG_PATH = Config._Directories.namespace_dir / Config._Filenames.root_config
 USER_CONFIG_PATH = Path(Config._Directories.app_dirs.user_config_dir) / Config._Filenames.root_config
@@ -452,6 +489,8 @@ def get_config_path() -> Optional[Path]:
 
     Returns None if no config file could be found.
     """
+    if worker_config := os.environ.get(WORKER_CONFIG_ENV):
+        return Path(worker_config)
     for path in POSSIBLE_CONFIG_PATHS:
         if path.exists():
             return path
@@ -460,7 +499,10 @@ def get_config_path() -> Optional[Path]:
 
 config_path = get_config_path()
 if config_path:
-    config = Config.from_yaml(config_path)
+    try:
+        config = Config.from_yaml(config_path)
+    except ValueError as e:
+        raise SystemExit(f"ERROR: {e}") from None
 else:
     config = Config()
 

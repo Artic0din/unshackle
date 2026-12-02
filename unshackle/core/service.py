@@ -32,13 +32,13 @@ from unshackle.core.proxies.resolve import pick_proxy
 from unshackle.core.search_result import SearchResult
 from unshackle.core.session import (
     BACKOFF_FACTOR,
-    CONNECT_TIMEOUT,
     MAX_BACKOFF,
     MAX_RETRIES,
     POOL_MAX_SIZE,
-    READ_TIMEOUT,
     RETRY_METHODS,
     STATUS_FORCELIST,
+    TimeoutHTTPAdapter,
+    network_timeout,
 )
 from unshackle.core.title_cacher import TitleCacher, get_account_hash
 from unshackle.core.titles import Title_T, Titles_T, remap_titles
@@ -49,14 +49,11 @@ from unshackle.core.utils import run_proxy
 from unshackle.core.utils.ip_info import get_ip_info, verify_proxy_exit
 from unshackle.core.utils.redact import mask_proxy
 
-# Default (connect, read) timeout for the requests path, mirroring RnetSession's
-# connect_timeout / read_timeout construction defaults. A per-request timeout= wins.
-DEFAULT_TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)
 AUTH_ONLY_TITLE: Final[str] = ""
 
 
 class TimeoutSession(requests.Session):
-    """requests.Session applying DEFAULT_TIMEOUT when the caller passes none.
+    """requests.Session applying network_timeout() when the caller passes none.
 
     requests has no native default timeout. Without one, a stalled connect or
     read hangs forever. RnetSession bounds every request through its client's
@@ -68,30 +65,8 @@ class TimeoutSession(requests.Session):
     """
 
     def request(self, *args: Any, **kwargs: Any) -> requests.Response:
-        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
+        kwargs.setdefault("timeout", network_timeout())
         return super().request(*args, **kwargs)
-
-
-class TimeoutHTTPAdapter(HTTPAdapter):
-    """HTTPAdapter applying DEFAULT_TIMEOUT when the caller passes none.
-
-    Backstops :class:`TimeoutSession` for the ``session.send(prepared)`` path,
-    which bypasses ``Session.request``. RnetSession bounds those too through its
-    client, so this keeps parity. A per-request non-None ``timeout=`` wins.
-    ``None`` (unset, or explicitly passed) gets the default, because the adapter
-    cannot distinguish the two, and rnet has no unbounded mode either.
-    """
-
-    __attrs__ = [*HTTPAdapter.__attrs__, "default_timeout"]
-
-    def __init__(self, *args: Any, timeout: Any = DEFAULT_TIMEOUT, **kwargs: Any) -> None:
-        self.default_timeout = timeout
-        super().__init__(*args, **kwargs)
-
-    def send(self, request: requests.PreparedRequest, *args: Any, **kwargs: Any) -> requests.Response:
-        if kwargs.get("timeout") is None:
-            kwargs["timeout"] = getattr(self, "default_timeout", DEFAULT_TIMEOUT)
-        return super().send(request, *args, **kwargs)
 
 
 def grow_session_pool(session: Any, size: int) -> None:

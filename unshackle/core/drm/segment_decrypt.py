@@ -14,6 +14,7 @@ from unshackle.core.drm.clearkey_cenc import ClearKeyCENC
 from unshackle.core.drm.playready import PlayReady
 from unshackle.core.drm.verify import kidless_track_kids
 from unshackle.core.drm.widevine import Widevine
+from unshackle.core.temp import processing_slot
 
 SEGMENT_DRM_T = Union[Widevine, PlayReady, ClearKeyCENC]
 
@@ -58,7 +59,8 @@ class SegmentDecrypter:
         self.init_path = self.work_dir / "init.mp4"
         self.init_path.write_bytes(init_data)
 
-        self.pool = ThreadPoolExecutor(max_workers=min(workers or os.cpu_count() or 4, MAX_WORKERS))
+        cap = config.decryption_concurrency or MAX_WORKERS
+        self.pool = ThreadPoolExecutor(max_workers=min(workers or os.cpu_count() or 4, MAX_WORKERS, cap))
         self.futures: list[Future] = []
         self._init_bytes: Optional[bytes] = None
 
@@ -108,14 +110,15 @@ class SegmentDecrypter:
     def run(self, args: list[str]) -> None:
         cmd = [str(binaries.Mp4decrypt), *self.key_args, *args]
         try:
-            subprocess.run(
-                cmd,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            with processing_slot("decrypt", config.decryption_concurrency):
+                subprocess.run(
+                    cmd,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
         except subprocess.CalledProcessError as e:
             raise RuntimeError(
                 f"mp4decrypt failed on {args[-2]}: {e.stderr.strip() if e.stderr else f'exit code {e.returncode}'}"

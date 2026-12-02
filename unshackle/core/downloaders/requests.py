@@ -202,6 +202,11 @@ def rnet_read_timeout() -> float:
     return config.network.get("read_timeout") or READ_TIMEOUT
 
 
+def requests_timeout() -> tuple[float, float]:
+    """The (connect, read) timeout for a segment request on requests.Session, from the same network config as rnet."""
+    return config.network.get("connect_timeout") or CONNECT_TIMEOUT, rnet_read_timeout()
+
+
 ADAPTIVE_TICK = 4.0
 ADAPTIVE_STEP = 2
 ADAPTIVE_MIN = 2
@@ -474,7 +479,7 @@ def probe_ranged(url: str, session: Any, **kwargs: Any) -> tuple[int, bool]:
         # let download() own segment retries, with no nested session-level retry loop
         rest.setdefault("max_retries", 0)
     else:
-        rest.setdefault("timeout", (CONNECT_TIMEOUT, READ_TIMEOUT))
+        rest.setdefault("timeout", requests_timeout())
         session = no_retry_session(session)
     try:
         resp = session.get(url, stream=True, headers=headers, **rest)
@@ -880,7 +885,7 @@ def download(
                 # own segment retries here, suppressing RnetSession's nested retry loop
                 request_kwargs.setdefault("max_retries", 0)
             else:
-                request_kwargs.setdefault("timeout", (CONNECT_TIMEOUT, READ_TIMEOUT))
+                request_kwargs.setdefault("timeout", requests_timeout())
             req_headers = dict(request_kwargs.get("headers", {}) or {})
             # media bytes must arrive unrecoded: transparent CDN (de)compression breaks
             # Content-Length accounting and is meaningless on ranged requests
@@ -1250,7 +1255,7 @@ def rebuildable_adapter(adapter: Any) -> bool:
     itself, which a spec cannot carry: SSLCiphers swaps the SSL context, so a child would
     negotiate a different cipher list and the host would reject it.
     """
-    from unshackle.core.service import TimeoutHTTPAdapter
+    from unshackle.core.session import TimeoutHTTPAdapter
 
     return type(adapter) in (HTTPAdapter, TimeoutHTTPAdapter)
 

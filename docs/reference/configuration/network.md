@@ -5,14 +5,15 @@
 - **Type:** `dict` &nbsp;·&nbsp; **Default:** `{}`
 
 TLS-fingerprinting and HTTP client settings for the rnet-based HTTP session.
+`connect_timeout` and `read_timeout` also apply to requests sessions.
 
 | Sub-key | Type | Default | Description |
 |---------|------|---------|-------------|
 | `browser` | str | `"Chrome131"` | Impersonation preset. Must be an exact preset name (e.g. `Chrome131`, `Firefox135`, `Edge101`, `Safari18`, `OkHttp4_12`, `OkHttp5`, `Opera118`); unknown names raise an error. |
 | `http1_only` | bool | *(unset)* | Force HTTP/1.1. |
 | `http2_only` | bool | *(unset)* | Force HTTP/2. |
-| `connect_timeout` | int | `10` | Connect timeout in seconds. |
-| `read_timeout` | int | `30` | Read timeout in seconds (max gap between response chunks). Applies to every request of an rnet session, segment downloads included. |
+| `connect_timeout` | int | `10` | Connect timeout in seconds. Must be a positive whole number. |
+| `read_timeout` | int | `30` | Read timeout in seconds (max gap between response chunks). Applies to every request of an rnet or requests session, segment downloads included. Must be a positive whole number. |
 | `timeout` | int | *(unset)* | Total request timeout in seconds. |
 | `allow_redirects` | bool | *(unset)* | Follow redirects automatically (rnet client default when unset). |
 | `pool_idle_timeout` | int | `55` | Seconds an idle pooled connection is kept (default stays under typical ~60s CDN idle kills). |

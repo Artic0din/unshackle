@@ -21,7 +21,8 @@ from typing import Any, Optional, Union
 from urllib.parse import SplitResult, quote, unquote, urlencode, urlparse, urlsplit, urlunparse
 
 import rnet
-from requests import HTTPError, Request, Response, Session
+from requests import HTTPError, PreparedRequest, Request, Response, Session
+from requests.adapters import HTTPAdapter
 from requests.cookies import create_cookie
 from requests.structures import CaseInsensitiveDict
 
@@ -42,6 +43,33 @@ RETRY_METHODS = frozenset({"GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "T
 POOL_MAX_SIZE = 64  # rnet pool_max_idle_per_host == requests pool_maxsize/pool_connections
 CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 30
+
+
+def network_timeout() -> tuple[float, float]:
+    """(connect, read) seconds: network.connect_timeout and network.read_timeout, else the defaults."""
+    return config.network.get("connect_timeout") or CONNECT_TIMEOUT, config.network.get("read_timeout") or READ_TIMEOUT
+
+
+class TimeoutHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter applying its ``timeout``, else network_timeout(), when the caller passes none.
+
+    Mount it on every requests.Session unshackle makes: requests has no default timeout, so a stalled
+    connect or read would hang forever. It also backstops ``TimeoutSession`` for the ``session.send(prepared)``
+    path, which bypasses ``Session.request``. RnetSession bounds those too through its client, so this keeps
+    parity. A per-request non-None ``timeout=`` wins. ``None`` (unset, or explicitly passed) gets the
+    default, because the adapter cannot distinguish the two, and rnet has no unbounded mode either.
+    """
+
+    __attrs__ = [*HTTPAdapter.__attrs__, "default_timeout"]
+
+    def __init__(self, *args: Any, timeout: Any = None, **kwargs: Any) -> None:
+        self.default_timeout = timeout
+        super().__init__(*args, **kwargs)
+
+    def send(self, request: PreparedRequest, *args: Any, **kwargs: Any) -> Response:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = getattr(self, "default_timeout", None) or network_timeout()
+        return super().send(request, *args, **kwargs)
 
 
 DEFAULT_IMPERSONATE = rnet.Impersonate.Chrome131

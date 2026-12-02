@@ -95,7 +95,7 @@ from unshackle.core.proxies.resolve import (
 )
 from unshackle.core.service import Service, grow_session_pool
 from unshackle.core.services import ROUTING_PARAMS, Services
-from unshackle.core.temp import with_task_temp
+from unshackle.core.temp import processing_slot, with_task_temp
 from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.titles import Movie, Movies, Series, Song, Title_T
 from unshackle.core.titles.episode import Episode
@@ -3911,14 +3911,13 @@ class dl:
                             tagged_paths.add(muxed_path)
                         return muxed_path, return_code, errors
 
-                    def enqueue_mux_tasks(task_description: str, base_tracks: Tracks, hybrid: bool = False) -> None:
-                        pool = hybrid_mux_pool if hybrid else mux_pool
+                    def enqueue_mux_tasks(task_description: str, base_tracks: Tracks) -> None:
                         if merge_audio or not base_tracks.audio:
                             task_id = progress.add_task(
                                 f"{task_description}...", total=None, start=False, downloaded=""
                             )
                             multiplex_tasks.append((task_id, base_tracks, None))
-                            mux_futures.append(pool.submit(mux_one, len(multiplex_tasks), task_id, base_tracks))
+                            mux_futures.append(mux_pool.submit(mux_one, len(multiplex_tasks), task_id, base_tracks))
                             return
 
                         audio_by_codec: dict[Optional[Audio.Codec], list[Audio]] = {}
@@ -3933,7 +3932,7 @@ class dl:
                             task_id = progress.add_task(f"{description}...", total=None, start=False, downloaded="")
                             task_tracks = clone_tracks_for_audio(base_tracks, codec_audio_tracks)
                             multiplex_tasks.append((task_id, task_tracks, audio_codec))
-                            mux_futures.append(pool.submit(mux_one, len(multiplex_tasks), task_id, task_tracks))
+                            mux_futures.append(mux_pool.submit(mux_one, len(multiplex_tasks), task_id, task_tracks))
 
                     def mux_video_group(video_tracks: list[Optional[Video]]) -> None:
                         for video_track in video_tracks:
@@ -3972,14 +3971,9 @@ class dl:
                     try:
                         with SyncLive(Padding(progress, (0, 5, 1, 5)), console=console, refresh_per_second=20):
                             mux_failed = False
-                            mux_concurrency = max(1, int(config.muxing.get("concurrency", 4)))
 
-                            with (
-                                ThreadPoolExecutor(mux_concurrency) as mux_pool,
-                                ThreadPoolExecutor(mux_concurrency) as extra_mux_pool,
-                            ):
-                                hybrid_mux_pool = mux_pool if mux_concurrency == 1 else extra_mux_pool
-
+                            # Tracks.mux also holds a mux slot, so concurrent jobs share this limit
+                            with ThreadPoolExecutor(config.mux_concurrency) as mux_pool:
                                 if any(r == Video.Range.HYBRID for r in range_) and title.tracks.videos:
                                     self.log.info("Processing Hybrid HDR10+DV tracks...")
 
@@ -4038,7 +4032,7 @@ class dl:
                                         title.tracks.add(hybrid_track)
                                         task_tracks.videos = [hybrid_track]
 
-                                        enqueue_mux_tasks(task_description, task_tracks, hybrid=True)
+                                        enqueue_mux_tasks(task_description, task_tracks)
 
                                     no_hybrid = missing_hybrid_error(hybrid_bases, hybrids_made)
                                     if no_hybrid:
@@ -4300,17 +4294,18 @@ class dl:
             start = max(0.0, (duration - length) / 2)
         output = source.parent / SAMPLE_DIR / f"{sample_name(source.stem, title)}{source.suffix}"
         output.parent.mkdir(exist_ok=True)
-        returncode = subprocess.run(
-            [
-                str(binaries.MKVToolNix),
-                "-q",
-                "-o",
-                str(output),
-                "--split",
-                f"parts:{start:.3f}s-{start + length:.3f}s",
-                source,
-            ]
-        ).returncode
+        with processing_slot("mux", config.mux_concurrency):
+            returncode = subprocess.run(
+                [
+                    str(binaries.MKVToolNix),
+                    "-q",
+                    "-o",
+                    str(output),
+                    "--split",
+                    f"parts:{start:.3f}s-{start + length:.3f}s",
+                    source,
+                ]
+            ).returncode
         if returncode > 1 or not output.exists():
             self.log.warning(f"mkvmerge wrote no sample for {source.name}")
 

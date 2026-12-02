@@ -13,6 +13,8 @@ from typing import Any, Optional, Union
 from uuid import UUID
 
 from unshackle.core.cdm.monalisa import MonaLisaCDM
+from unshackle.core.config import config
+from unshackle.core.temp import processing_slot
 from unshackle.core.utils.subprocess import run_step
 
 log = logging.getLogger(__name__)
@@ -231,10 +233,11 @@ class MonaLisa:
 
         target_output = output_path or path
         temp_out = target_output.with_stem(f"{target_output.stem}_decrypted")
-        run_step(
-            [self._tool_path, "-i", path, "-o", temp_out, "-k", self.key_pair],
-            output=temp_out,
-            label=f"MonaLisa decryption of {path.name}",
-            timeout=60,
-        )
+        with processing_slot("decrypt", config.decryption_concurrency):
+            run_step(
+                [self._tool_path, "-i", path, "-o", temp_out, "-k", self.key_pair],
+                output=temp_out,
+                label=f"MonaLisa decryption of {path.name}",
+                timeout=60,
+            )
         temp_out.replace(target_output)

@@ -18,6 +18,7 @@ from unshackle.core.api.cdm_devices import (
     reprovision_cdm_device,
     test_cdm_device,
 )
+from unshackle.core.api.download_manager import stop_download_manager
 from unshackle.core.api.errors import (
     APIError,
     APIErrorCode,
@@ -3560,6 +3561,7 @@ def setup_routes(
         add[method](path, handler)
     app.on_response_prepare.append(generic_server_header)
     app.on_shutdown.append(close_tunnels)
+    app.on_shutdown.append(stop_download_manager)
 
 
 async def generic_server_header(request: web.Request, response: web.StreamResponse) -> None:
