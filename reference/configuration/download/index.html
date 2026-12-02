@@ -2601,10 +2601,16 @@ in or writes them as sidecar files. See <a href="../../../guide/subtitles/">Subt
 </thead>
 <tbody>
 <tr>
+<td><code>sdh_mode</code></td>
+<td>str</td>
+<td><code>"in_addition"</code></td>
+<td>Which SDH and CC tracks to keep: <code>off</code> drops them, <code>instead</code> keeps them in place of the plain track of their language, <code>in_addition</code> keeps both. <code>--sdh-mode</code> overrides it.</td>
+</tr>
+<tr>
 <td><code>strip_sdh</code></td>
 <td>bool</td>
 <td><code>true</code></td>
-<td>Strip SDH/CC cues (hearing-impaired annotations) into a clean track.</td>
+<td>Strip SDH/CC cues (hearing-impaired annotations) into a clean track. <code>sdh_mode: off</code> makes none.</td>
 </tr>
 <tr>
 <td><code>sdh_method</code></td>

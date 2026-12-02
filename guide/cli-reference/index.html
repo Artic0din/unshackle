@@ -3226,6 +3226,11 @@
 <td>Language(s) wanted for forced subtitles; implies <code>-fs</code>. A <code>-</code> prefix excludes.</td>
 </tr>
 <tr>
+<td><code>--sdh-mode</code></td>
+<td><code>subtitle.sdh_mode</code>, else <code>in_addition</code></td>
+<td>SDH and CC subtitles: <code>off</code> drops them and skips Closed Caption extraction, <code>instead</code> keeps them in place of the plain track of their language, <code>in_addition</code> keeps both.</td>
+</tr>
+<tr>
 <td><code>--exact-lang</code></td>
 <td>off</td>
 <td>A tag without a region selects only the variant it means and never falls back to another: <code>-l es</code> does not select <code>es-419</code>. A tag with a region, such as <code>es-419</code>, is always exact. Applies to selection and to sort order.</td>

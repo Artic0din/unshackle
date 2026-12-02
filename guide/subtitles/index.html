@@ -2698,6 +2698,10 @@ format-appropriate clean-up to make a single, valid file:</p>
 <td>Language(s) wanted for forced subtitles; implies <code>-fs</code>. A <code>-</code> prefix excludes.</td>
 </tr>
 <tr>
+<td><code>--sdh-mode</code></td>
+<td><code>off</code> drops SDH and CC tracks and skips Closed Caption extraction. <code>instead</code> keeps the SDH or CC track in place of the plain track of its language. <code>in_addition</code> keeps both. Forced tracks are never affected. Defaults to <a href="#subtitle-configuration"><code>sdh_mode</code></a>.</td>
+</tr>
+<tr>
 <td><code>--exact-lang</code></td>
 <td>A tag without a region never falls back to another variant: <code>es</code> does not match <code>es-419</code>.</td>
 </tr>
@@ -3269,7 +3273,13 @@ relevant font packages.</p>
 <td><code>strip_sdh</code></td>
 <td><code>true</code></td>
 <td><code>true</code> / <code>false</code></td>
-<td>Auto-generate a stripped non-SDH copy when a language has only an SDH track.</td>
+<td>Auto-generate a stripped non-SDH copy when a language has only an SDH track. <code>sdh_mode: off</code> makes none.</td>
+</tr>
+<tr>
+<td><code>sdh_mode</code></td>
+<td><code>in_addition</code></td>
+<td><code>off</code>, <code>instead</code>, <code>in_addition</code></td>
+<td>Default for <code>--sdh-mode</code>.</td>
 </tr>
 <tr>
 <td><code>preserve_formatting</code></td>
