@@ -356,7 +356,7 @@ def service_details(tag: str) -> dict[str, Any]:
 
     if hasattr(service_module, "cli") and hasattr(service_module.cli, "params"):
         cli_params = []
-        ctx = click.Context(click.Command(tag))
+        ctx = click.Context(click.Command(tag, params=service_module.cli.params))
         for param in service_module.cli.params:
             param_info: dict = {"name": getattr(param, "name", None)}
             if param.param_type_name == "argument":

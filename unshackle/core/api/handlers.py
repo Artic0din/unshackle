@@ -2786,7 +2786,7 @@ async def download_handler(data: Dict[str, Any], request: Optional[web.Request] 
         # A remote service applies its own defaults on the remote server.
         cli_params = getattr(getattr(service_module, "cli", None), "params", None)
         if cli_params is not None:
-            ctx = click.Context(click.Command(normalized_service))
+            ctx = click.Context(click.Command(normalized_service, params=cli_params))
             defaults = {
                 param.name: default
                 for param in cli_params
