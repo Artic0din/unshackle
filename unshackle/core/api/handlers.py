@@ -2784,10 +2784,9 @@ async def download_handler(data: Dict[str, Any], request: Optional[web.Request] 
         # Service defaults and options travel nested: flat, a service default would overwrite the dl value of
         # the same name. Missing required __init__ params are handled in download_manager.perform_download.
         # A remote service applies its own defaults on the remote server.
-        service_cli = getattr(service_module, "cli", None)
-        cli_params = getattr(service_cli, "params", None)
-        if service_cli is not None and cli_params is not None:
-            ctx = click.Context(service_cli)
+        cli_params = getattr(getattr(service_module, "cli", None), "params", None)
+        if cli_params is not None:
+            ctx = click.Context(click.Command(normalized_service))
             defaults = {
                 param.name: default
                 for param in cli_params
