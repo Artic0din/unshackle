@@ -2621,6 +2621,18 @@ in or writes them as sidecar files. See <a href="../../../guide/subtitles/">Subt
 <td>Format for sidecar files when <code>output_mode</code> is <code>sidecar</code> or <code>both</code>.</td>
 </tr>
 <tr>
+<td><code>track_name_template</code></td>
+<td>str</td>
+<td><em>(unset)</em></td>
+<td>Name for muxed subtitle tracks, such as <code>{name} [{variant}]</code>. Unset keeps the default names. See <a href="../../../guide/subtitles/#name-templates">name templates</a>.</td>
+</tr>
+<tr>
+<td><code>file_name_template</code></td>
+<td>str</td>
+<td><em>(unset)</em></td>
+<td>Name for sidecar and <code>--no-mux</code> subtitle files without the extension, such as <code>{base}.{tag}{flag}</code>. Unset keeps <code>{base}.{language}[.forced][.sdh]</code>.</td>
+</tr>
+<tr>
 <td><code>type_priority</code></td>
 <td>list</td>
 <td><em>(unset)</em></td>

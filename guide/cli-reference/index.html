@@ -3220,6 +3220,16 @@
 <td>-</td>
 <td>Font for subtitles converted to ASS, with the rest of the look from <code>subtitle.ass_style</code>. Implies <code>--sub-format ASS</code> and overrides a <code>sub_format</code> from the configuration file; a typed <code>--sub-format</code> of another format is an error.</td>
 </tr>
+<tr>
+<td><code>--sub-track-name-template</code></td>
+<td>-</td>
+<td>Template for muxed subtitle track names, such as <code>{name} [{variant}]</code>. Overrides <code>subtitle.track_name_template</code>; an empty value turns it off. See <a href="../subtitles/#name-templates">name templates</a>.</td>
+</tr>
+<tr>
+<td><code>--sub-file-name-template</code></td>
+<td>-</td>
+<td>Template for sidecar and <code>--no-mux</code> subtitle file names without the extension, such as <code>{base}.{tag}{flag}</code>. Overrides <code>subtitle.file_name_template</code>; an empty value turns it off.</td>
+</tr>
 </tbody>
 </table>
 <div class="admonition tip">

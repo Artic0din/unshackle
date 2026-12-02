@@ -1107,6 +1107,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Muxed vs. sidecar output">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#name-templates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Name templates
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2409,6 +2426,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Muxed vs. sidecar output">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#name-templates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Name templates
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2682,6 +2716,14 @@ format-appropriate clean-up to make a single, valid file:</p>
 <tr>
 <td><code>--sub-font</code></td>
 <td>Font for subtitles converted to ASS; implies <code>--sub-format ass</code> (see <a href="#custom-font-and-style">custom font and style</a>).</td>
+</tr>
+<tr>
+<td><code>--sub-track-name-template</code></td>
+<td>Name muxed subtitle tracks from a template (see <a href="#name-templates">name templates</a>).</td>
+</tr>
+<tr>
+<td><code>--sub-file-name-template</code></td>
+<td>Name sidecar and <code>--no-mux</code> subtitle files from a template (see <a href="#name-templates">name templates</a>).</td>
 </tr>
 <tr>
 <td><code>--skip-subtitle-errors</code></td>
@@ -3068,10 +3110,90 @@ in the name, so players and media managers can match them automatically:</p>
 <a href="#subtitle-configuration"><code>sidecar_format</code></a> config key sets the sidecar file format. Use
 a format name like <code>srt</code> or <code>vtt</code>, or <code>original</code> to keep each subtitle in its downloaded
 format.</p>
+<h3 id="name-templates">Name templates<a class="headerlink" href="#name-templates" title="Permanent link">&para;</a></h3>
+<p>Two templates rename subtitles when you set them.
+Unset, unshackle keeps the names above.</p>
+<div class="language-yaml highlight"><span class="filename">unshackle.yaml</span><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="nt">subtitle</span><span class="p">:</span>
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="w">  </span><span class="nt">track_name_template</span><span class="p">:</span><span class="w"> </span><span class="s">"{name}</span><span class="nv"> </span><span class="s">[{variant}]"</span><span class="w">   </span><span class="c1"># English [Full], English [SDH], English [Forced]</span>
+</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="w">  </span><span class="nt">file_name_template</span><span class="p">:</span><span class="w"> </span><span class="s">"{base}.{tag}{flag}"</span><span class="w">    </span><span class="c1"># Show.S01E01.1080p.WEB.EN.sdh.srt</span>
+</span></code></pre></div>
+<p><code>track_name_template</code> names muxed subtitle tracks.
+<code>file_name_template</code> names sidecar files and <code>--no-mux</code> subtitle files, without the extension, which unshackle adds.
+<code>--sub-track-name-template</code> and <code>--sub-file-name-template</code> override them for one download, and an empty value turns one off.</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Track</th>
+<th>File</th>
+<th>Value for an <code>en-US</code> SDH subtitle</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>{name}</code></td>
+<td>yes</td>
+<td>yes</td>
+<td><code>English (United States)</code></td>
+</tr>
+<tr>
+<td><code>{native}</code></td>
+<td>yes</td>
+<td></td>
+<td>The name in the language itself, such as <code>español</code></td>
+</tr>
+<tr>
+<td><code>{tag}</code></td>
+<td>yes</td>
+<td>yes</td>
+<td><code>EN-US</code></td>
+</tr>
+<tr>
+<td><code>{code}</code> / <code>{CODE}</code></td>
+<td>yes</td>
+<td>yes</td>
+<td><code>en</code> / <code>EN</code></td>
+</tr>
+<tr>
+<td><code>{region}</code></td>
+<td>yes</td>
+<td>yes</td>
+<td><code>US</code>, or empty without a region</td>
+</tr>
+<tr>
+<td><code>{variant}</code></td>
+<td>yes</td>
+<td>yes</td>
+<td><code>Full</code>, <code>SDH</code>, <code>CC</code> or <code>Forced</code></td>
+</tr>
+<tr>
+<td><code>{base}</code></td>
+<td></td>
+<td>yes</td>
+<td>The output file name without its extension</td>
+</tr>
+<tr>
+<td><code>{flag}</code></td>
+<td></td>
+<td>yes</td>
+<td>empty, <code>.sdh</code>, <code>.cc</code> or <code>.forced</code></td>
+</tr>
+<tr>
+<td><code>{bracket}</code></td>
+<td></td>
+<td>yes</td>
+<td>empty, <code>[SDH]</code>, <code>[CC]</code> or <code>[Forced]</code></td>
+</tr>
+</tbody>
+</table>
+<p>unshackle refuses a template with any other variable, a format spec or conversion such as <code>{name:&gt;5}</code> or <code>{name!r}</code>, or attribute or index access such as <code>{name.upper}</code>.
+A template cannot contain a control character such as a tab, newline or NUL byte.
+A file name template also cannot contain <code>/</code>, <code>\</code>, <code>:</code> or <code>..</code>, or give an empty name, and unshackle drops <code>/</code>, <code>\</code>, <code>:</code> and control characters from the values it fills in.
+When two subtitles of one download get the same file name, the later ones get <code>.2</code>, <code>.3</code> and so on before the extension.</p>
 <h2 id="custom-font-and-style">Custom font and style<a class="headerlink" href="#custom-font-and-style" title="Permanent link">&para;</a></h2>
 <p>Services mostly deliver WebVTT, which players draw in their own plain font. To use a font
 of your choice, unshackle converts the subtitles to ASS and gives them one style:</p>
-<div class="language-shell highlight"><span class="filename">Convert to ASS in a custom font</span><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--sub-font<span class="w"> </span><span class="s2">"Noto Sans"</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Convert to ASS in a custom font</span><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--sub-font<span class="w"> </span><span class="s2">"Noto Sans"</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p><code>--sub-font</code> sets only the font name. The rest of the look comes from
 <a href="#subtitle-configuration"><code>subtitle.ass_style</code></a>, a mapping of style fields. A field takes its
@@ -3079,12 +3201,12 @@ of your choice, unshackle converts the subtitles to ASS and gives them one style
 (<code>primarycolor</code>) or its ASS name (<code>PrimaryColour</code>). Give sizes and margins for a 1080-line
 picture. unshackle writes a 1080-line canvas in the shape of the video, and the player scales
 it to the screen, so the text has the same size on a 720p, 1080p or 2160p video.</p>
-<div class="language-yaml highlight"><span class="filename">unshackle.yaml</span><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="nt">subtitle</span><span class="p">:</span>
-</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a><span class="w">  </span><span class="nt">ass_style</span><span class="p">:</span>
-</span><span id="__span-13-3"><a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="w">    </span><span class="nt">fontname</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Noto Sans</span>
-</span><span id="__span-13-4"><a id="__codelineno-13-4" name="__codelineno-13-4" href="#__codelineno-13-4"></a><span class="w">    </span><span class="nt">fontsize</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">72</span>
-</span><span id="__span-13-5"><a id="__codelineno-13-5" name="__codelineno-13-5" href="#__codelineno-13-5"></a><span class="w">    </span><span class="nt">primarycolor</span><span class="p">:</span><span class="w"> </span><span class="s">"&amp;H00FFFFFF"</span>
-</span><span id="__span-13-6"><a id="__codelineno-13-6" name="__codelineno-13-6" href="#__codelineno-13-6"></a><span class="w">    </span><span class="nt">marginv</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">60</span>
+<div class="language-yaml highlight"><span class="filename">unshackle.yaml</span><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="nt">subtitle</span><span class="p">:</span>
+</span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="w">  </span><span class="nt">ass_style</span><span class="p">:</span>
+</span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="w">    </span><span class="nt">fontname</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Noto Sans</span>
+</span><span id="__span-14-4"><a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a><span class="w">    </span><span class="nt">fontsize</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">72</span>
+</span><span id="__span-14-5"><a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a><span class="w">    </span><span class="nt">primarycolor</span><span class="p">:</span><span class="w"> </span><span class="s">"&amp;H00FFFFFF"</span>
+</span><span id="__span-14-6"><a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a><span class="w">    </span><span class="nt">marginv</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">60</span>
 </span></code></pre></div>
 <p>The fields you leave out keep these defaults: <code>fontname: Arial</code>, <code>fontsize: 72</code>, <code>bold: true</code>,
 <code>outline: 3.6</code>, <code>shadow: 1.5</code>, <code>backcolor: "&amp;HA0000000"</code>, <code>marginl: 100</code>, <code>marginr: 100</code> and
@@ -3124,14 +3246,14 @@ relevant font packages.</p>
 <h2 id="subtitle-configuration">Subtitle configuration<a class="headerlink" href="#subtitle-configuration" title="Permanent link">&para;</a></h2>
 <p>You can set defaults for all of the behaviour above in the <code>subtitle</code> block of your
 <a href="../../getting-started/configuration-file/">configuration file</a>:</p>
-<div class="language-yaml highlight"><span class="filename">unshackle.yaml</span><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="nt">subtitle</span><span class="p">:</span>
-</span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="w">  </span><span class="nt">strip_sdh</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="w">  </span><span class="nt">preserve_formatting</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-14-4"><a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a><span class="w">  </span><span class="nt">conversion_method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">auto</span>
-</span><span id="__span-14-5"><a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a><span class="w">  </span><span class="nt">sdh_method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">auto</span>
-</span><span id="__span-14-6"><a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a><span class="w">  </span><span class="nt">convert_before_strip</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-14-7"><a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a><span class="w">  </span><span class="nt">output_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mux</span>
-</span><span id="__span-14-8"><a id="__codelineno-14-8" name="__codelineno-14-8" href="#__codelineno-14-8"></a><span class="w">  </span><span class="nt">sidecar_format</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">srt</span>
+<div class="language-yaml highlight"><span class="filename">unshackle.yaml</span><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="nt">subtitle</span><span class="p">:</span>
+</span><span id="__span-15-2"><a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a><span class="w">  </span><span class="nt">strip_sdh</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-15-3"><a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a><span class="w">  </span><span class="nt">preserve_formatting</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-15-4"><a id="__codelineno-15-4" name="__codelineno-15-4" href="#__codelineno-15-4"></a><span class="w">  </span><span class="nt">conversion_method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">auto</span>
+</span><span id="__span-15-5"><a id="__codelineno-15-5" name="__codelineno-15-5" href="#__codelineno-15-5"></a><span class="w">  </span><span class="nt">sdh_method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">auto</span>
+</span><span id="__span-15-6"><a id="__codelineno-15-6" name="__codelineno-15-6" href="#__codelineno-15-6"></a><span class="w">  </span><span class="nt">convert_before_strip</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-15-7"><a id="__codelineno-15-7" name="__codelineno-15-7" href="#__codelineno-15-7"></a><span class="w">  </span><span class="nt">output_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mux</span>
+</span><span id="__span-15-8"><a id="__codelineno-15-8" name="__codelineno-15-8" href="#__codelineno-15-8"></a><span class="w">  </span><span class="nt">sidecar_format</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">srt</span>
 </span></code></pre></div>
 <table>
 <thead>

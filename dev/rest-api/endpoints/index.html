@@ -4014,6 +4014,18 @@ ignore it safely. See <a href="../../creating-a-service/#split-episodes">Split e
 <td>Font for subtitles converted to ASS; implies <code>sub_format</code> ASS. With another <code>sub_format</code> the request returns <code>400</code>.</td>
 </tr>
 <tr>
+<td><code>subtitle_track_name_template</code></td>
+<td>string</td>
+<td><code>null</code></td>
+<td>Template for muxed subtitle track names, as <code>--sub-track-name-template</code>. <code>""</code> turns off <code>subtitle.track_name_template</code>. A non-string or invalid template returns <code>400</code>.</td>
+</tr>
+<tr>
+<td><code>subtitle_file_name_template</code></td>
+<td>string</td>
+<td><code>null</code></td>
+<td>Template for sidecar and no-mux subtitle file names, as <code>--sub-file-name-template</code>. <code>""</code> turns off <code>subtitle.file_name_template</code>. A non-string or invalid template returns <code>400</code>.</td>
+</tr>
+<tr>
 <td><code>video_only</code> / <code>audio_only</code> / <code>subs_only</code> / <code>chapters_only</code></td>
 <td>boolean</td>
 <td><code>false</code></td>
