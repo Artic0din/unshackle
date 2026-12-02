@@ -177,12 +177,19 @@ def remux_vvc(source: Path) -> Path:
     return output
 
 
-MP4_SUBTITLE_HANDLERS = frozenset({b"sbtl", b"text", b"subp", b"clcp"})
+MP4_SUBTITLE_HANDLERS = frozenset({b"sbtl", b"subt", b"text", b"subp", b"clcp"})
+
+
+def mp4_box_body_offset(box: bytes) -> int:
+    """Header size of an ISOBMFF box: 16 bytes for extended 64-bit size (`size == 1`), else 8."""
+    return 16 if len(box) >= 16 and int.from_bytes(box[:4], "big") == 1 else 8
 
 
 def mp4_track_count(moov: Optional[bytes]) -> int:
     """How many tracks ``MP4Box -add`` takes from a file: each ``trak`` of its moov, or 1 for a file with none."""
-    return sum(1 for kind, _, _ in children(moov or b"", 8) if kind == b"trak") or 1
+    if not moov:
+        return 1
+    return sum(1 for kind, _, _ in children(moov, mp4_box_body_offset(moov)) if kind == b"trak") or 1
 
 
 def mp4_track_descriptors(moov: Optional[bytes]) -> list[tuple[int, bytes]]:
@@ -190,7 +197,7 @@ def mp4_track_descriptors(moov: Optional[bytes]) -> list[tuple[int, bytes]]:
     if not moov:
         return []
     result: list[tuple[int, bytes]] = []
-    for kind, body_start, end in children(moov, 8):
+    for kind, body_start, end in children(moov, mp4_box_body_offset(moov)):
         if kind != b"trak":
             continue
         tid: Optional[int] = None
