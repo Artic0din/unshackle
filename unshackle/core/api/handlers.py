@@ -2487,7 +2487,7 @@ def validate_download_parameters(data: Dict[str, Any]) -> Optional[str]:
     # cast_dl_params reads "" as unsent, so an empty policy would otherwise fall back to the config silently
     policy = data.get("existing_file_policy")
     if policy is not None and (not isinstance(policy, str) or policy not in EXISTING_FILE_POLICIES):
-        return f"Invalid existing_file_policy: must be one of {', '.join(EXISTING_FILE_POLICIES)}, not {policy!r}"
+        return f"Invalid existing_file_policy: must be one of {', '.join(EXISTING_FILE_POLICIES)}"
 
     if data.get("all_drm") and data.get("cdm"):
         return "all_drm needs a CDM for each DRM system, so it cannot be used with cdm, which selects one device."

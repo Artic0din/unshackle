@@ -599,13 +599,17 @@ def fit_utf8_name(stem: str, suffix: str, limit: int = 255) -> str:
     """Trim ``stem`` cleanly on UTF-8 boundaries so ``stem + suffix`` fits in ``limit`` bytes, keeping any `` (n)`` tail."""
     if len(f"{stem}{suffix}".encode("utf-8")) <= limit:
         return f"{stem}{suffix}"
-    if match := COUNTER_TAIL.match(stem):
-        stem, counter = match.group(1), match.group(2)
-        suffix = f"{counter}{suffix}"
     suffix_bytes = suffix.encode("utf-8")
     if len(suffix_bytes) >= limit:
         suffix = suffix_bytes[: max(0, limit - 1)].decode("utf-8", errors="ignore")
         suffix_bytes = suffix.encode("utf-8")
+    if match := COUNTER_TAIL.match(stem):
+        counter = match.group(2)
+        counter_bytes = counter.encode("utf-8")
+        if len(counter_bytes) + len(suffix_bytes) < limit:
+            stem = match.group(1)
+            suffix = f"{counter}{suffix}"
+            suffix_bytes = counter_bytes + suffix_bytes
     budget = max(1, limit - len(suffix_bytes))
     stem_bytes = stem.encode("utf-8")
     if len(stem_bytes) > budget:
@@ -660,6 +664,8 @@ def put_file(source: Path, target: Path, policy: str) -> Optional[Path]:
             return target
         candidate, n = target, 0
         while not claim_name(source, candidate):
+            if n == 0 and target.is_dir() and not target.is_symlink():
+                raise IsADirectoryError(errno.EISDIR, "A directory is in the way of the output file", str(target))
             if policy == "skip":
                 return None
             n += 1
@@ -4248,6 +4254,7 @@ class dl:
                 remux_music_tracks(title, self.log, sample)
 
                 muxed_paths = []
+                sidecar_subtitles: list[Subtitle] = []
                 muxed_audio_codecs: dict[Path, Optional[Audio.Codec]] = {}
                 tagged_paths: set[Path] = set()
                 append_audio_codec_suffix = True
