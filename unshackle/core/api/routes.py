@@ -1071,6 +1071,10 @@ async def download(request: web.Request) -> web.Response:
                 items:
                   type: string
                 description: Languages wanted for forced subtitles, implies forced_subs (a '-' prefix excludes) (default - [])
+              sdh_mode:
+                type: string
+                enum: ["off", "instead", "in_addition"]
+                description: SDH and CC subtitles; off drops them and skips Closed Caption extraction, instead keeps them in place of the plain track of their language, in_addition keeps both (default - subtitle.sdh_mode, else in_addition)
               exact_lang:
                 type: boolean
                 description: A language tag without a region never falls back to another variant; a tag with a region is always exact (default - false)

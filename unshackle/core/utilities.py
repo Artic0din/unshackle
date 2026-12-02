@@ -333,12 +333,34 @@ def plain_subtitle_tags(tokens: Sequence[str], subtitles: Sequence[Any], exact: 
     the string-equal preference over the plain variant: -sl en with plain en-US and SDH en takes
     en-US. An SDH track then joins when it is the same variant as a chosen tag.
     """
-    plain = [x.language for x in subtitles if not x.forced and not x.sdh]
-    sdh = [x.language for x in subtitles if not x.forced and x.sdh]
+    plain = [x.language for x in subtitles if not x.forced and not (x.sdh or x.cc)]
+    sdh = [x.language for x in subtitles if not x.forced and (x.sdh or x.cc)]
     tags: set[str] = set()
     for token in tokens:
         tags |= matching_languages(token, plain, exact) or matching_languages(token, sdh, exact)
     return tags | {str(lang) for lang in sdh if tags and matching_languages(lang, list(tags), exact=True)}
+
+
+SDH_MODES = ("off", "instead", "in_addition")
+
+
+def sdh_mode_filter(mode: str, subtitles: Sequence[Any]) -> Callable[[Any], bool]:
+    """
+    The subtitle predicate an SDH mode keeps; forced tracks always stay.
+
+    ``off`` drops SDH and CC tracks. ``instead`` drops the plain tracks of each language variant
+    that has an SDH or CC track, so a language without one keeps its plain track. A variant matches
+    as plain_subtitle_tags pairs them, so SDH en replaces plain en-US but not en-GB. ``in_addition`` keeps all.
+    """
+    if mode == "off":
+        return lambda x: x.forced or not (x.sdh or x.cc)
+    if mode == "instead":
+        plain = [x.language for x in subtitles if not (x.forced or x.sdh or x.cc)]
+        replaced = {
+            tag for x in subtitles if x.sdh or x.cc for tag in matching_languages(x.language, plain, exact=True)
+        }
+        return lambda x: x.forced or x.sdh or x.cc or str(x.language) not in replaced
+    return lambda x: True
 
 
 def kind_only_conflict(params: Mapping[str, Any]) -> Optional[tuple[str, str]]:

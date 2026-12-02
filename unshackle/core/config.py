@@ -43,7 +43,7 @@ OPAQUE_KEYS = frozenset({"tag_rules"})
 
 
 def restore_bool_languages(data: Any) -> Any:
-    """Put back the language tags ``no`` and ``yes``, which YAML reads as booleans."""
+    """Put back the language tags ``no`` and ``yes``, and the ``sdh_mode`` value ``off``, which YAML reads as booleans."""
     if isinstance(data, list):
         return [restore_bool_languages(item) for item in data]
     if not isinstance(data, dict):
@@ -59,6 +59,8 @@ def restore_bool_languages(data: Any) -> Any:
                 value = BOOL_LANGUAGE_TAGS[value]
             elif isinstance(value, list):
                 value = [BOOL_LANGUAGE_TAGS[i] if isinstance(i, bool) else i for i in value]
+        elif key == "sdh_mode" and value is False:
+            value = "off"
         fixed[key] = restore_bool_languages(value)
 
     return fixed

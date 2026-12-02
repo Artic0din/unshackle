@@ -103,6 +103,7 @@ DEFAULT_DOWNLOAD_PARAMS = {
     "forced_subs": False,
     "forced_subs_only": False,
     "forced_s_lang": [],
+    "sdh_mode": None,
     "exact_lang": False,
     "sub_format": None,
     "sub_font": None,

@@ -87,6 +87,7 @@ Subtitle selection happens through `dl` flags. The most important is language se
 | `-fs`, `--forced-subs` | Include forced subtitle tracks (excluded by default). |
 | `-fso`, `--forced-subs-only` | Keep only forced subtitle tracks and drop the other subtitles; implies `-fs`. |
 | `-fsl`, `--forced-s-lang` | Language(s) wanted for forced subtitles; implies `-fs`. A `-` prefix excludes. |
+| `--sdh-mode` | `off` drops SDH and CC tracks and skips Closed Caption extraction. `instead` keeps the SDH or CC track in place of the plain track of its language. `in_addition` keeps both. Forced tracks are never affected. Defaults to [`sdh_mode`](#subtitle-configuration). |
 | `--exact-lang` | A tag without a region never falls back to another variant: `es` does not match `es-419`. |
 | `-S`, `--subs-only` | Download only subtitle tracks. |
 | `-ns`, `--no-subs` | Do not download subtitle tracks at all. |
@@ -528,7 +529,8 @@ subtitle:
 
 | Key | Default | Values | Purpose |
 | --- | --- | --- | --- |
-| `strip_sdh` | `true` | `true` / `false` | Auto-generate a stripped non-SDH copy when a language has only an SDH track. |
+| `strip_sdh` | `true` | `true` / `false` | Auto-generate a stripped non-SDH copy when a language has only an SDH track. `sdh_mode: off` makes none. |
+| `sdh_mode` | `in_addition` | `off`, `instead`, `in_addition` | Default for `--sdh-mode`. |
 | `preserve_formatting` | `true` | `true` / `false` | Keep original WebVTT styling and layout during sanitization. When `false`, WebVTT is re-encoded more aggressively (merging identical cues, dropping empty ones). |
 | `conversion_method` | `auto` | `auto`, `subby`, `pysubs2`, `subtitleedit`, `pycaption` | Which conversion backend to prefer. `auto` ranks them per conversion. |
 | `sdh_method` | `auto` | `auto`, `subby`, `subtitleedit`, `filter-subs` | Engine used to strip hearing-impaired cues. |
