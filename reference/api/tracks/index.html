@@ -9064,7 +9064,8 @@ It provides convenience functions for listing, sorting, and selecting tracks.</p
 
         <p>Add a provided track to its appropriate array.</p>
 <p>A track whose ID is already in the collection raises ValueError. With <code>warn_only</code>
-set, this method skips such a track and logs how many it skipped.</p>
+set, this method skips such a track and logs how many it skipped, except that a video
+which carries more range formats than the held one replaces it.</p>
 
 
     </div>
@@ -9167,13 +9168,19 @@ A 3D track carries two views, so its higher bitrate would otherwise rank it over
 
 <a href="#unshackle.core.tracks.Tracks.sort_audio" class="headerlink" title="Permanent link">&para;</a></h3>
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">sort_audio</span><span class="p">(</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">by_language</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">codec_priority</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">exact_match</span><span class="o">=</span><span class="kc">False</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">by_language</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">codec_priority</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">exact_match</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">channel_priority</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="p">)</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
 
-        <p>Sort audio tracks by bitrate, codec priority, Atmos, descriptive, and optionally language.</p>
+        <p>Sort audio tracks by bitrate, channel priority, codec priority, Atmos, descriptive, and optionally language.</p>
+<p>Both priority lists take the canonical names from <code>unshackle.core.tracks.priority</code>. An unlisted value
+sorts after every listed one. With codec_priority set, Atmos tracks rank where it lists ATMOS, or as
+unlisted when it does not. Without it, Atmos tracks come first.</p>
 
 
     </div>

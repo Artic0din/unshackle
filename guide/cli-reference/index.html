@@ -3115,6 +3115,26 @@
 <td>Exclude Dolby Atmos audio tracks.</td>
 </tr>
 <tr>
+<td><code>--range-priority</code></td>
+<td><code>video.range_priority</code></td>
+<td>Ranges AUTO tries in order when no <code>-r</code> is set, e.g. <code>DV+HDR10+,DV,HDR10,SDR</code>. See <a href="../../reference/configuration/download/#video"><code>video</code></a>.</td>
+</tr>
+<tr>
+<td><code>--vcodec-priority</code></td>
+<td><code>video.codec_priority</code></td>
+<td>Video codecs AUTO prefers in order when no <code>-v</code> is set, e.g. <code>HEVC,AVC,OTHER</code>.</td>
+</tr>
+<tr>
+<td><code>--acodec-priority</code></td>
+<td><code>audio.codec_priority</code></td>
+<td>Audio formats AUTO prefers in order, e.g. <code>ATMOS,EC3,AC3,AAC</code>.</td>
+</tr>
+<tr>
+<td><code>--audio-quality-priority</code></td>
+<td><code>audio.channel_priority</code></td>
+<td>Channel layouts AUTO prefers in order, e.g. <code>7.1,5.1,2.0</code>. Bitrate breaks ties.</td>
+</tr>
+<tr>
 <td><code>--worst</code></td>
 <td>off</td>
 <td>Pick the lowest-bitrate video at each requested resolution, or at the lowest resolution if none is set.</td>

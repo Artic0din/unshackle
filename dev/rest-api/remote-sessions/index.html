@@ -2609,7 +2609,9 @@ server does not have to prompt:</p>
   proxy that relays to the client's own connection. See
   <a href="../../../guide/proxies-and-vpn/#send-the-servers-requests-through-your-machine">Send the server's requests through your machine</a>.</li>
 <li>Track-selection hints (<code>range_</code>, <code>vcodec</code>, <code>quality</code>, <code>best_available</code>,
-  <code>generate_dv</code>) so the server fetches the right manifests</li>
+  <code>generate_dv</code>, <code>range_fallback</code>) so the server fetches the right manifests.
+  <code>range_fallback</code> is <code>true</code> when <code>range_</code> comes from a range priority list,
+  so the server skips a listed range the title lacks</li>
 <li>Your language and audio codec selection (<code>-l</code>, <code>-vl</code>, <code>-al</code>, <code>-a</code>, <code>-fs</code>)
   in a <code>dl_params</code> object. Some services fetch one manifest
   for each audio language, and pick the languages from these values</li>
@@ -3009,7 +3011,7 @@ This requires permission to use the server's accounts.
 The server ignores uploaded cache entries for these logins and keeps the cache on session deletion.
 In <code>remote_only</code> mode a client-managed login uses the client's material and a temporary session cache.
 Deleting the session returns the authenticated client's cache and removes the temporary directory.</p>
-<p>The request also accepts <code>credentials</code>, <code>cookies</code> (base64 of zlib-compressed Netscape cookie file), <code>proxy</code>, <code>no_proxy</code>, <code>profile</code>, <code>cache</code> (a map of <code>filename → base64(zlib(bytes))</code>), <code>client_region</code>, <code>server_cdm</code> (<code>false</code> when the user picked the local CDM), <code>cdm_type</code>, <code>cdm_security_level</code>, <code>cdm_relay</code> (<code>true</code> when the client answers CDM calls), <code>cdm_system_id</code> and <code>cdm_device_type</code> (Widevine only), <code>service_config</code> (the identity config keys the service lists in <code>client_config</code>), <code>client</code> (a freeform identity object the dashboard shows as sent), and the track-selection hints <code>range_</code>, <code>vcodec</code>, <code>quality</code>, <code>best_available</code>, <code>generate_dv</code>, plus arbitrary service CLI options (<code>additionalProperties: true</code>).</p>
+<p>The request also accepts <code>credentials</code>, <code>cookies</code> (base64 of zlib-compressed Netscape cookie file), <code>proxy</code>, <code>no_proxy</code>, <code>profile</code>, <code>cache</code> (a map of <code>filename → base64(zlib(bytes))</code>), <code>client_region</code>, <code>server_cdm</code> (<code>false</code> when the user picked the local CDM), <code>cdm_type</code>, <code>cdm_security_level</code>, <code>cdm_relay</code> (<code>true</code> when the client answers CDM calls), <code>cdm_system_id</code> and <code>cdm_device_type</code> (Widevine only), <code>service_config</code> (the identity config keys the service lists in <code>client_config</code>), <code>client</code> (a freeform identity object the dashboard shows as sent), and the track-selection hints <code>range_</code>, <code>vcodec</code>, <code>quality</code>, <code>best_available</code>, <code>generate_dv</code>, <code>range_fallback</code>, plus arbitrary service CLI options (<code>additionalProperties: true</code>).</p>
 <p><code>dl_params</code> holds the <code>dl</code> track selection: <code>lang</code>, <code>v_lang</code>, <code>a_lang</code> and <code>s_lang</code>
 (arrays of language strings), <code>acodec</code> (an array of audio codec names, such as
 <code>EC3</code>), and <code>forced_subs</code> and <code>exact_lang</code> (booleans). The server gives these values to the
