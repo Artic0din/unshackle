@@ -305,6 +305,44 @@ def test_mp4_mux_excludes_embedded_audio_when_disabled(tmp_path: Path, monkeypat
     assert add_arg.startswith(f"{tmp_path / 'v3d.mp4'}#video:")
 
 
+def test_mp4_mux_excludes_embedded_subtitles_while_preserving_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def box(kind: bytes, payload: bytes) -> bytes:
+        return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+
+    def trak(tid: int, handler: bytes) -> bytes:
+        tkhd = box(b"tkhd", b"\x00" * 12 + tid.to_bytes(4, "big") + b"\x00" * 8)
+        hdlr = box(b"hdlr", b"\x00" * 8 + handler + b"\x00" * 12)
+        return box(b"trak", tkhd + box(b"mdia", hdlr))
+
+    moov = box(b"moov", trak(1, b"vide") + trak(2, b"soun") + trak(3, b"sbtl"))
+    captured: list[str] = []
+
+    class FakePopen:
+        def __init__(self, cmd: list[str], **_: Any) -> None:
+            captured.extend(cmd)
+            self.stdout = io.StringIO("")
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr("unshackle.core.tracks.tracks.binaries.MP4Box", Path("/usr/bin/MP4Box"))
+    monkeypatch.setattr("unshackle.core.tracks.tracks.subprocess.Popen", FakePopen)
+    monkeypatch.setattr("unshackle.core.tracks.tracks.prepare_for_mp4box", lambda path, *_: path)
+    monkeypatch.setattr("unshackle.core.tracks.tracks.read_top_level_box", lambda *_: moov)
+    monkeypatch.setattr("unshackle.core.tracks.tracks.has_second_view", lambda *_: True)
+
+    track = Video(url="https://x.example/v", language="en", codec=Video.Codec.HEVC, id_="v")
+    track.stereo = True
+    downloaded(track, tmp_path / "v3d.mp4")
+    Tracks(track).mux("Show", delete=False, skip_subtitles=True, embedded_audio=True)
+    adds = [captured[i + 1] for i, a in enumerate(captured) if a == "-add"]
+    assert any("#trackID=1:" in a for a in adds)
+    assert any("#trackID=2:" in a for a in adds)
+    assert not any("#trackID=3:" in a for a in adds)
+
+
 def test_duplicate_sidecars_keep_both_files_and_record_both(tmp_path: Path, downloader: dl) -> None:
     title = movie()
     s1 = downloaded(
