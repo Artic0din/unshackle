@@ -1237,6 +1237,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#existing_file_policy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        existing_file_policy
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#hdr10plus_probe" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2215,6 +2226,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#existing_file_policy" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        existing_file_policy
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#hdr10plus_probe" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3074,6 +3096,39 @@ counts as its macrolanguage: <code>cmn</code> and <code>zh</code> are one langua
 Norwegian <code>nb</code> (Bokmål) and <code>nn</code> (Nynorsk) count as <code>no</code>.
 Cantonese (<code>yue</code>) stays separate, so <code>cmn</code> and <code>yue</code> audio give <code>{dual}</code>.</p>
 </div>
+<h2 id="existing_file_policy"><code>existing_file_policy</code><a class="headerlink" href="#existing_file_policy" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Type:</strong> <code>str</code> &nbsp;·&nbsp; <strong>Default:</strong> <code>replace</code></li>
+</ul>
+<p>What unshackle does when a finished file's destination already exists.
+It applies to muxed files, <code>--no-mux</code> track files, sidecar subtitles, Audio Vivid tracks, <code>--include-sample</code> samples and synced lyrics.
+Sidecars are named after the file they sit beside, so a <code>keep_both</code> copy <code>Movie (1).mkv</code> gets <code>Movie (1).en.srt</code>.
+A directory at the destination stops the run instead of being replaced.
+<code>--existing-file-policy</code> overrides it for one run, and <code>existing_file_policy</code> for one REST download.</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>replace</code></td>
+<td>Overwrite the existing file, without a prompt.</td>
+</tr>
+<tr>
+<td><code>skip</code></td>
+<td>Leave the existing file and discard the new one. The skipped file is not in the run's output files.</td>
+</tr>
+<tr>
+<td><code>keep_both</code></td>
+<td>Write the new file as <code>&lt;name&gt; (1).&lt;ext&gt;</code>, or the first free <code>(n)</code>.</td>
+</tr>
+</tbody>
+</table>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="nt">existing_file_policy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">keep_both</span>
+</span></code></pre></div>
 <h2 id="hdr10plus_probe"><code>hdr10plus_probe</code><a class="headerlink" href="#hdr10plus_probe" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Type:</strong> <code>bool</code> &nbsp;·&nbsp; <strong>Default:</strong> <code>true</code></li>
@@ -3121,7 +3176,7 @@ MPEG-TS track.</p>
 unshackle does not probe ISM tracks. Each probe makes one to three small requests: the 64 KiB
 fragment, plus the playlist of an HLS track or the header of a one-file track. The probes run in
 parallel, with no more at a time than <code>--workers</code> (or <code>dl.workers</code>) sets for a track download.</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="nt">hdr10plus_probe</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="nt">hdr10plus_probe</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span></code></pre></div>
 <p>A remote server probes its tracks before it sends them, so the setting on the server applies to
 remote downloads and to the REST API.</p>
@@ -3154,7 +3209,7 @@ same peak and letterbox area. They differ in the scene average, which the TV use
 </tr>
 </tbody>
 </table>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="nt">generate_dv_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v29</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="nt">generate_dv_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v29</span>
 </span></code></pre></div>
 <p>Dolby Vision that unshackle measures from the decoded video uses its measured average in all modes.
 <code>v40</code> raises the lowest average to about 10 nits, and <code>legacy</code> is the same as <code>v29</code>.</p>
