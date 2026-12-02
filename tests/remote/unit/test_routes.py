@@ -11,6 +11,7 @@ import asyncio
 import json
 from collections import Counter, defaultdict
 
+import click
 import pytest
 from aiohttp import web
 
@@ -69,6 +70,25 @@ def test_service_details_reports_pairing_auth_method(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(routes, "SERVICE_DETAILS", {})
 
     assert routes.service_details("PAIRED")["auth_methods"] == ["pairing"]
+
+
+def test_service_details_reports_static_click_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    class DemoService:
+        AUTH_METHODS = ("pairing",)
+        cli = click.Command(
+            "demo",
+            params=[
+                click.Option(["--movie"], is_flag=True),
+                click.Option(["--format"]),
+                click.Option(["--dynamic"], default=lambda: pytest.fail("API must not call a default")),
+            ],
+        )
+
+    monkeypatch.setattr(routes.Services, "load", lambda tag: DemoService)
+    monkeypatch.setattr(routes, "SERVICE_DETAILS", {})
+
+    defaults = {option["name"]: option["default"] for option in routes.service_details("DEMO")["cli_params"]}
+    assert defaults == {"movie": False, "format": None, "dynamic": None}
 
 
 def test_setup_routes_full_mode_wires_all_endpoints(make_app) -> None:

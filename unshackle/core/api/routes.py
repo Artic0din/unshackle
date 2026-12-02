@@ -95,6 +95,7 @@ from unshackle.core.tunnel import ROUTE as TUNNEL_ROUTE
 from unshackle.core.tunnel import close_tunnels
 from unshackle.core.update_checker import UpdateChecker
 from unshackle.core.utils.redact import redact_path
+from unshackle.core.utils.service_params import static_service_default
 
 
 @web.middleware
@@ -355,6 +356,7 @@ def service_details(tag: str) -> dict[str, Any]:
 
     if hasattr(service_module, "cli") and hasattr(service_module.cli, "params"):
         cli_params = []
+        ctx = click.Context(service_module.cli)
         for param in service_module.cli.params:
             param_info: dict = {"name": getattr(param, "name", None)}
             if param.param_type_name == "argument":
@@ -364,10 +366,8 @@ def service_details(tag: str) -> dict[str, Any]:
                 param_info["kind"] = "option"
                 param_info["opts"] = list(param.opts) if hasattr(param, "opts") else []
                 param_info["is_flag"] = getattr(param, "is_flag", False)
-                default = param.default
-                if callable(default) or type(default).__name__ == "Sentinel":
-                    default = None
-                elif isinstance(default, list):
+                default = static_service_default(param, ctx)
+                if isinstance(default, list):
                     default = [json_value(item) for item in default]
                 else:
                     default = json_value(default)

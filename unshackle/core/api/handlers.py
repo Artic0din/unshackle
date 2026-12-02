@@ -74,7 +74,12 @@ from unshackle.core.utils.click_types import (
 from unshackle.core.utils.collections import ci_get, merge_dict
 from unshackle.core.utils.hdr10plus import probed_tracks
 from unshackle.core.utils.redact import REDACTED, URL_USERINFO_RE, redact_all, redact_secrets, redact_text
-from unshackle.core.utils.service_params import FLAT_DL_KEYS, cast_service_options, service_options
+from unshackle.core.utils.service_params import (
+    FLAT_DL_KEYS,
+    cast_service_options,
+    service_options,
+    static_service_default,
+)
 
 log = logging.getLogger("api")
 
@@ -2779,18 +2784,22 @@ async def download_handler(data: Dict[str, Any], request: Optional[web.Request] 
         # Service defaults and options travel nested: flat, a service default would overwrite the dl value of
         # the same name. Missing required __init__ params are handled in download_manager.perform_download.
         # A remote service applies its own defaults on the remote server.
-        cli_params = getattr(getattr(service_module, "cli", None), "params", None)
-        if cli_params is not None:
+        service_cli = getattr(service_module, "cli", None)
+        cli_params = getattr(service_cli, "params", None)
+        if service_cli is not None and cli_params is not None:
+            ctx = click.Context(service_cli)
             defaults = {
-                param.name: param.default
+                param.name: default
                 for param in cli_params
-                if param.name and param.default is not None and not isinstance(param.default, enum.Enum)
+                if param.name
+                and (default := static_service_default(param, ctx)) is not None
+                and not isinstance(default, enum.Enum)
             }
             # A flat dl key (quality, lang) stays a dl value, as in instantiate_service.
             sent = service_options(
                 data, {param.name for param in cli_params}, FLAT_DL_KEYS | DEFAULT_DOWNLOAD_PARAMS.keys()
             )
-            cast_or_refuse(cli_params, click.Context(click.Command(normalized_service)), sent)
+            cast_or_refuse(cli_params, ctx, sent)
             service_params = {**defaults, **sent}
 
         # A JSON null is an unsent value, so it never counts as the caller's choice (a null lang would block

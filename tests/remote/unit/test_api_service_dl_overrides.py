@@ -56,6 +56,14 @@ def test_service_dl_sets_defaults(env):
     assert params["range"] == ["HDR10"]
 
 
+def test_job_keeps_implicit_service_flag_default(env, monkeypatch):
+    cli = click.Command("demo", params=[click.Option(["--movie"], is_flag=True), click.Option(["--format"])])
+    monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace(cli=cli))
+
+    assert env()["service_params"] == {"movie": False}
+    assert env(body={"service_params": {"movie": True}})["service_params"] == {"movie": True}
+
+
 def test_request_value_beats_service_dl(env):
     assert env(body={"workers": 3}, dl={"workers": 7})["workers"] == 3
 

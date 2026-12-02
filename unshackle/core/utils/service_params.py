@@ -3,6 +3,13 @@ from typing import Any, Collection, Dict, Iterable
 import click
 
 FLAT_DL_KEYS = frozenset({"title", "service", "title_id", "profile", "proxy", "no_proxy"})
+_UNSET = getattr(click.core, "UNSET", None)
+
+
+def static_service_default(param: click.Parameter, ctx: click.Context) -> Any:
+    """Resolve implicit Click defaults without executing service code."""
+    default = param.get_default(ctx, call=False)
+    return None if default is _UNSET or callable(default) else default
 
 
 def service_options(
