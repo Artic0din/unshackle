@@ -158,6 +158,8 @@ from unshackle.core.utils.click_types import (
     RANGE_PRIORITY,
     SAMPLE_RANGE,
     SEASON_RANGE,
+    SERVICE_COUNTRY,
+    SERVICE_LANGUAGE,
     SLOW_DELAY_RANGE,
     SUBTITLE_CODEC,
     VCODEC_PRIORITY,
@@ -748,6 +750,23 @@ def apply_service_dl_overrides(ctx: click.Context, service_dl_config: dict[str, 
             log.warning(f"Failed to apply service dl override '{name}'={value!r}: {e}")
 
 
+def apply_default_language(
+    ctx: click.Context, service_config: dict[str, Any], service_dl_config: dict[str, Any]
+) -> None:
+    """Select the service's default language as ``-l`` when the caller chose no ``-l``, ``-al`` or ``-sl``.
+
+    ``--language`` outranks ``services.<TAG>.dl.lang``, which outranks ``services.<TAG>.default_language``.
+    """
+    implicit = (None, ParameterSource.DEFAULT, ParameterSource.DEFAULT_MAP)
+    if any(ctx.get_parameter_source(name) not in implicit for name in ("lang", "a_lang", "s_lang")):
+        return
+    language = ctx.params.get("language")
+    if not language and normalize_dl_config(service_dl_config).get("lang") is None:
+        language = service_config.get("default_language")
+    if language:
+        ctx.params["lang"] = [language]
+
+
 def download_tracks_in_passes(
     tracks: Iterable[AnyTrack],
     max_concurrent: int,
@@ -1223,6 +1242,18 @@ class dl:
         type=LANGUAGE_RANGE,
         default="orig",
         help="Language(s) wanted for Video and Audio (comma-separated). Use 'orig' to select the original language, e.g. 'orig,en' for both original and English. Prefix a value with '-' to exclude it, e.g. 'all,-es'.",
+    )
+    @click.option(
+        "--language",
+        type=SERVICE_LANGUAGE,
+        default=None,
+        help="Language the service uses, e.g. `en-GB`. Defaults to services.<TAG>.default_language. Without -l, -al or -sl it also selects that language's tracks.",
+    )
+    @click.option(
+        "--country",
+        type=SERVICE_COUNTRY,
+        default=None,
+        help="Country the service uses, a two-letter code such as `AU`. Defaults to services.<TAG>.default_country.",
     )
     @click.option(
         "--latest-episode",
@@ -1871,6 +1902,7 @@ class dl:
                 except KeyError:
                     pass
             merge_dict(ci_get(config.services, self.service), self.service_config)
+        apply_default_language(ctx, self.service_config, (ci_get(config.services, self.service) or {}).get("dl") or {})
 
         service_config = ci_get(config.services, self.service, {})
         if service_config:
@@ -2466,7 +2498,7 @@ class dl:
             cache_title_id = service.title
         elif hasattr(service, "title_id"):
             cache_title_id = service.title_id
-        cache_region = service.current_region if hasattr(service, "current_region") else None
+        cache_region = getattr(service, "title_cache_region", getattr(service, "current_region", None))
         cache_account_hash = get_account_hash(service.credential) if hasattr(service, "credential") else None
 
         enrich_lang: Optional[Language] = None

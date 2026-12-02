@@ -6,6 +6,7 @@ from typing import Any, Callable, Optional, Sequence, Union
 import click
 from click.shell_completion import CompletionItem
 
+from unshackle.core.config import service_country, service_language
 from unshackle.core.constants import DEFAULT_SAMPLE
 from unshackle.core.tracks.audio import Audio
 from unshackle.core.tracks.priority import (
@@ -556,6 +557,20 @@ class PriorityList(click.ParamType):
             self.fail(str(e), param, ctx)
 
 
+class ServiceLocale(click.ParamType):
+    """A service's language or country, normalized by ``parse``; the same check as ``services.<TAG>`` config."""
+
+    def __init__(self, name: str, parse: Callable[[Any], str]) -> None:
+        self.name = name
+        self.parse = parse
+
+    def convert(self, value: Any, param: Optional[click.Parameter], ctx: Optional[click.Context]) -> str:
+        try:
+            return self.parse(value)
+        except ValueError as e:
+            self.fail(str(e), param, ctx)
+
+
 SEASON_RANGE = SeasonRange()
 LANGUAGE_RANGE = LanguageRange()
 QUALITY_LIST = QualityList()
@@ -568,3 +583,5 @@ RANGE_PRIORITY = PriorityList("range_priority", parse_range_priority)
 VCODEC_PRIORITY = PriorityList("vcodec_priority", parse_vcodec_priority)
 ACODEC_PRIORITY = PriorityList("acodec_priority", parse_acodec_priority)
 CHANNEL_PRIORITY = PriorityList("channel_priority", parse_channel_priority)
+SERVICE_LANGUAGE = ServiceLocale("language", service_language)
+SERVICE_COUNTRY = ServiceLocale("country", service_country)

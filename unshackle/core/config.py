@@ -8,8 +8,10 @@ import warnings
 from pathlib import Path
 from typing import Any, Optional, Union
 
+import pycountry
 import yaml
 from appdirs import AppDirs
+from langcodes import standardize_tag, tag_is_valid
 
 from unshackle.core.service_repo import is_repo_spec
 from unshackle.core.utils.collections import ci_get
@@ -29,7 +31,6 @@ LANGUAGE_KEYS = frozenset(
         "require_video",
         "require_subs",
         "language_priority",
-        "default_language",
         "video",
         "audio",
         "audio_contain_all",
@@ -62,6 +63,41 @@ def restore_bool_languages(data: Any) -> Any:
         fixed[key] = restore_bool_languages(value)
 
     return fixed
+
+
+def service_language(value: Any) -> str:
+    """A service's language as a standard BCP 47 tag, such as ``en``, ``en-GB`` or ``de``; raises ValueError."""
+    if isinstance(value, bool):  # YAML reads a bare no/yes as a boolean
+        raise ValueError(f"{value!r} is not a language tag; quote it, such as 'no' for Norwegian")
+    if not isinstance(value, str) or not tag_is_valid(value) or value.lower().startswith("und"):
+        raise ValueError(f"{value!r} is not a language tag such as en, en-GB or de")
+    return standardize_tag(value)
+
+
+def service_country(value: Any) -> str:
+    """A service's country as an uppercase ISO 3166-1 alpha-2 code, such as ``AU``; raises ValueError."""
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[A-Za-z]{2}", value)
+        or not pycountry.countries.get(alpha_2=value)
+    ):
+        raise ValueError(f"{value!r} is not a two-letter country code such as AU, GB or US")
+    return value.upper()
+
+
+SERVICE_LOCALE_KEYS = {"default_language": service_language, "default_country": service_country}
+
+
+def normalize_service_locale(block: Any, where: str) -> None:
+    """Normalize ``block``'s ``default_language`` and ``default_country`` in place; raises ValueError naming ``where``."""
+    if not isinstance(block, dict):
+        return
+    for key, parse in SERVICE_LOCALE_KEYS.items():
+        if block.get(key) is not None:
+            try:
+                block[key] = parse(block[key])
+            except ValueError as e:
+                raise ValueError(f"{where}.{key}: {e}") from None
 
 
 def resolve_decryption(decryption_map: dict, default: str, service: str) -> str:
@@ -193,6 +229,8 @@ class Config:
         self.remote_services: dict = kwargs.get("remote_services") or {}
         self.serve: dict = kwargs.get("serve") or {}
         self.services: dict = kwargs.get("services") or {}
+        for tag, block in self.services.items():
+            normalize_service_locale(block, f"services.{tag}")
         decryption_cfg = kwargs.get("decryption") or {}
         # decryptions at once, across every unshackle process that shares the temp root; None is no cap
         self.decryption_concurrency: Optional[int] = None

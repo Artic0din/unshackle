@@ -12,6 +12,17 @@ Per-service configuration, keyed by the canonical service tag (for example `EXAM
   the query asked of the proxy provider instead. It has no effect when you give `-p` a full proxy URL.
 - **`title_map`**: an exact-match rename map applied to fetched titles (source name →
   desired name), so a service that names a title differently from your library still matches.
+- **`default_language`** and **`default_country`**: the language and country this service uses
+  for search, title and track listing, and downloads, such as `en-GB` and `AU`.
+  The language is a BCP 47 tag, and the country is a two-letter ISO 3166-1 code; unshackle refuses the config otherwise.
+  Quote a language YAML reads as a boolean, such as `'no'` for Norwegian.
+  An API key's own `service_config` block takes the same check.
+  The `serve:` download defaults never set them.
+  A `--language` or `--country` option on `dl` or `search`, or a `language` or `country` field on a REST API call, overrides them for that run.
+  The service reads the result as `self.default_language` and `self.default_country`, and in `self.config`.
+  One service's values never apply to another service.
+  When a download sets no `-l`, `-al` or `-sl`, `default_language` also selects the tracks, as `-l` would.
+  `--language` outranks `dl.lang` there, and `dl.lang` outranks `default_language`.
 - **`dl`**: per-service download defaults, using the same keys as the global
   [`dl`](download.md#dl) block. Set `remote: true` to send the `dl` and `search` runs of that
   service to a [remote server](#remote_services) without `--remote`. Add `server` to select one of
@@ -35,6 +46,9 @@ services:
       "nordvpn:ca": ca-toronto
     title_map:
       "My Show: The Movie": "My Show Presents The Movie"
+  EXAMPLE2:
+    default_language: en-GB
+    default_country: GB
 ```
 
 ## `credentials`

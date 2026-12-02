@@ -26,7 +26,7 @@ from unshackle.core.proxies.resolve import (
 )
 from unshackle.core.service import Service
 from unshackle.core.services import Services
-from unshackle.core.utils.click_types import ContextData
+from unshackle.core.utils.click_types import SERVICE_COUNTRY, SERVICE_LANGUAGE, ContextData
 from unshackle.core.utils.collections import ci_get, merge_dict
 
 
@@ -52,6 +52,18 @@ from unshackle.core.utils.collections import ci_get, merge_dict
 )
 @click.option("--no-proxy", is_flag=True, default=False, help="Force disable all proxy use.")
 @click.option(
+    "--language",
+    type=SERVICE_LANGUAGE,
+    default=None,
+    help="Language the service uses, e.g. `en-GB`. Defaults to services.<TAG>.default_language.",
+)
+@click.option(
+    "--country",
+    type=SERVICE_COUNTRY,
+    default=None,
+    help="Country the service uses, a two-letter code such as `AU`. Defaults to services.<TAG>.default_country.",
+)
+@click.option(
     "--remote/--local",
     default=False,
     is_eager=True,
@@ -73,6 +85,8 @@ def search(
     local_proxy: bool = False,
     remote: bool = False,
     server: Optional[str] = None,
+    language: Optional[str] = None,
+    country: Optional[str] = None,
 ) -> None:
     if not ctx.invoked_subcommand:
         raise ValueError("A subcommand to invoke was not specified, the main code cannot continue.")

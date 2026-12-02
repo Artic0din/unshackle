@@ -167,7 +167,14 @@ class Service(metaclass=ABCMeta):
     def __init__(self, ctx: click.Context) -> None:
         console.print(Padding(Rule(f"[rule.text]Service: {self.__class__.__name__}"), (1, 2)))
 
+        # A request's --language/--country beat services.<TAG>.default_language/default_country. Every caller hands
+        # ctx.obj a config dict of its own, built per run, so writing the result into it never reaches the global
+        # config, and self.config stays the dict a loader such as lend_server_device() refills.
+        params = ctx.parent.params if ctx.parent else {}
         self.config = ctx.obj.config
+        self.default_language: Optional[str] = params.get("language") or self.config.get("default_language")
+        self.default_country: Optional[str] = params.get("country") or self.config.get("default_country")
+        self.config.update(default_language=self.default_language, default_country=self.default_country)
 
         self.log = logging.getLogger(self.__class__.__name__)
 
@@ -715,12 +722,30 @@ class Service(metaclass=ABCMeta):
         titles = self.title_cache.get_cached_titles(
             title_id=str(title_id),
             fetch_function=self.get_titles,
-            region=self.current_region,
+            region=self.title_cache_region,
             account_hash=account_hash,
             no_cache=no_cache,
             reset_cache=reset_cache,
         )
         return self.apply_title_map(titles)
+
+    @property
+    def title_cache_region(self) -> Optional[str]:
+        """The region part of the title cache key: the proxy region plus the resolved language and country.
+
+        One locale's titles never answer another's, such as ``fr``/``FR`` reading a cached ``de``/``DE`` list,
+        or language-only ``fr`` colliding with country-only ``FR`` after lowercasing.
+        """
+        if not self.default_language and not self.default_country:
+            return self.current_region
+        parts = []
+        if self.current_region:
+            parts.append(f"r-{self.current_region}")
+        if self.default_language:
+            parts.append(f"l-{self.default_language}")
+        if self.default_country:
+            parts.append(f"c-{self.default_country}")
+        return "_".join(parts)
 
     def apply_title_map(self, titles: Titles_T) -> Titles_T:
         """

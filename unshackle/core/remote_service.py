@@ -819,6 +819,11 @@ def remote_service_params(info: dict, data: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in service_options(data, names).items() if v is not None and v is not False}
 
 
+def locale_fields(params: Dict[str, Any]) -> Dict[str, Any]:
+    """The run's ``--language`` / ``--country`` for a server request; an unset one lets the server use its default."""
+    return {key: params[key] for key in ("language", "country") if params.get(key)}
+
+
 def remote_session_title(title: Optional[str], auth_only: bool) -> str:
     if not isinstance(auth_only, bool):
         raise TypeError("auth_only must be a boolean")
@@ -1233,7 +1238,7 @@ class RemoteService:
         """Search on the server, which logs in to the service itself with the login material sent here."""
         params = self.ctx.parent.params if self.ctx.parent else {}
         profile = params.get("profile")
-        data: Dict[str, Any] = {"service": self.service_tag, "query": self.title_id}
+        data: Dict[str, Any] = {"service": self.service_tag, "query": self.title_id, **locale_fields(params)}
         if profile:
             data["profile"] = profile
         if not self._anonymous_search:
@@ -1381,6 +1386,7 @@ class RemoteService:
                 create_data["generate_dv"] = True
             if self.ctx.parent.params.get("range_fallback"):
                 create_data["range_fallback"] = True
+            create_data.update(locale_fields(self.ctx.parent.params))
             # Services pick the manifests to fetch from these. They go in their own
             # object: flat, a service option with the same name would take them (or override them).
             # An empty list is sent as-is, because only an absent key falls back to the dl default.

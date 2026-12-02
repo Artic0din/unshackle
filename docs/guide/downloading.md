@@ -1222,6 +1222,8 @@ authoritative list.
 | `--channels` | `-c` | Audio channel layout. |
 | `--noatmos` | `-naa` | Exclude Atmos audio. |
 | `--lang` | `-l` | Video + audio language(s); default `orig`. `-` excludes, e.g. `all,-es`. |
+| `--language` | | Language the service uses, e.g. `en-GB`; default `services.<TAG>.default_language`. Without `-l`, `-al` or `-sl` it also selects the tracks. |
+| `--country` | | Country the service uses, e.g. `AU`; default `services.<TAG>.default_country`. |
 | `--a-lang` | `-al` | Audio-only language override. `-` excludes. |
 | `--v-lang` | `-vl` | Video-only language override. `-` excludes. |
 | `--s-lang` | `-sl` | Subtitle language(s); default `all`. `-` excludes, e.g. `all,-es`. |

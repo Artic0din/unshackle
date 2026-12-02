@@ -100,6 +100,8 @@ unshackle dl [OPTIONS] SERVICE [SERVICE ARGS...]
 | Flag | Default | Description |
 |---|---|---|
 | `-l`, `--lang` | `orig` | Language(s) for **both** video and audio. `orig` = the title's original language; e.g. `orig,en`. A `-` prefix excludes, e.g. `all,-es`. |
+| `--language` | `services.<TAG>.default_language` | Language the service uses, e.g. `en-GB`. Without `-l`, `-al` or `-sl` it also selects the tracks. |
+| `--country` | `services.<TAG>.default_country` | Country the service uses, a two-letter code such as `AU`. |
 | `-vl`, `--v-lang` | - | Video-only language (overrides `-l` for video). A `-` prefix excludes. |
 | `-al`, `--a-lang` | - | Audio-only language (overrides `-l` for audio). A `-` prefix excludes. |
 | `-sl`, `--s-lang` | `all` | Subtitle language(s). A `-` prefix excludes, e.g. `all,-es`. |
@@ -265,6 +267,8 @@ unshackle logs in to the service before the search. A service that declares a se
 | `--proxy` | Proxy URI, country or location code, or `provider:region` (e.g. `controld:ca`). |
 | `--local-proxy` | With `--remote`, send the server's search requests through your machine's own connection, or through a `--proxy` that your machine connects to. |
 | `--no-proxy` | Force-disable all proxy use. |
+| `--language` | Language the service uses, e.g. `en-GB`. Default: `services.<TAG>.default_language`. |
+| `--country` | Country the service uses, e.g. `AU`. Default: `services.<TAG>.default_country`. |
 | `--remote` | Search on a remote unshackle server. The server logs in to the service. unshackle sends it your credentials, cookies and cache for the profile, and saves the cache that the server sends back. A service that searches with no login gets none of them. |
 | `--local` | Search with the local service code, also when the config sets `remote: true` for the service. |
 | `--server` | Name a remote server from the `remote_services` config. |
