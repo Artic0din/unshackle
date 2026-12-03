@@ -230,7 +230,14 @@ class Title:
         return context
 
     @abstractmethod
-    def get_filename(self, media_info: MediaInfo, folder: bool = False, show_service: bool = True) -> str:
+    def get_filename(
+        self,
+        media_info: MediaInfo,
+        folder: bool = False,
+        show_service: bool = True,
+        *,
+        template_override: str | None = None,
+    ) -> str:
         """
         Get a Filename for this Title with the provided MediaInfo.
         All filenames should be sanitized with the sanitize_filename() utility function.
