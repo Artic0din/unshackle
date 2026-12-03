@@ -2797,7 +2797,7 @@ Two kinds of members matter: <strong>class variables</strong> that give the deta
 <li><strong><code>wait_for_approval(message, check, timeout, interval=3.0)</code></strong>: shows a message, then
   calls <code>check</code> until it returns a value. Use it for a login that the user approves on
   another device, such as a pair code. A remote-dl session shows the message as a log
-  line, and a REST download job shows it as the job's <code>notice</code>.</li>
+  line, and a REST download job exposes it as the job's <code>approval</code> value.</li>
 <li><strong>Event callbacks</strong>: <code>on_segment_downloaded</code>, <code>on_track_downloaded</code>,
   <code>on_track_decrypted</code>, <code>on_track_repacked</code>, <code>on_track_multiplex</code> let a service react to
   pipeline events.</li>

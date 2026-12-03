@@ -3067,12 +3067,12 @@ layer.</p>
   poll counts against its API rate limit (<code>serve.tiers</code>). A client with a local CDM already polls
   every 0.5 seconds to relay CDM calls, so the approval adds no request. A client without one polls
   every 15 seconds, so it costs at most 240 requests an hour, and a request that ends within 15
-  seconds costs none. The notice can appear up to 15 seconds after the wait begins.</li>
+  seconds costs none. The approval can appear up to 15 seconds after the wait begins.</li>
 <li><code>AUTH_INPUT_TIMEOUT = 600.0</code> seconds. This is also the TTL granted to
   <code>AUTHENTICATING</code> / <code>PENDING_INPUT</code> sessions in the store.</li>
 </ul>
 <p>An <code>approval</code> contains a required <code>message</code> and may include an HTTPS <code>url</code>, a user-facing <code>code</code>, and a UTC <code>expires_at</code> timestamp.
-The server clears the notice on completion, timeout, cancellation or failure.
+The server clears the approval on completion, timeout, cancellation or failure.
 Approval fields stay out of durable logs, job history and dashboard summaries.</p>
 <p><code>GET /api/session/{id}/prompt</code> returns one of:</p>
 <div class="language-json highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="p">{</span><span class="w"> </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"authenticated"</span><span class="w"> </span><span class="p">}</span>
