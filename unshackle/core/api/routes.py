@@ -1201,6 +1201,10 @@ async def download(request: web.Request) -> web.Response:
                 nullable: true
                 enum: [replace, skip, keep_both, null]
                 description: When an output file already exists, replace it, skip the new one, or keep both with a numbered name (default - config existing_file_policy, replace)
+              output_template:
+                type: string
+                nullable: true
+                description: Filename template for this job. Omitting it uses the configured template for each title kind.
               include_sample:
                 type: boolean
                 description: Also cut a 60 second sample from each muxed file into a Sample folder next to it (default - false)

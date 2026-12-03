@@ -324,6 +324,26 @@ class Config:
         if not self.output_template:
             return
 
+        all_templates = dict(self.output_template)
+        if self.folder_template:
+            all_templates["folder"] = self.folder_template
+        for kind, tmpl in self.folder_templates.items():
+            if kind not in {"movies", "series", "sports", "songs", "albums"}:
+                warnings.warn(f"Unknown folder template kind '{kind}' (expected movies/series/sports/songs/albums)")
+                continue
+            all_templates[f"folder.{kind}"] = tmpl
+
+        for template_type, template_str in all_templates.items():
+            for problem in self.output_template_problems(template_str, template_type):
+                warnings.warn(problem)
+
+    @staticmethod
+    def output_template_problems(template_str: object, template_type: str | None = None) -> list[str]:
+        """Check an output template, optionally limiting variables to a resolved title kind."""
+        label = template_type or "filename"
+        if not isinstance(template_str, str):
+            return [f"Template '{label}' must be a string, got {type(template_str).__name__}"]
+
         valid_variables = {
             "title",
             "year",
@@ -392,41 +412,25 @@ class Config:
 
         unsafe_chars = r'[<>:"/\\|?*]'
 
-        all_templates = dict(self.output_template)
-        if self.folder_template:
-            all_templates["folder"] = self.folder_template
-        for kind, tmpl in self.folder_templates.items():
-            if kind not in {"movies", "series", "sports", "songs", "albums"}:
-                warnings.warn(f"Unknown folder template kind '{kind}' (expected movies/series/sports/songs/albums)")
-                continue
-            all_templates[f"folder.{kind}"] = tmpl
+        problems: list[str] = []
+        kind = template_type.split(".")[-1] if template_type else None
+        allowed = shared | type_only.get(kind, set()) if kind is not None else valid_variables
+        for variable in re.findall(r"\{([^}]+)\}", template_str):
+            name = variable.rstrip("?")
+            if name not in valid_variables:
+                problems.append(f"Unknown template variable '{variable}' in {label} template")
+            elif name not in allowed:
+                problems.append(f"Template variable '{variable}' is not available in the {label} template")
 
-        for template_type, template_str in all_templates.items():
-            if not isinstance(template_str, str):
-                warnings.warn(f"Template '{template_type}' must be a string, got {type(template_str).__name__}")
-                continue
-
-            variables = re.findall(r"\{([^}]+)\}", template_str)
-
-            kind = template_type.split(".")[-1]
-            allowed = shared | type_only.get(kind, set())
-            for var in variables:
-                var_clean = var.rstrip("?")
-                if var_clean not in valid_variables:
-                    warnings.warn(f"Unknown template variable '{var}' in {template_type} template")
-                elif var_clean not in allowed:
-                    warnings.warn(f"Template variable '{var}' is not available in the {template_type} template")
-
-            test_template = re.sub(r"\{[^}]+\}", "TEST", template_str)
-            if template_type.startswith("folder"):
-                unsafe_segment = any(re.search(unsafe_chars, seg) for seg in re.split(r"[\\/]", test_template))
-            else:
-                unsafe_segment = bool(re.search(unsafe_chars, test_template))
-            if unsafe_segment:
-                warnings.warn(f"Template '{template_type}' may contain filesystem-unsafe characters")
-
-            if not template_str.strip():
-                warnings.warn(f"Template '{template_type}' is empty")
+        text = re.sub(r"\{[^{}]+\}", "TEST", template_str)
+        segments = re.split(r"[\\/]", text) if template_type and template_type.startswith("folder") else [text]
+        if any(re.search(unsafe_chars, segment) for segment in segments):
+            problems.append(f"Template '{label}' may contain filesystem-unsafe characters")
+        if template_type is None and re.search(r"[{}\x00-\x1f\x7f]", text):
+            problems.append("Filename template contains unmatched braces or control characters")
+        if not template_str.strip():
+            problems.append(f"Template '{label}' is empty")
+        return problems
 
     def get_folder_template(self, kind: str) -> str:
         """Find the folder template for the given title kind.
