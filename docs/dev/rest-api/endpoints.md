@@ -185,6 +185,8 @@ For a service with `anonymous_search`, the server does not log in and ignores `c
 
 Each result carries `id`, `title`, `description`, `label`, and `url`.
 When the service sets `image` on a `SearchResult`, the result also includes `image` (a poster or artwork URL); results without `image` omit the key.
+Results can include an `entitlement` string describing plan availability and a `channel` string naming the partner channel.
+The response omits each field when the service leaves it unset.
 
 | Status | Error code | Meaning |
 | --- | --- | --- |

@@ -10,6 +10,7 @@ This changelog is automatically generated using [git-cliff](https://git-cliff.or
 
 ### Features
 
+- *api*: Added optional entitlement and partner channel metadata to search results.
 - *subtitles*: Added Off, Instead, and In addition modes for SDH and CC tracks with `--sdh-mode`, `subtitle.sdh_mode`, and the `sdh_mode` API parameter.
 - Added provider login without a title and device approval prompts that can show a URL, code and expiry time.
 - *auth*: Expose redacted authentication lifecycle observations
