@@ -29,6 +29,7 @@ This changelog is automatically generated using [git-cliff](https://git-cliff.or
 - *api*: Applied device allowlists to CDM inventory and scoped PlayReady maintenance.
 - *api*: Reject excessively nested peer cache payloads
 - *cache*: Keep concurrent cache writes from corrupting shared entries
+- *cache*: Made forwarded session cache writes atomic on both the client and the server.
 - *dash*: Ignore metadata-only DRM headers on clear tracks
 - *dash*: Fixed all-DRM mode failing on clear tracks with metadata-only DRM headers.
 

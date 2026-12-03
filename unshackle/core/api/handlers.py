@@ -36,7 +36,7 @@ from unshackle.core.api.session_log import SessionLogBuffer, SessionLogMirror, c
 from unshackle.core.api.session_store import SessionStore
 from unshackle.core.approval import ApprovalNotice
 from unshackle.core.binaries import binary_version
-from unshackle.core.cacher import Cacher
+from unshackle.core.cacher import Cacher, write_cache_file
 from unshackle.core.cdm.detect import cdm_type_stub, is_playready_cdm
 from unshackle.core.config import EXISTING_FILE_POLICIES, config, load_yaml, normalize_service_locale
 from unshackle.core.constants import AUDIO_CODEC_MAP, DYNAMIC_RANGE_MAP, VIDEO_CODEC_MAP, AnyTrack
@@ -509,8 +509,7 @@ def write_client_cache(cache_data: Any, cache_tag: str) -> None:
             continue
         target = cache_dir / f"{safe_name}.json"
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(decompressed, encoding="utf-8")
+            write_cache_file(target, decompressed.encode("utf-8"))
         except OSError as e:
             log.warning(f"Skipping session cache key {sanitize_log(key)}: {e}")
 
