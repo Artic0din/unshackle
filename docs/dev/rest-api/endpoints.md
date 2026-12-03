@@ -796,6 +796,19 @@ polling.
 
 ## Server management
 
+### CDM devices
+
+| Endpoint | Access | Response |
+| --- | --- | --- |
+| `GET /api/cdm/devices` | `server_cdm` and the key's `devices` and `playready_devices` allowlists | Device descriptions, including public certificate fields and whether a device file is unreadable. |
+| `POST /api/cdm/devices/test` | `server_cdm` and the same per-kind allowlist | A vendor test verdict for the supplied `kind` (`widevine` or `playready`) and `name`. |
+| `POST /api/cdm/devices/reprovision` | `admin` and the PlayReady allowlist for named keys | The updated PlayReady device description and the backup filename for the supplied `name`. |
+
+Device names exclude the file extension.
+The server's unlisted admin key has access to all devices.
+Reprovisioning requires a provisioned PlayReady device with a group key and retains the original file as a `.bak` backup.
+The API does not return private key material.
+
 Endpoints for profiles, effective configuration, download history, environment checks, and maintenance actions.
 
 ### `GET /api/profiles`

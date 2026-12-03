@@ -23,6 +23,7 @@ This changelog is automatically generated using [git-cliff](https://git-cliff.or
 - *auth*: Show a device approval that a service requests after login to the remote client
 - *auth*: Poll for device approvals every 15 seconds when the client has no local CDM, so it uses little of its API rate limit
 - *api*: Advertise pairing as a service authentication method
+- *api*: Applied device allowlists to CDM inventory and scoped PlayReady maintenance.
 - *api*: Reject excessively nested peer cache payloads
 - *cache*: Keep concurrent cache writes from corrupting shared entries
 - *dash*: Ignore metadata-only DRM headers on clear tracks

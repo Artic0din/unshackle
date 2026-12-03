@@ -188,18 +188,18 @@ def describe_playready(path: Path) -> dict[str, Any]:
     return found
 
 
-def list_devices() -> dict[str, Any]:
-    """Every device file in the WVDs and PRDs directories, described."""
+def list_devices(request: web.Request) -> dict[str, Any]:
+    """Describe the Widevine and PlayReady device files visible to this caller."""
     devices: list[dict[str, Any]] = []
-    for folder, suffix, describe in (
-        (config.directories.wvds, ".wvd", describe_widevine),
-        (config.directories.prds, ".prd", describe_playready),
+    for kind, folder, suffix, describe in (
+        ("widevine", config.directories.wvds, ".wvd", describe_widevine),
+        ("playready", config.directories.prds, ".prd", describe_playready),
     ):
         if not folder.is_dir():
             continue
         for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
             # exact suffix: what serve itself globs, and no recovery copies (.bak)
-            if path.is_file() and path.suffix == suffix:
+            if path.suffix == suffix and device_scope_allows(request, kind, path.stem) and path.is_file():
                 devices.append(describe(path))
     return {"devices": devices}
 
@@ -364,14 +364,15 @@ def reprovision_playready(path: Path) -> dict[str, Any]:
 
 async def list_cdm_devices(request: web.Request) -> web.Response:
     """
-    Describe every CDM device on the server.
+    Describe the CDM devices visible to the caller.
     ---
     summary: List CDM devices
     description: >-
       Every Widevine (.wvd) and PlayReady (.prd) device file in the server's WVDs/PRDs
       directories, with what its certificate says (system id, level, certificate fields) and
       whether it can be reprovisioned. A device whose file will not load is still listed, with
-      unreadable set. Needs the server_cdm grant. Private key material is never returned.
+      unreadable set. Needs the server_cdm grant and filters to the key's devices and
+      playready_devices allowlists. Private key material is never returned.
     responses:
       '200':
         description: The devices, keyed by kind and name on the client side
@@ -380,7 +381,7 @@ async def list_cdm_devices(request: web.Request) -> web.Response:
     """
     if not server_cdm_allowed(request):
         raise APIError(APIErrorCode.FORBIDDEN, "This API key may not read the server's CDM devices")
-    return web.json_response(await asyncio.to_thread(list_devices))
+    return web.json_response(await asyncio.to_thread(list_devices, request))
 
 
 async def test_cdm_device(request: web.Request) -> web.Response:
@@ -460,7 +461,7 @@ async def reprovision_cdm_device(request: web.Request) -> web.Response:
       .backup-<timestamp>.bak copy, whose name is returned; the .bak suffix keeps recovery
       copies out of device discovery. Only devices with a group key (version 3) can be
       reprovisioned. Replaces a device's credentials, so it needs the admin grant, not just
-      server_cdm.
+      server_cdm. A named API key must also have this device in its playready_devices allowlist.
     requestBody:
       required: true
       content:
@@ -478,7 +479,7 @@ async def reprovision_cdm_device(request: web.Request) -> web.Response:
       '400':
         description: The device cannot be reprovisioned (no group key, not provisioned)
       '403':
-        description: The API key has no server_cdm grant
+        description: The API key lacks the admin grant or its PlayReady allowlist excludes the device
       '404':
         description: No such PlayReady device
     """
@@ -490,6 +491,8 @@ async def reprovision_cdm_device(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         raise APIError(APIErrorCode.INVALID_INPUT, "Expected a JSON object body")
     name = str(body.get("name") or "")
+    if not device_scope_allows(request, "playready", name):
+        raise APIError(APIErrorCode.FORBIDDEN, "This API key may not reprovision the named PlayReady device")
     path = device_path("playready", name)
     async with REPROVISION_LOCK:  # two at once would share backup names and a temp file
         return web.json_response(await asyncio.to_thread(reprovision_playready, path))
