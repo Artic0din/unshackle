@@ -3422,7 +3422,9 @@
 </div>
 </div>
 <p>Each result carries <code>id</code>, <code>title</code>, <code>description</code>, <code>label</code>, and <code>url</code>.
-When the service sets <code>image</code> on a <code>SearchResult</code>, the result also includes <code>image</code> (a poster or artwork URL); results without <code>image</code> omit the key.</p>
+When the service sets <code>image</code> on a <code>SearchResult</code>, the result also includes <code>image</code> (a poster or artwork URL); results without <code>image</code> omit the key.
+Results can include an <code>entitlement</code> string describing plan availability and a <code>channel</code> string naming the partner channel.
+The response omits each field when the service leaves it unset.</p>
 <table>
 <thead>
 <tr>
