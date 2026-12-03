@@ -488,6 +488,7 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
 | `proxy` / `no_proxy` / `no_proxy_download` / `proxy_download` | string / bool / bool / string | `null` / `false` / `false` / `null` | Proxy controls. `proxy` and `proxy_download` must be full proxy URIs on a public host unless the API key has `server_proxy`. A Control D resolver, `controld://<resolver>@dns.controld.com`, counts as a full proxy URI: the server runs a forwarder for it. |
 | `no_folder` / `no_source` / `no_mux` | boolean | `false` | Output/mux controls. |
 | `existing_file_policy` | string | `null` | `replace`, `skip` or `keep_both` when an output file already exists. `null` uses the server's config `existing_file_policy`. |
+| `output_template` | string | `null` | Optional filename template for this job. It uses variables supported by the resolved title kind. Omitted or `null` uses the configured filename template. |
 | `sample` | boolean/string | `null` | Download a short sample and write it with a `SAMPLE` tag on the filename in a `Sample` folder inside the output folder. `true` is 60 seconds from 2 minutes in; `"0-60"` is a window in seconds. |
 | `include_sample` | boolean | `false` | Download the full title, then also cut a 60 second sample from each muxed file into a `Sample` folder next to it. |
 | `workers` | int | `null` | Threads per track. |
@@ -798,6 +799,19 @@ Send an input response only for an `input_prompt`.
 ---
 
 ## Server management
+
+### CDM devices
+
+| Endpoint | Access | Response |
+| --- | --- | --- |
+| `GET /api/cdm/devices` | `server_cdm` and the key's `devices` and `playready_devices` allowlists | Device descriptions, including public certificate fields and whether a device file is unreadable. |
+| `POST /api/cdm/devices/test` | `server_cdm` and the same per-kind allowlist | A vendor test verdict for the supplied `kind` (`widevine` or `playready`) and `name`. |
+| `POST /api/cdm/devices/reprovision` | `admin` and the PlayReady allowlist for named keys | The updated PlayReady device description and the backup filename for the supplied `name`. |
+
+Device names exclude the file extension.
+The server's unlisted admin key has access to all devices.
+Reprovisioning requires a provisioned PlayReady device with a group key and retains the original file as a `.bak` backup.
+The API does not return private key material.
 
 Endpoints for profiles, effective configuration, download history, environment checks, and maintenance actions.
 

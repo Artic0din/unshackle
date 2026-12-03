@@ -8,6 +8,8 @@ the download fails with FileNotFoundError [WinError 3]. See #107 and #144.
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
 from unshackle.core.config import config
@@ -148,10 +150,32 @@ def make_movie():
     return Movie(id_="movie-0001", service=DummyService, name="Some Movie")
 
 
+def test_download_job_can_override_a_filename_without_changing_other_names(folder_config):
+    folder_config.output_template = {"movies": "Default.{title}"}
+    folder_config.folder_templates = {"movies": "Folder/{title} {year?}"}
+    movie = make_movie()
+    media = StubMediaInfo()
+
+    assert movie.get_filename(media, template_override="Job {title} {year?}") == "Job Some Movie"
+    assert movie.get_filename(media, template_override="Second {title} {year?}") == "Second Some Movie"
+    assert movie.get_filename(media) == "Default.Some.Movie"
+    assert movie.get_filename(media, folder=True, template_override="Job {title} {year?}") == "Folder/Some Movie"
+
+
 def make_episode(**overrides):
     kwargs = dict(id_="episode-0001", service=DummyService, title="Some Show", season=1, number=2, name="Pilot")
     kwargs.update(overrides)
     return Episode(**kwargs)
+
+
+def test_episode_filename_uses_the_job_separator_for_the_date_and_part(folder_config):
+    folder_config.output_template = {"series": "{title}.{season_episode}"}
+    episode = make_episode(part=2, air_date=date(2026, 12, 3))
+
+    assert episode.get_filename(StubMediaInfo(), template_override="{title} {season_episode}") == (
+        "Some Show 2026 12 03 Part 2"
+    )
+    assert episode.get_filename(StubMediaInfo()) == "Some.Show.2026.12.03.Part.2"
 
 
 def make_song(**overrides):

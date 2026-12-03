@@ -91,10 +91,10 @@ These are abstract. A service will not load unless it defines all three:
   `get_clearkey_license` (returns `None` by default). See [DRM hooks](#drm-hooks) below.
 - **`request_input(prompt)`**: prompts the user. It goes through the remote-dl input
   bridge, the REST download job relay, or the rich console.
-- **`wait_for_approval(message, check, timeout, interval=3.0)`**: shows a message, then
-  calls `check` until it returns a value. Use it for a login that the user approves on
-  another device, such as a pair code. A remote-dl session shows the message as a log
-  line, and a REST download job exposes it as the job's `approval` value.
+- **`wait_for_approval(message, check, timeout, interval=3.0)`** shows a device approval and calls `check` until it returns a value.
+  Pass pairing details with the optional `url`, `code`, and `expires_at` keyword arguments.
+  Remote session prompts and REST download jobs expose the details through `approval` while the wait is active.
+  The approval contents stay out of logs.
 - **Event callbacks**: `on_segment_downloaded`, `on_track_downloaded`,
   `on_track_decrypted`, `on_track_repacked`, `on_track_multiplex` let a service react to
   pipeline events.

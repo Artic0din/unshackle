@@ -267,23 +267,27 @@ shared Rich console (`prompt_user`) so the prompt renders correctly alongside
 progress and log output.
 
 For a login that the user approves on another device (a pair code, a QR code),
-use `self.wait_for_approval(message, check, timeout)`, never a hand-written
-loop. It shows the message, then calls `check` at each interval until `check`
+use `self.wait_for_approval(message, check, timeout)`.
+Pass the pairing URL, code, and expiry through the optional `url`, `code`, and `expires_at` keyword arguments.
+The helper shows the approval, then calls `check` at each interval until `check`
 returns a value. `check` returns `None` while the approval is pending.
 
 ```python
 token = self.wait_for_approval(
-    f"Open {self.config['endpoints']['pair']} and enter code {code}",
+    "Open the provider and enter the code.",
     check=lambda: self.poll_pair_token(code),
     timeout=expires_in,
+    url=self.config["endpoints"]["pair"],
+    code=code,
 )
 ```
 
 It raises `TimeoutError` after `timeout` seconds. Under `serve` mode it also stops
 when the client deletes the remote session, so the loop does not continue on the
-server with no client. The message goes out as a log line, so a remote
-session shows it.
-A REST download job exposes the structured `approval` value until the wait ends.
+server with no client.
+Remote clients read the structured `approval` value from `GET /api/session/{id}/prompt`.
+A REST download job exposes the same value until the wait ends.
+The approval contents stay out of logs.
 
 The wait sees a cancel only between two `check` calls, so `check` must return within a few
 seconds. A `check` that reads a socket keeps the socket open across calls and returns `None`
