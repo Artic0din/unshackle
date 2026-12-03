@@ -5,26 +5,15 @@ from __future__ import annotations
 import threading
 import time
 from json import loads
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from filelock import FileLock
 
 from unshackle.core.api.input_bridge import NO_USER_MESSAGE, AuthStatus, InputBridge, NoUserBridge
 from unshackle.core.approval import ApprovalNotice
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 
 pytestmark = pytest.mark.unit
-
-
-def test_no_user_request_can_acquire_a_free_session_lock(tmp_path: Path) -> None:
-    bridge = NoUserBridge()
-    lock = FileLock(tmp_path / "session.lock", timeout=0)
-
-    bridge.ensure_active()
-    with lock:
-        assert lock.is_locked
 
 
 def test_interactive_bridge_stops_after_cancellation() -> None:

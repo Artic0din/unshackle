@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 import click
 import pytest
+from filelock import FileLock
 
 from unshackle.core.api import handlers
 from unshackle.core.api.errors import APIError, APIErrorCode
@@ -64,6 +65,28 @@ def search(data: dict, service: str) -> None:
 
 def list_titles(data: dict, service: str) -> None:
     handlers.setup_list_service({"no_proxy": True, **data}, service, None, "title")
+
+
+@pytest.mark.asyncio
+async def test_list_titles_auth_can_acquire_a_free_session_lock(
+    built: list[LocaleService], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    acquired = False
+
+    def authenticate(service: LocaleService, *_: object) -> None:
+        nonlocal acquired
+        assert service._input_bridge is not None
+        service._input_bridge.ensure_active()
+        with FileLock(tmp_path / "session.lock", timeout=0):
+            acquired = True
+
+    monkeypatch.setattr(LocaleService, "authenticate", authenticate)
+    monkeypatch.setattr(handlers, "validate_service", lambda *args: "ALPHA")
+
+    response = await handlers.list_titles_handler({"service": "ALPHA", "title_id": "title", "no_proxy": True})
+
+    assert response.status == 200
+    assert len(built) == 1 and acquired
 
 
 @pytest.mark.parametrize("call", [search, list_titles])
