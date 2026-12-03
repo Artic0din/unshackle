@@ -14,10 +14,11 @@ from collections import Counter, defaultdict
 import pytest
 from aiohttp import web
 
-from unshackle.core.api import routes
+from unshackle.core.api import cdm_devices, routes
 from unshackle.core.api.compression import compression_middleware
 from unshackle.core.api.errors import APIError, APIErrorCode
 from unshackle.core.api.routes import api_handler, cors_middleware, heartbeat, setup_routes
+from unshackle.core.config import config
 
 pytestmark = pytest.mark.unit
 
@@ -381,6 +382,31 @@ async def test_auth_middleware_accepts_known_key(make_app, aiohttp_client) -> No
     resp = await client.get("/api/session/nonexistent", headers={"X-Secret-Key": "good-key"})
     # Auth passed; handler then 404s the session; anything other than 401 is fine here.
     assert resp.status != 401
+
+
+@pytest.mark.asyncio
+async def test_cdm_device_test_checks_authentication_and_scope_over_http(
+    make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_name = "scoped-client"
+    users = {key_name: {"server_cdm": True, "devices": ["allowed"]}}
+    monkeypatch.setattr(config, "serve", {"users": users})
+    app = make_app(with_auth_middleware=True)
+    app["config"]["users"] = users
+    client = await aiohttp_client(app)
+    payload = {"kind": "widevine", "name": "excluded"}
+
+    def unexpected_vendor_test(*args: object) -> None:
+        pytest.fail("a denied request must not reach vendor testing")
+
+    monkeypatch.setattr(cdm_devices, "test_widevine", unexpected_vendor_test)
+    endpoint = "/api/cdm/devices/test"
+    unauthenticated = await client.post(endpoint, json=payload)
+    denied = await client.post(endpoint, json=payload, headers={"X-Secret-Key": key_name})
+
+    assert unauthenticated.status == 401
+    assert denied.status == 403
+    assert (await denied.json())["error_code"] == APIErrorCode.FORBIDDEN.value
 
 
 def test_setup_routes_cdm_only_keeps_health_and_dashboard_only() -> None:
