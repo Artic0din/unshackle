@@ -83,6 +83,28 @@ def test_writer_skips_unsafe_entry(tmp_path, monkeypatch, write) -> None:
 
 
 @pytest.mark.parametrize(
+    "write", [lambda m: handlers.write_client_cache(m, TAG), save_returned], ids=["server", "client"]
+)
+def test_writer_preserves_previous_cache_if_publication_fails(tmp_path, monkeypatch, write) -> None:
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    folder = tmp_path / TAG
+    folder.mkdir()
+    cache_file = folder / "good.json"
+    cache_file.write_text('{"before": true}', encoding="utf-8")
+
+    def fail_publication(self, target):
+        assert target == cache_file
+        assert cache_file.read_text(encoding="utf-8") == '{"before": true}'
+        raise OSError("simulated publication failure")
+
+    monkeypatch.setattr(type(cache_file), "replace", fail_publication)
+    write({"good": b64z('{"after": true}')})
+
+    assert cache_file.read_text(encoding="utf-8") == '{"before": true}'
+    assert list(folder.iterdir()) == [cache_file]
+
+
+@pytest.mark.parametrize(
     "expiration",
     [None, dt.datetime(2030, 1, 1, 12, 0, 0), dt.datetime(2030, 1, 1, 12, 0, 0, tzinfo=dt.timezone.utc)],
     ids=["none", "naive", "aware"],

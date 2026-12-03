@@ -25,6 +25,7 @@ This changelog is automatically generated using [git-cliff](https://git-cliff.or
 - *api*: Advertise pairing as a service authentication method
 - *api*: Reject excessively nested peer cache payloads
 - *cache*: Keep concurrent cache writes from corrupting shared entries
+- *cache*: Made forwarded session cache writes atomic on both the client and the server.
 - *dash*: Ignore metadata-only DRM headers on clear tracks
 
 ## [7.0.0] - 2026-11-23

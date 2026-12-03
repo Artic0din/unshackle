@@ -44,6 +44,7 @@ from unshackle.core.authentication import (
     AuthenticationObservation,
     AuthenticationState,
 )
+from unshackle.core.cacher import write_cache_file
 from unshackle.core.config import config
 from unshackle.core.console import (
     SyncLive,
@@ -2458,8 +2459,7 @@ class RemoteService:
                     continue
                 # Not with_suffix: that would turn the key "keys.v2" into "keys.json".
                 target = cache_dir / f"{safe_name}.json"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(decompressed)
+                write_cache_file(target, decompressed)
                 saved += 1
             except Exception as e:
                 self.log.warning(f"Failed to save returned cache file '{safe_name}': {e}")
