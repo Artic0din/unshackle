@@ -19,6 +19,7 @@ This changelog is automatically generated using [git-cliff](https://git-cliff.or
 
 ### Bug Fixes
 
+- *dl*: Fixed per-download filename templates using the wrong separator for output suffixes and accepting empty filename patterns.
 - *auth*: Keep device approval codes out of durable logs
 - *auth*: Accept authentication observations and device approvals after a remote session has logged in
 - *auth*: Show a device approval that a service requests after login to the remote client

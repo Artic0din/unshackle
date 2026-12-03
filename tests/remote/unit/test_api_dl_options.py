@@ -57,7 +57,7 @@ def test_job_filename_template_reaches_worker(template: str | None) -> None:
     assert cast_dl_params(dl.cli, data)["output_template"] == template
 
 
-@pytest.mark.parametrize("template", ["", "   ", 3, "../{title}", "{typo?}", "{title"])
+@pytest.mark.parametrize("template", ["", "   ", 3, "../{title}", "{typo?}", "{title", "{title??}", ".", "..", "---"])
 def test_invalid_job_filename_template_is_rejected_at_admission(template: object) -> None:
     error = validate_download_parameters({"output_template": template})
     assert error is not None and "output_template" in error

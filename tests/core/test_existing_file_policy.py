@@ -397,6 +397,23 @@ def fake_mkvmerge(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "run", run)
 
 
+def test_sample_suffix_uses_the_jobs_filename_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "output_template", {"movies": "{title}.{year}"})
+    monkeypatch.setattr(config.directories, "temp", tmp_path / "temp")
+    fake_mkvmerge(monkeypatch)
+    title = SimpleNamespace()
+    source = write(tmp_path / "Some Movie 2024.mkv", "movie")
+    command = dl.__new__(dl)
+    command.log = logging.getLogger("download")
+    info = SimpleNamespace(general_tracks=[SimpleNamespace(duration=600_000)])
+    template = "{title} {year}"
+
+    assert sample_name(source.stem, title, template_override=template) == "Some Movie 2024 SAMPLE"
+    command.write_sample(source, title, info, template_override=template)  # type: ignore[arg-type]
+
+    assert (tmp_path / SAMPLE_DIR / "Some Movie 2024 SAMPLE.mkv").read_text() == "sample"
+
+
 @pytest.mark.parametrize(("policy", "kept_name"), [("skip", None), ("keep_both", " (1)"), ("replace", "")])
 def test_a_sample_follows_the_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, kept_name: str | None

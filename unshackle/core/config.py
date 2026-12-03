@@ -416,7 +416,7 @@ class Config:
         kind = template_type.split(".")[-1] if template_type else None
         allowed = shared | type_only.get(kind, set()) if kind is not None else valid_variables
         for variable in re.findall(r"\{([^}]+)\}", template_str):
-            name = variable.rstrip("?")
+            name = variable.removesuffix("?")
             if name not in valid_variables:
                 problems.append(f"Unknown template variable '{variable}' in {label} template")
             elif name not in allowed:
@@ -428,7 +428,7 @@ class Config:
             problems.append(f"Template '{label}' may contain filesystem-unsafe characters")
         if template_type is None and re.search(r"[{}\x00-\x1f\x7f]", text):
             problems.append("Filename template contains unmatched braces or control characters")
-        if not template_str.strip():
+        if not template_str.strip() or (template_type is None and not re.search(r"[^.\s-]", text)):
             problems.append(f"Template '{label}' is empty")
         return problems
 
