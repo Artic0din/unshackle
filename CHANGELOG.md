@@ -10,23 +10,29 @@ This changelog is automatically generated using [git-cliff](https://git-cliff.or
 
 ### Features
 
+- *api*: Added optional entitlement and partner channel metadata to search results.
 - *subtitles*: Added Off, Instead, and In addition modes for SDH and CC tracks with `--sdh-mode`, `subtitle.sdh_mode`, and the `sdh_mode` API parameter.
 - Added provider login without a title and device approval prompts that can show a URL, code and expiry time.
 - *auth*: Expose redacted authentication lifecycle observations
 - *runtime*: Added `decryption.concurrency` to cap decryptions at once, made `muxing.concurrency` cap merges across concurrent jobs, and applied `network.connect_timeout` and `network.read_timeout` to requests sessions.
 - *dl*: Added `--existing-file-policy`, `existing_file_policy` config and REST parameter to replace, skip or keep both when an output file already exists
+- *dl*: Added a per-download filename template for the CLI and REST API.
 
 ### Bug Fixes
 
+- *dl*: Fixed per-download filename templates using the wrong separator for output suffixes and accepting empty filename patterns.
 - *api*: Fixed background title discovery for services that check cancellation before taking a session lock.
 - *auth*: Keep device approval codes out of durable logs
 - *auth*: Accept authentication observations and device approvals after a remote session has logged in
 - *auth*: Show a device approval that a service requests after login to the remote client
 - *auth*: Poll for device approvals every 15 seconds when the client has no local CDM, so it uses little of its API rate limit
 - *api*: Advertise pairing as a service authentication method
+- *api*: Applied device allowlists to CDM inventory and scoped PlayReady maintenance.
 - *api*: Reject excessively nested peer cache payloads
 - *cache*: Keep concurrent cache writes from corrupting shared entries
+- *cache*: Made forwarded session cache writes atomic on both the client and the server.
 - *dash*: Ignore metadata-only DRM headers on clear tracks
+- *dash*: Fixed all-DRM mode failing on clear tracks with metadata-only DRM headers.
 
 ## [7.0.0] - 2026-11-23
 

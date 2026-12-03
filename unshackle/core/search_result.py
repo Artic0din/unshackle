@@ -10,6 +10,8 @@ class SearchResult:
         label: Optional[str] = None,
         url: Optional[str] = None,
         image: Optional[str] = None,
+        entitlement: Optional[str] = None,
+        channel: Optional[str] = None,
     ) -> None:
         """
         A search result for any title type a service can give.
@@ -24,6 +26,8 @@ class SearchResult:
                 title's price tag, or the region.
             url: A hyperlink to the search result or title's page.
             image: An optional URL to artwork or a poster image for the search result.
+            entitlement: Whether the title is included in the viewer's plan, when known.
+            channel: The partner channel carrying the title, when known.
         """
         if not isinstance(id_, (str, int)):
             raise TypeError(f"Expected id_ to be a {str} or {int}, not {type(id_)}")
@@ -37,6 +41,10 @@ class SearchResult:
             raise TypeError(f"Expected url to be a {str}, not {type(url)}")
         if not isinstance(image, (str, type(None))):
             raise TypeError(f"Expected image to be a {str}, not {type(image)}")
+        if entitlement is not None and not isinstance(entitlement, str):
+            raise TypeError(f"Expected entitlement to be a {str}, not {type(entitlement)}")
+        if channel is not None and not isinstance(channel, str):
+            raise TypeError(f"Expected channel to be a {str}, not {type(channel)}")
 
         self.id = id_
         self.title = title
@@ -44,6 +52,8 @@ class SearchResult:
         self.label = label
         self.url = url
         self.image = image
+        self.entitlement = entitlement
+        self.channel = channel
 
     def to_dict(self) -> dict[str, Union[str, int, None]]:
         """The result as the REST API returns it."""
@@ -56,6 +66,10 @@ class SearchResult:
         }
         if self.image:
             result["image"] = self.image
+        if self.entitlement is not None:
+            result["entitlement"] = self.entitlement
+        if self.channel is not None:
+            result["channel"] = self.channel
         return result
 
 

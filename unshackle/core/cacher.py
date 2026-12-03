@@ -19,6 +19,20 @@ EXP_T = Union[datetime, str, int, float]
 ABSOLUTE_TIMESTAMP_MIN = 1_000_000_000
 
 
+def write_cache_file(path: Path, content: bytes) -> None:
+    """Publish a complete cache entry by replacing the destination on the same filesystem."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Optional[Path] = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 class Cacher:
     """Cacher for Services to get and set arbitrary data with expiration dates."""
 
@@ -112,17 +126,7 @@ class Cacher:
         }
         payload["crc32"] = zlib.crc32(jsonpickle.dumps(payload).encode("utf8"))
 
-        path = self.path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path: Optional[Path] = None
-        try:
-            with NamedTemporaryFile("w", encoding="utf8", dir=path.parent, delete=False) as temporary:
-                temporary_path = Path(temporary.name)
-                temporary.write(jsonpickle.dumps(payload))
-            temporary_path.replace(path)
-        finally:
-            if temporary_path:
-                temporary_path.unlink(missing_ok=True)
+        write_cache_file(self.path, jsonpickle.dumps(payload).encode("utf-8"))
 
         return self.data
 

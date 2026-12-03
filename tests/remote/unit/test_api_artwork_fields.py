@@ -93,6 +93,8 @@ async def test_search_result_with_image_serializes_in_api_search(monkeypatch: py
         label="HD",
         url="https://example.com/title/12345",
         image=poster,
+        entitlement="Episodes available",
+        channel="Partner Channel",
     )
     assert sr.image == poster
     assert sr.to_dict() == {
@@ -102,6 +104,8 @@ async def test_search_result_with_image_serializes_in_api_search(monkeypatch: py
         "label": "HD",
         "url": "https://example.com/title/12345",
         "image": poster,
+        "entitlement": "Episodes available",
+        "channel": "Partner Channel",
     }
 
     _stub_search_service(monkeypatch, [sr])
@@ -155,8 +159,14 @@ def test_remote_service_search_forwards_image() -> None:
         def post(self, endpoint: str, data: dict[str, Any]) -> dict[str, Any]:
             return {
                 "results": [
-                    {"id": "t1", "title": "With Art", "image": "https://example.com/art.jpg"},
-                    {"id": "t2", "title": "Without Art"},
+                    {
+                        "id": "t1",
+                        "title": "With Art",
+                        "image": "https://example.com/art.jpg",
+                        "entitlement": "Available",
+                        "channel": "Partner Channel",
+                    },
+                    {"id": "t2", "title": "Without Art", "entitlement": 42, "channel": None},
                 ]
             }
 
@@ -172,6 +182,10 @@ def test_remote_service_search_forwards_image() -> None:
     results = list(svc.search())
     assert [r.image for r in results] == ["https://example.com/art.jpg", None]
     assert results[0].to_dict()["image"] == "https://example.com/art.jpg"
+    assert results[0].to_dict()["entitlement"] == "Available"
+    assert results[0].to_dict()["channel"] == "Partner Channel"
+    assert "entitlement" not in results[1].to_dict()
+    assert "channel" not in results[1].to_dict()
     assert "image" not in results[1].to_dict()
 
 

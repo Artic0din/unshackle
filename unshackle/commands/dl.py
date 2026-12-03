@@ -185,6 +185,7 @@ from unshackle.core.utils.post_scripts import NO_POST_SCRIPTS, build_context, di
 from unshackle.core.utils.redact import mask_proxy, redact_secrets
 from unshackle.core.utils.selector import select_multiple
 from unshackle.core.utils.subprocess import ffmpeg_decodes, ffprobe
+from unshackle.core.utils.template_formatter import detect_spacer
 from unshackle.core.vault import Vault
 from unshackle.core.vaults import Vaults
 
@@ -468,9 +469,15 @@ def template_type(title: Any) -> str:
     return "series" if isinstance(title, Episode) else "songs" if isinstance(title, Song) else "movies"
 
 
-def sample_name(name: str, title: Any) -> str:
+def output_name_separator(title: Title_T, template_override: str | None = None) -> str:
+    if template_override is not None:
+        return detect_spacer(template_override)
+    return config.get_template_separator(template_type(title))
+
+
+def sample_name(name: str, title: Title_T, *, template_override: str | None = None) -> str:
     """Return ``name`` with a SAMPLE tag, joined with the separator of the output template of the title."""
-    return f"{name.rstrip()}{config.get_template_separator(template_type(title))}SAMPLE"
+    return f"{name.rstrip()}{output_name_separator(title, template_override)}SAMPLE"
 
 
 def apply_enrich(title: Title_T, name: Optional[str], year: Optional[int], language: Optional[Language]) -> None:
@@ -1233,9 +1240,11 @@ class dl:
         for muxed_path in muxed_paths or [None]:
             media_info = MediaInfo.parse(muxed_path) if muxed_path else None
             if media_info:
-                base_filename = title.get_filename(media_info, show_service=not no_source)
+                base_filename = title.get_filename(
+                    media_info, show_service=not no_source, template_override=self.output_template
+                )
                 if sample:
-                    base_filename = sample_name(base_filename, title)
+                    base_filename = sample_name(base_filename, title, template_override=self.output_template)
             else:
                 base_filename = str(title)
 
@@ -1924,6 +1933,7 @@ class dl:
         help="Override the output directory for this download, instead of the one in config.",
     )
     @click.option("--no-cache", "no_cache", is_flag=True, default=False, help="Bypass title cache for this download.")
+    @click.option("--output-template", type=str, default=None, help="Override the filename template for this download.")
     @click.option(
         "--reset-cache", "reset_cache", is_flag=True, default=False, help="Clear title cache before fetching."
     )
@@ -1994,6 +2004,7 @@ class dl:
         enrich: bool = False,
         daily: bool = False,
         output_dir: Optional[Path] = None,
+        output_template: str | None = None,
         proxy_providers: Optional[list[Any]] = None,
         *_: Any,
         **__: Any,
@@ -2018,9 +2029,6 @@ class dl:
         # re-raising (so the CLI still exits cleanly). Keep it so an embedding caller (the API
         # worker) can tell the title did not complete instead of reading it as a success.
         self.download_error: Optional[BaseException] = None
-
-        if not config.output_template:
-            raise click.ClickException("No 'output_template' in your unshackle.yaml")
 
         self.service = Services.get_tag(ctx.invoked_subcommand)
         self.vault_service = Services.get_vault_tag(self.service)
@@ -2048,6 +2056,13 @@ class dl:
         enrich = ctx.params.get("enrich", enrich)
         daily = ctx.params.get("daily", daily)
         output_dir = ctx.params.get("output_dir", output_dir)
+        output_template = ctx.params.get("output_template", output_template)
+        if output_template is not None:
+            problems = config.output_template_problems(output_template)
+            if problems:
+                raise click.BadParameter(problems[0], param_hint="--output-template")
+        elif not config.output_template:
+            raise click.ClickException("No 'output_template' in your unshackle.yaml")
 
         self.profile = profile
         self.proxy_requested = bool(proxy)
@@ -2063,6 +2078,7 @@ class dl:
         self.enrich = enrich
         self.daily = daily
         self.output_dir = output_dir
+        self.output_template = output_template
         self.service_anime = False
         self.service_daily = False
 
@@ -3044,6 +3060,16 @@ class dl:
                     )
                 else:
                     progress_sink({"title": getattr(title, "name", None) or str(title)})
+
+            if self.output_template is not None:
+                template_kind = (
+                    title.template_kind()
+                    if isinstance(title, Episode)
+                    else ("songs" if isinstance(title, Song) else "movies")
+                )
+                problems = config.output_template_problems(self.output_template, template_kind)
+                if problems:
+                    raise click.BadParameter(problems[0], param_hint="output_template")
 
             title_rule = f"Track {title.track:02}: {title.name}" if isinstance(title, Song) else str(title)
             console.print(Padding(Rule(f"[rule.text]{title_rule}"), (1, 2)))
@@ -4565,9 +4591,11 @@ class dl:
                     for track_path in muxed_paths:
                         fix_data_reference_indexes(track_path)
                         media_info = MediaInfo.parse(track_path)
-                        base_filename = title.get_filename(media_info, show_service=not no_source)
+                        base_filename = title.get_filename(
+                            media_info, show_service=not no_source, template_override=self.output_template
+                        )
                         if sample:
-                            base_filename = sample_name(base_filename, title)
+                            base_filename = sample_name(base_filename, title, template_override=self.output_template)
 
                         track = next((t for t in title.tracks if t.path == track_path), None)
                         final_path = no_mux_path(
@@ -4589,9 +4617,11 @@ class dl:
                     for muxed_path in muxed_paths:
                         media_info = MediaInfo.parse(muxed_path)
                         final_dir = self.output_dir or config.directories.downloads
-                        final_filename = title.get_filename(media_info, show_service=not no_source)
+                        final_filename = title.get_filename(
+                            media_info, show_service=not no_source, template_override=self.output_template
+                        )
                         if sample:
-                            final_filename = sample_name(final_filename, title)
+                            final_filename = sample_name(final_filename, title, template_override=self.output_template)
                         audio_codec_suffix = muxed_audio_codecs.get(muxed_path)
 
                         if not no_folder and (
@@ -4603,7 +4633,7 @@ class dl:
 
                         final_dir.mkdir(parents=True, exist_ok=True)
                         final_path = final_dir / f"{final_filename}{muxed_path.suffix}"
-                        sep = config.get_template_separator(template_type(title))
+                        sep = output_name_separator(title, self.output_template)
 
                         if final_path.exists() and audio_codec_suffix and append_audio_codec_suffix:
                             final_filename = f"{final_filename.rstrip()}{sep}{audio_codec_suffix.name}"
@@ -4644,7 +4674,13 @@ class dl:
                                 session=service.session,
                             )
                         if include_sample:
-                            self.write_sample(final_path, title, media_info, existing_file_policy)
+                            self.write_sample(
+                                final_path,
+                                title,
+                                media_info,
+                                existing_file_policy,
+                                template_override=self.output_template,
+                            )
                         if isinstance(title, Song) and title.synced_lyrics and title.lyrics_suffix:
                             lyrics_target = final_path.with_name(fit_utf8_name(final_path.stem, title.lyrics_suffix))
                             lyrics_path = self.save_lyrics(
@@ -4720,7 +4756,15 @@ class dl:
 
         console.print(Padding(f"Processed all titles in [progress.elapsed]{dl_time}", (0, 5, 1, 5)))
 
-    def write_sample(self, source: Path, title: Title_T, media_info: MediaInfo, policy: str = "replace") -> None:
+    def write_sample(
+        self,
+        source: Path,
+        title: Title_T,
+        media_info: MediaInfo,
+        policy: str = "replace",
+        *,
+        template_override: str | None = None,
+    ) -> None:
         """Cut a 60 second sample from a finished file into a ``Sample`` folder next to it.
 
         The sample starts 2 minutes in. A file shorter than 3 minutes gives its middle 60 seconds.
@@ -4736,7 +4780,7 @@ class dl:
         length = end - start
         if duration < end:
             start = max(0.0, (duration - length) / 2)
-        sep = config.get_template_separator(template_type(title))
+        sep = output_name_separator(title, template_override)
         output = source.parent / SAMPLE_DIR / fit_utf8_name(source.stem, f"{sep}SAMPLE{source.suffix}")
         output.parent.mkdir(exist_ok=True)
         config.directories.temp.mkdir(parents=True, exist_ok=True)
