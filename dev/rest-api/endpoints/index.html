@@ -1866,6 +1866,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#cdm-devices" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CDM devices
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#get-apiprofiles" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2779,6 +2790,17 @@
   
     <nav class="md-nav" aria-label="Server management">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cdm-devices" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CDM devices
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#get-apiprofiles" class="md-nav__link">
@@ -4757,6 +4779,37 @@ answers the prompt within 10 minutes.</p>
 </div>
 <hr />
 <h2 id="server-management">Server management<a class="headerlink" href="#server-management" title="Permanent link">&para;</a></h2>
+<h3 id="cdm-devices">CDM devices<a class="headerlink" href="#cdm-devices" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Endpoint</th>
+<th>Access</th>
+<th>Response</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET /api/cdm/devices</code></td>
+<td><code>server_cdm</code> and the key's <code>devices</code> and <code>playready_devices</code> allowlists</td>
+<td>Device descriptions, including public certificate fields and whether a device file is unreadable.</td>
+</tr>
+<tr>
+<td><code>POST /api/cdm/devices/test</code></td>
+<td><code>server_cdm</code> and the same per-kind allowlist</td>
+<td>A vendor test verdict for the supplied <code>kind</code> (<code>widevine</code> or <code>playready</code>) and <code>name</code>.</td>
+</tr>
+<tr>
+<td><code>POST /api/cdm/devices/reprovision</code></td>
+<td><code>admin</code> and the PlayReady allowlist for named keys</td>
+<td>The updated PlayReady device description and the backup filename for the supplied <code>name</code>.</td>
+</tr>
+</tbody>
+</table>
+<p>Device names exclude the file extension.
+The server's unlisted admin key has access to all devices.
+Reprovisioning requires a provisioned PlayReady device with a group key and retains the original file as a <code>.bak</code> backup.
+The API does not return private key material.</p>
 <p>Endpoints for profiles, effective configuration, download history, environment checks, and maintenance actions.</p>
 <h3 id="get-apiprofiles"><code>GET /api/profiles</code><a class="headerlink" href="#get-apiprofiles" title="Permanent link">&para;</a></h3>
 <p>Show the named credential profiles configured per service (usable as the <code>profile</code> parameter elsewhere). The response holds only services whose credentials are a mapping of profile name to credential. It leaves out services with a single unnamed credential. Your allowlist filters the response.</p>
