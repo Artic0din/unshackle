@@ -2530,12 +2530,11 @@ For an unlisted service, title-bound sessions and all sessions on a <code>--remo
 <code>cookies/&lt;TAG&gt;/&lt;profile&gt;.txt</code> for a service that has no credentials. Its value is the region or
 regions that account works in: a two-letter country code, a list of them, or <code>global</code>. Quote
 <code>no</code> (Norway), because YAML reads the bare word as <code>false</code>.</p>
-<p>The region of a remote session is the country the client asked for with <code>--proxy</code> (<code>ca</code>, <code>ca1</code>,
-<code>provider:ca</code>), the server's own region with <code>--no-proxy</code>, or the client's own region otherwise.
-A full proxy URI carries no country, so with one only a <code>global</code> account matches. The server
-picks the profiles that cover that region (or are <code>global</code>) and rotates through them
-round-robin, one account per remote session. With no matching account it rejects the remote
-session. These services ignore the client's <code>-p/--profile</code>.</p>
+<p>The region of a remote session is the country the client asked for with <code>--proxy</code> (<code>ca</code>, <code>ca1</code>, <code>provider:ca</code>), the server's own region with <code>--no-proxy</code>, or the client's reported <code>client_region</code> otherwise.
+The server rejects full proxy URIs for services that use server accounts, including services with a <code>global</code> account.
+It picks the profiles that cover the selected region or are <code>global</code> and rotates through them round-robin, one account per remote session.
+With no matching account it rejects the remote session.
+These services ignore the client's <code>-p/--profile</code>.</p>
 <p>Cookies come only from the profile's own file (<code>cookies/EXAMPLE1/ca_main.txt</code>; the server does
 not read a bare <code>cookies/EXAMPLE1.txt</code>), and each account keeps its own persistent cache under
 <code>cache/_accounts/EXAMPLE1/&lt;profile&gt;/</code>, so refreshed tokens survive the remote session but never
