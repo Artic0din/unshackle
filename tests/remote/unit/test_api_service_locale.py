@@ -75,7 +75,7 @@ async def test_list_titles_auth_can_acquire_a_free_session_lock(
 
     def authenticate(service: LocaleService, *_: object) -> None:
         nonlocal acquired
-        assert service._input_bridge is not None
+        assert isinstance(service._input_bridge, handlers.NoUserBridge)
         service._input_bridge.ensure_active()
         with FileLock(tmp_path / "session.lock", timeout=0):
             acquired = True
