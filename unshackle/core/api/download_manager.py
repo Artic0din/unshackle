@@ -662,6 +662,9 @@ def perform_download(
                 progress_sink=progress_callback,
             )
 
+    except click.BadParameter as exc:
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, exc.format_message()) from exc
+
     except SystemExit as exc:
         if exc.code != 0:
             log.error(f"Download exited with code {exc.code}")
