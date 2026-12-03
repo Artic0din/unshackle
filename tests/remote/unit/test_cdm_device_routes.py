@@ -49,6 +49,25 @@ async def test_inventory_lists_only_devices_in_each_kind_scope(device_paths: Pat
 
 
 @pytest.mark.asyncio
+async def test_inventory_keeps_its_scope_when_config_reloads(
+    device_paths: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run_after_reload(function, *args):
+        monkeypatch.setattr(config, "serve", {"users": {}})
+        return function(*args)
+
+    monkeypatch.setattr(cdm_devices.asyncio, "to_thread", run_after_reload)
+    request = make_mocked_request("GET", "/api/cdm/devices", headers={"X-Secret-Key": "scoped"})
+
+    response = await cdm_devices.list_cdm_devices(request)
+
+    assert {(row["kind"], row["name"]) for row in json.loads(response.body)["devices"]} == {
+        ("widevine", "shared"),
+        ("playready", "other"),
+    }
+
+
+@pytest.mark.asyncio
 async def test_inventory_requires_server_cdm_grant(device_paths: Path) -> None:
     request = make_mocked_request("GET", "/api/cdm/devices", headers={"X-Secret-Key": "denied"})
     with pytest.raises(APIError) as error:

@@ -123,8 +123,8 @@ def truncate_to_bytes(name: str, byte_budget: int) -> str:
     return "".join(out)
 
 
-def device_scope_allows(request: web.Request, kind: str, name: str) -> bool:
-    """Whether the calling key's ``devices``/``playready_devices`` allowlist covers ``name``.
+def device_scope(request: web.Request, kind: str) -> frozenset[str] | None:
+    """Capture the names the caller may use, with None meaning unrestricted.
 
     An unlisted key (the admin secret, or any caller in no-key mode) has every device. A listed
     key is scoped to its allowlist for the kind, and like the download flow a listed key
@@ -132,9 +132,16 @@ def device_scope_allows(request: web.Request, kind: str, name: str) -> bool:
     """
     user = ((config.serve or {}).get("users") or {}).get(request_secret_key(request))
     if not isinstance(user, dict):
-        return True
+        return None
     allowed = user.get("devices" if kind == "widevine" else "playready_devices")
-    return isinstance(allowed, (list, tuple)) and name in allowed
+    if not isinstance(allowed, (list, tuple)):
+        return frozenset()
+    return frozenset(name for name in allowed if isinstance(name, str))
+
+
+def device_scope_allows(request: web.Request, kind: str, name: str) -> bool:
+    scope = device_scope(request, kind)
+    return scope is None or name in scope
 
 
 def describe_widevine(path: Path) -> dict[str, Any]:
@@ -188,18 +195,18 @@ def describe_playready(path: Path) -> dict[str, Any]:
     return found
 
 
-def list_devices(request: web.Request) -> dict[str, Any]:
+def list_devices(widevine_scope: frozenset[str] | None, playready_scope: frozenset[str] | None) -> dict[str, Any]:
     """Describe the Widevine and PlayReady device files visible to this caller."""
     devices: list[dict[str, Any]] = []
-    for kind, folder, suffix, describe in (
-        ("widevine", config.directories.wvds, ".wvd", describe_widevine),
-        ("playready", config.directories.prds, ".prd", describe_playready),
+    for scope, folder, suffix, describe in (
+        (widevine_scope, config.directories.wvds, ".wvd", describe_widevine),
+        (playready_scope, config.directories.prds, ".prd", describe_playready),
     ):
         if not folder.is_dir():
             continue
         for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
             # exact suffix: what serve itself globs, and no recovery copies (.bak)
-            if path.suffix == suffix and device_scope_allows(request, kind, path.stem) and path.is_file():
+            if path.suffix == suffix and (scope is None or path.stem in scope) and path.is_file():
                 devices.append(describe(path))
     return {"devices": devices}
 
@@ -381,7 +388,9 @@ async def list_cdm_devices(request: web.Request) -> web.Response:
     """
     if not server_cdm_allowed(request):
         raise APIError(APIErrorCode.FORBIDDEN, "This API key may not read the server's CDM devices")
-    return web.json_response(await asyncio.to_thread(list_devices, request))
+    widevine_scope = device_scope(request, "widevine")
+    playready_scope = device_scope(request, "playready")
+    return web.json_response(await asyncio.to_thread(list_devices, widevine_scope, playready_scope))
 
 
 async def test_cdm_device(request: web.Request) -> web.Response:
