@@ -143,15 +143,20 @@ class Episode(Title):
         """``sports`` for a sport episode when a sports template is set, else ``series``."""
         return "sports" if self.sport and config.output_template.get("sports") else "series"
 
-    def part_suffix(self) -> str:
+    def part_suffix(self, separator: str | None = None) -> str:
         """``.Part.2`` / `` Part 2`` in the active template's own separator style."""
         if self.part is None:
             return ""
-        sep = config.get_template_separator(self.template_kind())
+        sep = separator or config.get_template_separator(self.template_kind())
         return f"{sep}Part{sep}{self.part}"
 
     def build_template_context(
-        self, media_info: MediaInfo, show_service: bool = True, include_part: bool = True
+        self,
+        media_info: MediaInfo,
+        show_service: bool = True,
+        include_part: bool = True,
+        *,
+        separator: str | None = None,
     ) -> dict:
         """Build template context dictionary from MediaInfo."""
         context = self.build_base_template_context(media_info, show_service)
@@ -166,7 +171,7 @@ class Episode(Title):
         context["absolute"] = f"{self.absolute:03}" if self.absolute is not None else ""
         if self.air_date:
             # daily/sports: air date replaces SxxExx
-            disp = self.air_date_display()
+            disp = self.air_date_display(separator)
             context["season"] = disp
             context["episode"] = ""
             context["season_episode"] = disp
@@ -178,15 +183,15 @@ class Episode(Title):
         if include_part and self.part is not None:
             # folded into the identity tokens, not a token of its own: a standalone {part} is
             # absent from every shipped template, so two parts would render the same filename
-            suffix = self.part_suffix()
+            suffix = self.part_suffix(separator)
             context["episode"] = f"{context['episode']}{suffix}"
             context["season_episode"] = f"{context['season_episode']}{suffix}"
         return context
 
-    def air_date_display(self) -> str:
+    def air_date_display(self, separator: str | None = None) -> str:
         """Render air_date using the active template's own separator (dots or spaces)."""
         if isinstance(self.air_date, date):
-            sep = config.get_template_separator(self.template_kind())
+            sep = separator or config.get_template_separator(self.template_kind())
             return f"{self.air_date.year:04}{sep}{self.air_date.month:02}{sep}{self.air_date.day:02}"
         return str(self.air_date)
 
@@ -221,7 +226,14 @@ class Episode(Title):
             name=self.name or "",
         ).strip()
 
-    def get_filename(self, media_info: MediaInfo, folder: bool = False, show_service: bool = True) -> str:
+    def get_filename(
+        self,
+        media_info: MediaInfo,
+        folder: bool = False,
+        show_service: bool = True,
+        *,
+        template_override: str | None = None,
+    ) -> str:
         if folder:
             sports = self.sport and bool(config.folder_templates.get("sports"))
             template: Optional[str] = config.get_folder_template("sports" if sports else "series")
@@ -273,12 +285,14 @@ class Episode(Title):
                 name += f" {self.folder_season()}"
                 return sanitize_filename(name, " ")
 
-        template = config.output_template.get(self.template_kind())
+        template = template_override or config.output_template.get(self.template_kind())
         if not template:
             return sanitize_filename(str(self), " ")
 
         formatter = TemplateFormatter(template)
-        context = self.build_template_context(media_info, show_service)
+        context = self.build_template_context(
+            media_info, show_service, separator=formatter.spacer if template_override is not None else None
+        )
         return formatter.format(context)
 
 

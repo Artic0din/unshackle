@@ -15,6 +15,7 @@ This changelog is automatically generated using [git-cliff](https://git-cliff.or
 - *auth*: Expose redacted authentication lifecycle observations
 - *runtime*: Added `decryption.concurrency` to cap decryptions at once, made `muxing.concurrency` cap merges across concurrent jobs, and applied `network.connect_timeout` and `network.read_timeout` to requests sessions.
 - *dl*: Added `--existing-file-policy`, `existing_file_policy` config and REST parameter to replace, skip or keep both when an output file already exists
+- *dl*: Added a per-download filename template for the CLI and REST API.
 
 ### Bug Fixes
 

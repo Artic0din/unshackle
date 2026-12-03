@@ -50,6 +50,19 @@ def test_api_defaults_cast_to_the_dl_defaults():
     assert {k: v for k, v in cast.items() if k not in API_SHAPED_DL_PARAMS} == expected
 
 
+@pytest.mark.parametrize("template", [None, "{title} - {year?}"])
+def test_job_filename_template_reaches_worker(template: str | None) -> None:
+    data = {"output_template": template}
+    assert validate_download_parameters(data) is None
+    assert cast_dl_params(dl.cli, data)["output_template"] == template
+
+
+@pytest.mark.parametrize("template", ["", "   ", 3, "../{title}", "{typo?}", "{title"])
+def test_invalid_job_filename_template_is_rejected_at_admission(template: object) -> None:
+    error = validate_download_parameters({"output_template": template})
+    assert error is not None and "output_template" in error
+
+
 def test_cli_only_options_never_reach_dl():
     cast = cast_dl_params(dl.cli, {"postscript": ["rm -rf /"], "speed_limit": "1M", "list_": True})
     assert not CLI_ONLY & cast.keys()

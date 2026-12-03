@@ -59,7 +59,14 @@ class Movie(Title):
             return f"{self.name} ({self.year})"
         return self.name
 
-    def get_filename(self, media_info: MediaInfo, folder: bool = False, show_service: bool = True) -> str:
+    def get_filename(
+        self,
+        media_info: MediaInfo,
+        folder: bool = False,
+        show_service: bool = True,
+        *,
+        template_override: str | None = None,
+    ) -> str:
         if folder:
             template: Optional[str] = config.get_folder_template("movies")
             if template:
@@ -76,7 +83,7 @@ class Movie(Title):
                 name += f" ({self.year})"
             return sanitize_filename(name, " ")
 
-        template = config.output_template.get("movies")
+        template = template_override or config.output_template.get("movies")
         if not template:
             return sanitize_filename(str(self), " ")
 

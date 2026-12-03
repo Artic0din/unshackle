@@ -167,6 +167,7 @@ DEFAULT_DOWNLOAD_PARAMS = {
     "enrich": False,
     "daily": False,
     "output_dir": None,
+    "output_template": None,
     "no_cache": False,
     "reset_cache": False,
 }
@@ -2590,6 +2591,12 @@ def validate_download_parameters(data: Dict[str, Any]) -> Optional[str]:
         value = data.get(key)
         if value is not None and (not isinstance(value, list) or not all(isinstance(v, str) for v in value)):
             return f"{key} must be an array of language strings"
+
+    output_template = data.get("output_template")
+    if output_template is not None:
+        problems = config.output_template_problems(output_template)
+        if problems:
+            return f"Invalid output_template: {problems[0]}"
 
     for key, check in SUBTITLE_TEMPLATE_PARAMS.items():
         template = data.get(key)
