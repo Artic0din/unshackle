@@ -164,7 +164,8 @@ full detail:
 | `skipped_subtitles` | list | Subtitles that were skipped as non-fatal failures (when `skip_subtitle_errors` is set). |
 | `skipped_titles` | list | Titles that the run skipped because a requested track or language is missing, each `{title, reason}`. |
 | `input_prompt` | string or `null` | The prompt the service waits on. Answer it with `POST /api/download/jobs/{job_id}/input`. |
-| `notice` | string or `null` | A message the service shows while it waits for an approval on another device, such as a pair code. It needs no answer. |
+| `approval` | object or `null` | Transient device approval for the job owner. Contains `message` and may include `url`, `code`, and `expires_at`. It needs no input response. |
+| `notice` | string or `null` | Legacy message field retained for compatibility. Pairing uses `approval`. |
 
 The full detail adds `started_time`, `completed_time`, `output_files`, the redacted
 `parameters`, and, for failed jobs, `error_message`, `error_details`, and `error_code`.
@@ -370,8 +371,8 @@ Three temporary files bridge the parent and the job worker:
 The job worker has no terminal. When a service asks the user for input, the job worker writes
 the prompt to `progress.json` as `input_prompt` and waits. The answer from
 `POST /api/download/jobs/{job_id}/input` goes to the job worker on its stdin.
-When a service waits for an approval on another device, the job worker writes the message as
-`notice` and sets it back to `null` when the wait ends.
+When a service waits for an approval on another device, the job worker reports the structured `approval` value and clears it when the wait ends.
+The approval is omitted from dashboard snapshots and job history.
 
 Running each download out-of-process isolates the server from crashes, memory growth,
 and blocking work inside the download engine, and makes hard cancellation (killing the

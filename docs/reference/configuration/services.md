@@ -338,12 +338,11 @@ Each entry under a service names a profile from `credentials`, or a cookie file
 regions that account works in: a two-letter country code, a list of them, or `global`. Quote
 `no` (Norway), because YAML reads the bare word as `false`.
 
-The region of a remote session is the country the client asked for with `--proxy` (`ca`, `ca1`,
-`provider:ca`), the server's own region with `--no-proxy`, or the client's own region otherwise.
-A full proxy URI carries no country, so with one only a `global` account matches. The server
-picks the profiles that cover that region (or are `global`) and rotates through them
-round-robin, one account per remote session. With no matching account it rejects the remote
-session. These services ignore the client's `-p/--profile`.
+The region of a remote session is the country the client asked for with `--proxy` (`ca`, `ca1`, `provider:ca`), the server's own region with `--no-proxy`, or the client's reported `client_region` otherwise.
+The server rejects full proxy URIs for services that use server accounts, including services with a `global` account.
+It picks the profiles that cover the selected region or are `global` and rotates through them round-robin, one account per remote session.
+With no matching account it rejects the remote session.
+These services ignore the client's `-p/--profile`.
 
 Cookies come only from the profile's own file (`cookies/EXAMPLE1/ca_main.txt`; the server does
 not read a bare `cookies/EXAMPLE1.txt`), and each account keeps its own persistent cache under
