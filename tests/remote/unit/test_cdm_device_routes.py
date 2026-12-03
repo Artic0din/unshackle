@@ -73,6 +73,27 @@ async def test_device_test_accepts_an_allowed_widevine_device(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "name"), [("widevine", "other"), ("playready", "shared")])
+async def test_device_test_refuses_devices_outside_the_kind_scope(
+    device_paths: Path, monkeypatch: pytest.MonkeyPatch, kind: str, name: str
+) -> None:
+    async def body() -> dict[str, str]:
+        return {"kind": kind, "name": name}
+
+    request = make_mocked_request("POST", "/api/cdm/devices/test", headers={"X-Secret-Key": "scoped"})
+    monkeypatch.setattr(request, "json", body)
+    vendor_test = Mock()
+    monkeypatch.setattr(cdm_devices, "test_widevine", vendor_test)
+    monkeypatch.setattr(cdm_devices, "test_playready", vendor_test)
+
+    with pytest.raises(APIError) as error:
+        await cdm_devices.test_cdm_device(request)
+
+    assert error.value.error_code == APIErrorCode.FORBIDDEN
+    vendor_test.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_listed_admin_reprovision_requires_playready_scope(
     device_paths: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
