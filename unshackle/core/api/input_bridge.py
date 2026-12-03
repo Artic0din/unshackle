@@ -299,4 +299,4 @@ class NoUserBridge(InputBridge):
             raise RuntimeError(NO_USER_MESSAGE)
 
     def ensure_active(self) -> None:
-        raise RuntimeError(NO_USER_MESSAGE)
+        """A background list request has no user session to cancel."""
