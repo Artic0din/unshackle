@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import sys
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from pywidevine.license_protocol_pb2 import WidevinePsshData
 from pywidevine.pssh import PSSH
 
 from unshackle.core import binaries
-from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY
+from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY
 from unshackle.core.drm import Widevine
 from unshackle.core.manifests import DASH
 from unshackle.core.tracks import Audio
@@ -90,12 +91,26 @@ def download_with_init(
     return track
 
 
+@pytest.fixture(params=[False, True], ids=["default-drm", "all-drm"])
+def drm_mode(request: pytest.FixtureRequest) -> Iterator[None]:
+    if request.param:
+        DOWNLOAD_ALL_DRM.set()
+    else:
+        DOWNLOAD_ALL_DRM.clear()
+    try:
+        yield
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+
+
+@pytest.mark.usefixtures("drm_mode")
 def test_kidless_pssh_does_not_mark_clear_audio_as_encrypted(tmp_path: Path, monkeypatch: Any) -> None:
     track = download_with_init(pssh_without_kid(), tmp_path, monkeypatch)
 
     assert not track.drm
 
 
+@pytest.mark.usefixtures("drm_mode")
 def test_kidless_pssh_still_fails_when_tenc_marks_encryption(tmp_path: Path, monkeypatch: Any) -> None:
     with pytest.raises(Widevine.Exceptions.KIDNotFound):
         download_with_init(pssh_without_kid() + tenc_without_kid(), tmp_path, monkeypatch)
