@@ -493,6 +493,9 @@ muxing:
 | `set_title` | bool | `true` | Write the title name into the MKV container title with `--title`. Set to `false` to omit it. |
 | `merge_video` | bool | `false` | Group video tracks that share the same resolution, range, and codec into one file so only language varies inside it. |
 | `merge_audio` | bool | `true` | Merge audio tracks of the same kind so multiple languages sit in one file. |
+| `mux_video` | bool | `true` | Mux video tracks. Set to `false` to save them as separate files beside the muxed file. |
+| `mux_audio` | bool | `true` | Mux audio tracks. Set to `false` to save them as separate files beside the muxed file. |
+| `mux_subtitles` | bool | `true` | Mux subtitle tracks. Set to `false` to write them as sidecar files, as `subtitle.output_mode: sidecar` does. |
 | `default_language` | map | *(unset)* | Preferred language per track type (`video` / `audio` / `subtitle`). A track in the preferred language is flagged as the default track. |
 | `default_subtitle_type` | str or list | *(unset)* | The subtitle types that can take the default flag, in order: `forced`, `normal`, `sdh` (CC counts as SDH). The first subtitle track of the first type that the title has gets the flag. |
 
@@ -516,6 +519,14 @@ A few muxing behaviors are automatic and not configurable:
 - unshackle writes the chapters from the title's chapter list (see [Chapters](#chapters-naming) below).
 
 The `--no-mux` flag skips muxing entirely and writes the individual track files, each with a track-type suffix, into the same output/folder structure. An audio track in an MP4 container gets the `.m4a` extension. A track that shaka-packager decrypts has its date set to 1970-01-01; other tracks keep the date of the source file.
+
+The `--no-mux-video`, `--no-mux-audio` and `--no-mux-subtitles` flags, and the `muxing.mux_video`, `mux_audio` and `mux_subtitles` config keys, leave one track type out of the mux.
+unshackle muxes the other types into the container and saves each left-out track beside it, named like a `--no-mux` track file.
+When two left-out tracks would share a name, the second gets `.2` before its extension, the third `.3`, and so on.
+With audio left out, the container also drops any audio stream inside the video file.
+Subtitles left out become sidecar files in the `subtitle.sidecar_format`.
+When no track of a muxed type was downloaded, unshackle makes no container and saves every track as with `--no-mux`.
+Leaving out all three types is the same as `--no-mux`.
 
 ## Sample files
 

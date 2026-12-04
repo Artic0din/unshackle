@@ -12,6 +12,17 @@ Per-service configuration, keyed by the canonical service tag (for example `EXAM
   the query asked of the proxy provider instead. It has no effect when you give `-p` a full proxy URL.
 - **`title_map`**: an exact-match rename map applied to fetched titles (source name →
   desired name), so a service that names a title differently from your library still matches.
+- **`default_language`** and **`default_country`**: the language and country this service uses
+  for search, title and track listing, and downloads, such as `en-GB` and `AU`.
+  The language is a BCP 47 tag, and the country is a two-letter ISO 3166-1 code; unshackle refuses the config otherwise.
+  Quote a language YAML reads as a boolean, such as `'no'` for Norwegian.
+  An API key's own `service_config` block takes the same check.
+  The `serve:` download defaults never set them.
+  A `--language` or `--country` option on `dl` or `search`, or a `language` or `country` field on a REST API call, overrides them for that run.
+  The service reads the result as `self.default_language` and `self.default_country`, and in `self.config`.
+  One service's values never apply to another service.
+  When a download sets no `-l`, `-al` or `-sl`, `default_language` also selects the tracks, as `-l` would.
+  `--language` outranks `dl.lang` there, and `dl.lang` outranks `default_language`.
 - **`dl`**: per-service download defaults, using the same keys as the global
   [`dl`](download.md#dl) block. Set `remote: true` to send the `dl` and `search` runs of that
   service to a [remote server](#remote_services) without `--remote`. Add `server` to select one of
@@ -35,6 +46,9 @@ services:
       "nordvpn:ca": ca-toronto
     title_map:
       "My Show: The Movie": "My Show Presents The Movie"
+  EXAMPLE2:
+    default_language: en-GB
+    default_country: GB
 ```
 
 ## `credentials`
@@ -295,10 +309,13 @@ positive whole number, stops the server at startup, because the alternative is a
 silently gets no limit. The rate limit never applies to the dashboard key, and never to
 `/api/health`.
 
-`server_accounts` lists, per service, the accounts the server lends to remote sessions. A remote
-session for a listed service ignores the credentials, cookies, and cache the client sends and
-uses one of the server's own profiles from `credentials`. For a service that is not listed the
-server never uses its own accounts: a client that sends nothing authenticates with nothing.
+`server_accounts` lists the accounts the server lends to remote sessions for each service.
+For a listed service, a client with the `server_accounts` grant uses a server profile and its cache.
+
+For an unlisted service, a client can open a session without a title by sending `{"auth_only": true}` to `POST /api/session/create`.
+In full mode (the default or `api_only`), this session loads the server's local profile cookies and credentials and uses the persistent cache for that service.
+The calling API key needs the `server_accounts` grant for the service or the request returns `403 FORBIDDEN`.
+For an unlisted service, title-bound sessions and all sessions on a `--remote-only` server use client-isolated credentials, cookies, and cache.
 
 ```yaml
 credentials:
@@ -321,12 +338,11 @@ Each entry under a service names a profile from `credentials`, or a cookie file
 regions that account works in: a two-letter country code, a list of them, or `global`. Quote
 `no` (Norway), because YAML reads the bare word as `false`.
 
-The region of a remote session is the country the client asked for with `--proxy` (`ca`, `ca1`,
-`provider:ca`), the server's own region with `--no-proxy`, or the client's own region otherwise.
-A full proxy URI carries no country, so with one only a `global` account matches. The server
-picks the profiles that cover that region (or are `global`) and rotates through them
-round-robin, one account per remote session. With no matching account it rejects the remote
-session. These services ignore the client's `-p/--profile`.
+The region of a remote session is the country the client asked for with `--proxy` (`ca`, `ca1`, `provider:ca`), the server's own region with `--no-proxy`, or the client's reported `client_region` otherwise.
+The server rejects full proxy URIs for services that use server accounts, including services with a `global` account.
+It picks the profiles that cover the selected region or are `global` and rotates through them round-robin, one account per remote session.
+With no matching account it rejects the remote session.
+These services ignore the client's `-p/--profile`.
 
 Cookies come only from the profile's own file (`cookies/EXAMPLE1/ca_main.txt`; the server does
 not read a bare `cookies/EXAMPLE1.txt`), and each account keeps its own persistent cache under

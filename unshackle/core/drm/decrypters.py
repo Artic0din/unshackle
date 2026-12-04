@@ -21,6 +21,7 @@ from unshackle.core.drm.verify import (
     kidless_track_kids,
     read_top_level_box,
 )
+from unshackle.core.temp import processing_slot
 from unshackle.core.utilities import log_event
 
 log = logging.getLogger(__name__)
@@ -87,15 +88,16 @@ def mp4decrypt(path: Path, key_args_for: Callable[[dict[int, UUID]], list[str]])
     cmd = [str(binaries.Mp4decrypt), "--show-progress", *key_args, str(path), str(output_path)]
 
     try:
-        subprocess.run(
-            cmd,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        with processing_slot("decrypt", config.decryption_concurrency):
+            subprocess.run(
+                cmd,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
     except subprocess.CalledProcessError as e:
         error_msg = e.stderr if e.stderr else f"mp4decrypt failed with exit code {e.returncode}"
         raise subprocess.CalledProcessError(e.returncode, cmd, output=e.stdout, stderr=error_msg)
@@ -130,30 +132,31 @@ def shaka_decrypt(path: Path, keys: str, label: str) -> None:
     ]
 
     try:
-        p = subprocess.Popen(
-            [binaries.ShakaPackager, *arguments],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        with processing_slot("decrypt", config.decryption_concurrency):
+            p = subprocess.Popen(
+                [binaries.ShakaPackager, *arguments],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
 
-        stream_skipped = False
-        shaka_log_buffer = ""
-        assert p.stderr is not None
-        for line in iter(p.stderr.readline, ""):
-            line = line.strip()
-            if not line:
-                continue
-            if "Skip stream" in line:
-                # file/segment was so small that it didn't have any actual data, ignore
-                stream_skipped = True
-            if shaka_noise(line):
-                continue
-            shaka_log_buffer += f"{line}\n"
+            stream_skipped = False
+            shaka_log_buffer = ""
+            assert p.stderr is not None
+            for line in iter(p.stderr.readline, ""):
+                line = line.strip()
+                if not line:
+                    continue
+                if "Skip stream" in line:
+                    # file/segment was so small that it didn't have any actual data, ignore
+                    stream_skipped = True
+                if shaka_noise(line):
+                    continue
+                shaka_log_buffer += f"{line}\n"
 
-        p.wait()
+            p.wait()
 
         if p.returncode != 0:
             if shaka_log_buffer:

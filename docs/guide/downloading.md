@@ -858,6 +858,8 @@ By default, `mkvmerge` muxes the tracks of a movie or an episode into a single M
 | Flag | Behaviour | Default source |
 | --- | --- | --- |
 | `--no-mux` | Do not mux; keep the individual track files. | - |
+| `--no-mux-video` / `--no-mux-audio` / `--no-mux-subtitles` | Leave one track type out of the mux and save its tracks as separate files. | config `muxing.mux_video` / `mux_audio` / `mux_subtitles` (on) |
+| `--existing-file-policy` | When an output file already exists: `replace` it, `skip` the new one, or `keep_both` with a numbered name. | config [`existing_file_policy`](../reference/configuration/download.md#existing_file_policy) (`replace`) |
 | `--sample` | Download a short sample: 60 seconds from 2 minutes in, or `--sample START-END` for a window in seconds. | - |
 | `--include-sample` | Download the full title, then also cut a 60 second sample from each muxed file into a `Sample` folder. | - |
 | `--split-audio` | Write a separate output file per audio codec instead of merging all audio. | config `muxing.merge_audio` (on) |
@@ -1221,6 +1223,8 @@ authoritative list.
 | `--channels` | `-c` | Audio channel layout. |
 | `--noatmos` | `-naa` | Exclude Atmos audio. |
 | `--lang` | `-l` | Video + audio language(s); default `orig`. `-` excludes, e.g. `all,-es`. |
+| `--language` | | Language the service uses, e.g. `en-GB`; default `services.<TAG>.default_language`. Without `-l`, `-al` or `-sl` it also selects the tracks. |
+| `--country` | | Country the service uses, e.g. `AU`; default `services.<TAG>.default_country`. |
 | `--a-lang` | `-al` | Audio-only language override. `-` excludes. |
 | `--v-lang` | `-vl` | Video-only language override. `-` excludes. |
 | `--s-lang` | `-sl` | Subtitle language(s); default `all`. `-` excludes, e.g. `all,-es`. |
@@ -1228,6 +1232,8 @@ authoritative list.
 | `--forced-s-lang` | `-fsl` | Forced subtitle language(s); implies `-fs`. `-` excludes. |
 | `--sub-format` | | Output subtitle format. |
 | `--sub-font` | | Font for subtitles converted to ASS; implies `--sub-format ASS`. |
+| `--sub-track-name-template` | | Template for muxed subtitle track names, such as `{name} [{variant}]`. |
+| `--sub-file-name-template` | | Template for sidecar and `--no-mux` subtitle file names, such as `{base}.{tag}{flag}`. |
 | `--wanted` | `-w` | Episode/season range, an air date, or a track number for a music release (`1-5`, `2x3`). |
 | `--daily` | | Fill missing air dates from TVDB during `--enrich`. |
 | `--select-titles` | | Interactively pick episodes or films. |

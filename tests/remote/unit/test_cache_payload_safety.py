@@ -38,6 +38,7 @@ def test_plain_json_is_safe(text) -> None:
         '{"py/object": "datetime.datetime", "__reduce__": [{"py/type": "collections.OrderedDict"}, []]}',
         '{"py/object": "datetime.datetime", "py/state": {}}',
         pytest.param("[" * 100000 + "]" * 100000, id="deep-nesting"),
+        pytest.param("[" * 200 + "]" * 200, id="over-depth-limit"),
     ],
 )
 def test_unsafe_payload_is_refused(text) -> None:
@@ -79,6 +80,28 @@ def test_writer_skips_unsafe_entry(tmp_path, monkeypatch, write) -> None:
     write({"good": b64z('{"a": 1}'), "bad": b64z('{"py/function": "builtins.print"}')})
     assert (tmp_path / TAG / "good.json").exists()
     assert not (tmp_path / TAG / "bad.json").exists()
+
+
+@pytest.mark.parametrize(
+    "write", [lambda m: handlers.write_client_cache(m, TAG), save_returned], ids=["server", "client"]
+)
+def test_writer_preserves_previous_cache_if_publication_fails(tmp_path, monkeypatch, write) -> None:
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    folder = tmp_path / TAG
+    folder.mkdir()
+    cache_file = folder / "good.json"
+    cache_file.write_text('{"before": true}', encoding="utf-8")
+
+    def fail_publication(self, target):
+        assert target == cache_file
+        assert cache_file.read_text(encoding="utf-8") == '{"before": true}'
+        raise OSError("simulated publication failure")
+
+    monkeypatch.setattr(type(cache_file), "replace", fail_publication)
+    write({"good": b64z('{"after": true}')})
+
+    assert cache_file.read_text(encoding="utf-8") == '{"before": true}'
+    assert list(folder.iterdir()) == [cache_file]
 
 
 @pytest.mark.parametrize(

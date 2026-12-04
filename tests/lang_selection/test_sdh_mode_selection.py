@@ -1,0 +1,227 @@
+"""The SDH/CC selection modes, through the real dl.result() selection loop and the API parameter cast."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import click
+import pytest
+
+from tests.lang_selection.test_kind_only_selection import FakeService, Selected, run
+from unshackle.commands.dl import dl
+from unshackle.core.api.handlers import cast_dl_params, validate_download_parameters
+from unshackle.core.config import Config, config
+from unshackle.core.titles import Episode
+from unshackle.core.tracks import Subtitle, Tracks, Video
+
+
+class SubtitleService(FakeService):
+    """en has plain and SDH, es plain and CC, de only SDH, fr only plain, plus a forced en."""
+
+    def get_tracks(self, title: Episode) -> Tracks:
+        tracks = super().get_tracks(title)
+        tracks.subtitles = []
+        for id_, lang, flags in (
+            ("en", "en", {}),
+            ("en-sdh", "en", {"sdh": True}),
+            ("es", "es", {}),
+            ("es-cc", "es", {"cc": True}),
+            ("de-sdh", "de", {"sdh": True}),
+            ("fr", "fr", {}),
+            ("en-forced", "en", {"forced": True}),
+        ):
+            tracks.add(Subtitle(id_=id_, url=f"https://x/{id_}", language=lang, codec=Subtitle.Codec.WebVTT, **flags))
+        return tracks
+
+
+def kept_subs(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, **flags: Any) -> set[str]:
+    ids = run(monkeypatch, caplog, {1: {}}, service=SubtitleService({1: {}}), forced_subs=True, **flags)
+    return set(ids["subs"])
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        # strip_sdh adds a plain copy of de, which has no plain track of its own
+        (None, {"en", "en-sdh", "es", "es-cc", "de-sdh", "de-sdh_stripped", "fr", "en-forced"}),
+        ("in_addition", {"en", "en-sdh", "es", "es-cc", "de-sdh", "de-sdh_stripped", "fr", "en-forced"}),
+        # off makes no stripped copy, so de, which has only SDH, goes
+        ("off", {"en", "es", "fr", "en-forced"}),
+        ("instead", {"en-sdh", "es-cc", "de-sdh", "fr", "en-forced"}),
+    ],
+)
+def test_sdh_mode_picks_the_subtitle_variant(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mode: Any, expected: set[str]
+) -> None:
+    monkeypatch.setattr(config, "subtitle", {})
+    assert kept_subs(monkeypatch, caplog, sdh_mode=mode) == expected
+
+
+def test_without_strip_sdh_off_drops_a_language_that_has_only_sdh(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(config, "subtitle", {"strip_sdh": False})
+    assert kept_subs(monkeypatch, caplog, sdh_mode="off") == {"en", "es", "fr", "en-forced"}
+
+
+def test_off_with_strip_sdh_and_no_mux_keeps_no_sdh_cues(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(config, "subtitle", {"strip_sdh": True})
+    kept = kept_subs(monkeypatch, caplog, sdh_mode="off", no_mux=True)
+    assert kept == {"en", "es", "fr", "en-forced"}
+
+
+class RegionalService(FakeService):
+    """Each id is the track: a plain or flagged subtitle with that language."""
+
+    def __init__(self, subs: tuple[tuple[str, str, dict[str, bool]], ...]) -> None:
+        super().__init__({1: {}})
+        self.subs = subs
+
+    def get_tracks(self, title: Episode) -> Tracks:
+        tracks = super().get_tracks(title)
+        tracks.subtitles = [
+            Subtitle(id_=id_, url=f"https://x/{id_}", language=lang, codec=Subtitle.Codec.WebVTT, **flags)
+            for id_, lang, flags in self.subs
+        ]
+        return tracks
+
+
+def test_off_falls_back_to_a_plain_variant_when_the_asked_one_is_cc(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(config, "subtitle", {})
+    service = RegionalService((("en-cc", "en", {"cc": True}), ("en-gb", "en-GB", {})))
+    ids = run(monkeypatch, caplog, {1: {}}, service=service, s_lang=["en"], sdh_mode="off")
+    assert ids["subs"] == ["en-gb"]
+
+
+def test_instead_replaces_the_plain_variant_the_sdh_track_pairs_with(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(config, "subtitle", {})
+    service = RegionalService((("en-us", "en-US", {}), ("en-sdh", "en", {"sdh": True}), ("en-gb", "en-GB", {})))
+    ids = run(monkeypatch, caplog, {1: {}}, service=service, sdh_mode="instead")
+    assert set(ids["subs"]) == {"en-sdh", "en-gb"}
+
+
+def test_yaml_reads_a_bare_off_as_the_off_mode(tmp_path: Path) -> None:
+    path = tmp_path / "unshackle.yaml"
+    path.write_text("subtitle:\n  sdh_mode: off\nserve:\n  sdh_mode: off\n", encoding="utf8")
+    loaded = Config.from_yaml(path)
+    assert loaded.subtitle["sdh_mode"] == "off"
+    assert loaded.serve["sdh_mode"] == "off"
+    assert cast_dl_params(dl.cli, {"sdh_mode": loaded.serve["sdh_mode"]})["sdh_mode"] == "off"
+    path.write_text("subtitle:\n  sdh_mode: on\n", encoding="utf8")
+    assert Config.from_yaml(path).subtitle["sdh_mode"] is True
+
+
+def test_a_true_config_mode_stops_the_run(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(config, "subtitle", {"sdh_mode": True})
+    assert run(monkeypatch, caplog, {1: {}}, service=SubtitleService({1: {}}), sdh_mode=None) == 1
+
+
+def test_the_config_mode_applies_when_the_flag_is_unset(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(config, "subtitle", {"sdh_mode": "instead"})
+    assert kept_subs(monkeypatch, caplog, sdh_mode=None) == {"en-sdh", "es-cc", "de-sdh", "fr", "en-forced"}
+    assert kept_subs(monkeypatch, caplog, sdh_mode="in_addition") >= {"en", "en-sdh"}
+
+
+def test_an_unknown_config_mode_stops_the_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(config, "subtitle", {"sdh_mode": "sometimes"})
+    assert run(monkeypatch, caplog, {1: {}}, service=SubtitleService({1: {}}), sdh_mode=None) == 1
+    assert "subtitle.sdh_mode" in caplog.text
+
+
+def test_the_api_casts_and_rejects_sdh_mode() -> None:
+    assert cast_dl_params(dl.cli, {"sdh_mode": "off"})["sdh_mode"] == "off"
+    assert cast_dl_params(dl.cli, {})["sdh_mode"] is None
+    with pytest.raises(click.BadParameter, match="Invalid sdh_mode"):
+        cast_dl_params(dl.cli, {"sdh_mode": "sometimes"})
+    with pytest.raises(click.BadParameter, match="Invalid sdh_mode"):
+        cast_dl_params(dl.cli, {"sdh_mode": False})
+    assert "Invalid sdh_mode" in (validate_download_parameters({"sdh_mode": "sometimes"}) or "")
+
+
+class CaptionService(FakeService):
+    """A plain es and an en subtitle, and a video whose manifest declares an es Closed Caption."""
+
+    def get_tracks(self, title: Episode) -> Tracks:
+        tracks = super().get_tracks(title)
+        tracks.videos[0].closed_captions = [{"language": "es"}]
+        tracks.subtitles = [
+            Subtitle(id_=lang, url=f"https://x/{lang}", language=lang, codec=Subtitle.Codec.WebVTT)
+            for lang in ("en", "es")
+        ]
+        return tracks
+
+
+@pytest.mark.parametrize(
+    ("mode", "extracted", "expected"),
+    [
+        ("in_addition", True, {"en", "es", "cc"}),
+        ("instead", True, {"en", "cc"}),
+        ("off", False, {"en", "es"}),
+    ],
+)
+def test_sdh_mode_governs_closed_caption_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+    extracted: bool,
+    expected: set[str],
+) -> None:
+    calls: list[str] = []
+
+    def ccextractor(self: Video, track_id: str, **_: Any) -> Subtitle:
+        calls.append(track_id)
+        return Subtitle(id_="cc", url="https://x/cc", language="es", codec=Subtitle.Codec.SubRip)
+
+    def after_captions(title: Episode, *_: Any) -> None:
+        raise Selected(title.tracks)
+
+    monkeypatch.setattr(config, "subtitle", {})
+    monkeypatch.setattr(Video, "ccextractor", ccextractor)
+    monkeypatch.setattr("unshackle.commands.dl.remux_music_tracks", after_captions)
+    ids = run(monkeypatch, caplog, {1: {}}, service=CaptionService({1: {}}), to_end=True, sdh_mode=mode)
+    assert bool(calls) is extracted
+    assert set(ids["subs"]) == expected
+
+
+def test_instead_keeps_the_sidecars_in_step_with_an_extracted_caption(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    sidecars: list[str] = []
+
+    class OnDisk(CaptionService):
+        def get_tracks(self, title: Episode) -> Tracks:
+            tracks = super().get_tracks(title)
+            for sub in tracks.subtitles:
+                sub.path = tmp_path / f"{sub.id}.vtt"
+                sub.path.write_text("WEBVTT\n", encoding="utf8")
+            return tracks
+
+    def ccextractor(self: Video, track_id: str, **_: Any) -> Subtitle:
+        cc = Subtitle(id_="cc", url="https://x/cc", language="es", codec=Subtitle.Codec.SubRip)
+        cc.path = tmp_path / "cc.srt"
+        cc.path.write_text("", encoding="utf8")
+        return cc
+
+    def after_captions(title: Episode, *_: Any) -> None:
+        # save_sidecars reads title.tracks.subtitles after muxing, so on-disk tracks here define the sidecars
+        sidecars.extend(s.id for s in title.tracks.subtitles if s.path and s.path.exists())
+        raise Selected(title.tracks)
+
+    monkeypatch.setattr(config, "subtitle", {"output_mode": "both"})
+    monkeypatch.setattr(Video, "ccextractor", ccextractor)
+    monkeypatch.setattr("unshackle.commands.dl.remux_music_tracks", after_captions)
+    ids = run(monkeypatch, caplog, {1: {}}, service=OnDisk({1: {}}), to_end=True, sdh_mode="instead")
+    assert set(ids["subs"]) == {"en", "cc"}
+    assert set(sidecars) == {"en", "cc"}
+    assert not (tmp_path / "es.vtt").exists()

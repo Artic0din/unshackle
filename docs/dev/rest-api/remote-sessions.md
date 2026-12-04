@@ -156,7 +156,9 @@ hood the client walks a remote session through its lifecycle.
       proxy that relays to the client's own connection. See
       [Send the server's requests through your machine](../../guide/proxies-and-vpn.md#send-the-servers-requests-through-your-machine).
     - Track-selection hints (`range_`, `vcodec`, `quality`, `best_available`,
-      `generate_dv`) so the server fetches the right manifests
+      `generate_dv`, `range_fallback`) so the server fetches the right manifests.
+      `range_fallback` is `true` when `range_` comes from a range priority list,
+      so the server skips a listed range the title lacks
     - Your language and audio codec selection (`-l`, `-vl`, `-al`, `-a`, `-fs`)
       in a `dl_params` object. Some services fetch one manifest
       for each audio language, and pick the languages from these values
@@ -470,15 +472,20 @@ The server mounts all these routes, even in `--remote-only` mode. Paths use the
 
 ### Create: request and response
 
-`POST /api/session/create` requires `service` and `title_id`. It also accepts
-`credentials`, `cookies` (base64 of zlib-compressed Netscape cookie file), `proxy`,
-`no_proxy`, `profile`, `cache` (a map of `filename → base64(zlib(bytes))`),
-`client_region`, `server_cdm` (`false` when the user picked the local CDM), `cdm_type`, `cdm_security_level`, `cdm_relay` (`true` when the client
-answers CDM calls), `cdm_system_id` and `cdm_device_type` (Widevine only), `service_config`
-(the identity config keys the service lists in `client_config`), `client` (a freeform identity
-object the dashboard shows as sent), and the track-selection hints `range_`, `vcodec`,
-`quality`, `best_available`, `generate_dv`, plus arbitrary service CLI options
-(`additionalProperties: true`).
+`POST /api/session/create` requires a service and normally a nonblank `title_id`.
+Send `{"service": "EXAMPLE", "auth_only": true}` to start a provider login without selecting a title.
+A provider CLI that accepts a title receives `AUTH_ONLY_TITLE = ""`.
+A CLI without a title parameter receives no title argument.
+The titles and tracks endpoints return HTTP 400 for these sessions.
+
+A configured server account retains its existing grant and cache rules.
+For a service without a configured server account, a full-mode auth-only login uses the server profile's credentials, cookies and persistent service cache.
+This requires permission to use the server's accounts.
+The server ignores uploaded cache entries for these logins and keeps the cache on session deletion.
+In `remote_only` mode a client-managed login uses the client's material and a temporary session cache.
+Deleting the session returns the authenticated client's cache and removes the temporary directory.
+
+The request also accepts `credentials`, `cookies` (base64 of zlib-compressed Netscape cookie file), `proxy`, `no_proxy`, `profile`, `cache` (a map of `filename → base64(zlib(bytes))`), `client_region`, `server_cdm` (`false` when the user picked the local CDM), `cdm_type`, `cdm_security_level`, `cdm_relay` (`true` when the client answers CDM calls), `cdm_system_id` and `cdm_device_type` (Widevine only), `service_config` (the identity config keys the service lists in `client_config`), `client` (a freeform identity object the dashboard shows as sent), `language` and `country` (as on [`/api/search`](endpoints.md#post-apisearch); an invalid one is `400 INVALID_PARAMETERS`), and the track-selection hints `range_`, `vcodec`, `quality`, `best_available`, `generate_dv`, `range_fallback`, plus arbitrary service CLI options (`additionalProperties: true`).
 
 `dl_params` holds the `dl` track selection: `lang`, `v_lang`, `a_lang` and `s_lang`
 (arrays of language strings), `acodec` (an array of audio codec names, such as
@@ -544,9 +551,13 @@ layer.
   poll counts against its API rate limit (`serve.tiers`). A client with a local CDM already polls
   every 0.5 seconds to relay CDM calls, so the approval adds no request. A client without one polls
   every 15 seconds, so it costs at most 240 requests an hour, and a request that ends within 15
-  seconds costs none. The notice can appear up to 15 seconds after the wait begins.
+  seconds costs none. The approval can appear up to 15 seconds after the wait begins.
 - `AUTH_INPUT_TIMEOUT = 600.0` seconds. This is also the TTL granted to
   `AUTHENTICATING` / `PENDING_INPUT` sessions in the store.
+
+An `approval` contains a required `message` and may include an HTTPS `url`, a user-facing `code`, and a UTC `expires_at` timestamp.
+The server clears the approval on completion, timeout, cancellation or failure.
+Approval fields stay out of durable logs, job history and dashboard summaries.
 
 `GET /api/session/{id}/prompt` returns one of:
 

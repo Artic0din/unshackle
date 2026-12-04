@@ -91,10 +91,10 @@ These are abstract. A service will not load unless it defines all three:
   `get_clearkey_license` (returns `None` by default). See [DRM hooks](#drm-hooks) below.
 - **`request_input(prompt)`**: prompts the user. It goes through the remote-dl input
   bridge, the REST download job relay, or the rich console.
-- **`wait_for_approval(message, check, timeout, interval=3.0)`**: shows a message, then
-  calls `check` until it returns a value. Use it for a login that the user approves on
-  another device, such as a pair code. A remote-dl session shows the message as a log
-  line, and a REST download job shows it as the job's `notice`.
+- **`wait_for_approval(message, check, timeout, interval=3.0)`** shows a device approval and calls `check` until it returns a value.
+  Pass pairing details with the optional `url`, `code`, and `expires_at` keyword arguments.
+  Remote session prompts and REST download jobs expose the details through `approval` while the wait is active.
+  The approval contents stay out of logs.
 - **Event callbacks**: `on_segment_downloaded`, `on_track_downloaded`,
   `on_track_decrypted`, `on_track_repacked`, `on_track_multiplex` let a service react to
   pipeline events.
@@ -370,6 +370,12 @@ A typical `get_tracks` therefore looks like fetching the manifest text with
 - **DASH** enumerates tracks from only the *first* content period, but downloads segments
   from *all* content periods matching the representation. The parser reads `SegmentTemplate`,
   `SegmentList`, and `SegmentBase` addressing, and `$Number%0Nd$` padding.
+  When a period's fragment timeline starts again near 0, as in a stitched ad stream that
+  packages each part of the title on its own, the merge moves that period to follow the
+  periods it keeps before it. A timeline that continues is not changed, so the gaps of filtered ad
+  periods stay in it. Plain WebVTT periods and HLS subtitles across `EXT-X-DISCONTINUITY` blocks
+  get the same treatment: fVTT through its tfdt, and WebVTT through its cue times, which move to
+  the block's playlist start when that puts more cues inside the block.
 - **HLS** re-fetches the media playlist at download time, recovers `SUPPLEMENTAL-CODECS`
   from raw text (python-m3u8 drops it) to detect Dolby Vision composite streams, and uses
   the media-sequence-number IV for AES-128 keys that have no explicit IV.

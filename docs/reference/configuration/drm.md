@@ -213,6 +213,25 @@ retry needs shaka-packager installed.
       EXAMPLE1: mp4decrypt
     ```
 
+### `decryption.concurrency`
+
+- **Type:** positive `int` &nbsp;·&nbsp; **Default:** unset (no limit)
+
+The most mp4decrypt, shaka-packager and MonaLisa decryptions that run at the same time.
+The limit covers whole-file and per-segment decryption, and it is shared by every unshackle
+process that uses the same temp directory, so concurrent `serve` jobs count against one limit.
+It also caps the threads of [`decrypt_segments`](#decrypt_segments).
+Set it under the dict form of `decryption`.
+unshackle exits with an error when the value is not a positive whole number,
+and a `serve` config reload with such a value keeps the running config.
+When a reload changes the limit, jobs started before and after it together stay within the lower limit.
+
+```yaml
+decryption:
+  default: mp4decrypt
+  concurrency: 2
+```
+
 ## `decrypt_segments`
 
 - **Type:** `bool` &nbsp;·&nbsp; **Default:** `false`

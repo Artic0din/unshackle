@@ -17,7 +17,7 @@ Start the server with [`unshackle serve`](../../guide/cli-reference.md). By defa
 - **CORS.** Every response carries permissive CORS headers, and the server answers `OPTIONS` preflight requests automatically.
 - **Compression.** JSON responses of 256 bytes or more are gzip-compressed when the client sends `Accept-Encoding: gzip`. A [slow response](#slow-responses) is not compressed.
 - **Service allowlist.** The effective allowlist for your API key filters the service-facing endpoints (the intersection of the global `serve.services` list and your per-key list). The server treats services you cannot use as unknown.
-- **Remote services.** A full-mode server can run a service through one of its own `remote_services` servers (see [Remote sessions](remote-sessions.md)). `GET /api/config` lists their names in `remote_services`, and `GET /api/services?remote=<name>` lists that server's services, each with `remote` set to the name. Add `"remote": "<name>"` to `POST /api/search`, `/api/list-titles`, `/api/list-tracks` or `/api/download`, and the server opens a remote session with its own key for that server: the remote logs in and resolves titles, tracks and licences, and a download still runs, decrypts and muxes here. The tag may be any case or an alias, and your allowlist applies to it. An unknown name is `400 INVALID_PARAMETERS`, a server that does not answer is `SERVICE_UNAVAILABLE`, and a tag it does not offer is `INVALID_SERVICE`. List calls from the same API key for the same title, profile, proxy, client region and service options share one remote session, which closes after 120 seconds unused. An optional `client_name` names your client on the remote server's dashboard as `serve (<client_name>)`. A relayed search opens no remote session. The server sends its own credentials, cookies and cache for the `profile` with the search. A service that searches with no login gets none of them. A `--remote-only` server does not relay. A remote login that waits on you (a pair code or URL to approve on another device) cannot answer through a list call, so poll `GET /api/remote/logins` alongside it: each entry carries the login's `notice`, and its `prompt` when it asks a question (an OTP), which you answer with `POST /api/remote/logins/{id}/input` and `{"response": "..."}`. A remote download job shows the same text as its own `notice`, and asks a question (an OTP) through `input_prompt` as a local job does.
+- **Remote services.** A full-mode server can run a service through one of its own `remote_services` servers (see [Remote sessions](remote-sessions.md)). `GET /api/config` lists their names in `remote_services`, and `GET /api/services?remote=<name>` lists that server's services, each with `remote` set to the name. Add `"remote": "<name>"` to `POST /api/search`, `/api/list-titles`, `/api/list-tracks` or `/api/download`, and the server opens a remote session with its own key for that server: the remote logs in and resolves titles, tracks and licences, and a download still runs, decrypts and muxes here. The tag may be any case or an alias, and your allowlist applies to it. An unknown name is `400 INVALID_PARAMETERS`, a server that does not answer is `SERVICE_UNAVAILABLE`, and a tag it does not offer is `INVALID_SERVICE`. List calls from the same API key for the same title, profile, proxy, client region and service options share one remote session, which closes after 120 seconds unused. An optional `client_name` names your client on the remote server's dashboard as `serve (<client_name>)`. A relayed search opens no remote session. The server sends its own credentials, cookies and cache for the `profile` with the search. A service that searches with no login gets none of them. A `--remote-only` server does not relay. A remote login that waits on you (a pair code or URL to approve on another device) cannot answer through a list call, so poll `GET /api/remote/logins` alongside it: each entry carries the login's transient `approval` object, if present, and its `prompt` when it asks a question (an OTP), which you answer with `POST /api/remote/logins/{id}/input` and `{"response": "..."}`. A remote download job exposes the same device approval in its own `approval` field, and asks a question (an OTP) through `input_prompt` as a local job does.
 
 !!! warning "Error responses have two shapes"
     Structured application errors (raised inside a handler) return `{"status": "error", "error_code": "...", "message": "...", "timestamp": "..."}`. The authentication middleware, however, returns a **different** shape: `{"status": 401, "message": "..."}` with an integer `status` and no `error_code`. The same middleware answers `429` in that shape when an API key goes over its rate limit. Clients must accept both shapes. The [Error responses](#error-responses) section at the bottom of this page gives the full error model.
@@ -153,6 +153,7 @@ For a service with `anonymous_search`, the server does not log in and ignores `c
 | `profile` | string | no | `null` | Credential/cookie profile to use. |
 | `proxy` | string | no | `null` | Full proxy URI on a public host, a Control D resolver as `controld://<resolver>@dns.controld.com`, or a country code when the API key has `server_proxy`. |
 | `no_proxy` | boolean | no | `false` | Force-disable all proxy use. |
+| `language` / `country` | string | no | `null` | Language tag (`en-GB`) and two-letter country code (`GB`) for the service. Each overrides `services.<TAG>.default_language` / `default_country`. |
 | `credentials`, `cookies`, `cache` | - | no | `null` | Your own login material, on a `--remote-only` server only. See [Client cache on a remote-only server](#client-cache-on-a-remote-only-server). |
 
 === "Request"
@@ -174,17 +175,23 @@ For a service with `anonymous_search`, the server does not log in and ignores `c
           "title": "Planet Earth",
           "description": "A nature documentary series.",
           "label": "Available",
-          "url": "https://example.com/title/12345"
+          "url": "https://example.com/title/12345",
+          "image": "https://example.com/poster.jpg"
         }
       ],
       "count": 1
     }
     ```
 
+Each result carries `id`, `title`, `description`, `label`, and `url`.
+When the service sets `image` on a `SearchResult`, the result also includes `image` (a poster or artwork URL); results without `image` omit the key.
+Results can include an `entitlement` string describing plan availability and a `channel` string naming the partner channel.
+The response omits each field when the service leaves it unset.
+
 | Status | Error code | Meaning |
 | --- | --- | --- |
 | `200` | - | Search completed. |
-| `400` | `INVALID_PARAMETERS` | Missing `query`. |
+| `400` | `INVALID_PARAMETERS` | Missing `query`, or an invalid `language` or `country`. |
 | `400` | `INVALID_SERVICE` | Unknown or disallowed service. |
 | `400` | `INVALID_PROXY` | Proxy could not be resolved. |
 | `422` | `SERVICE_ERROR` | Service failed to initialise, or does not support search. |
@@ -203,6 +210,7 @@ Get the list of titles behind a title ID, for example episodes or a movie, witho
 | `proxy` | string | no | Full proxy URI on a public host, a Control D resolver as `controld://<resolver>@dns.controld.com`, or a country code when the API key has `server_proxy`. |
 | `no_proxy` | boolean | no | Force-disable proxy. |
 | `cdm_type` | string | no | Preferred CDM type. |
+| `language` / `country` | string | no | As on `search`. An invalid value is `400 INVALID_PARAMETERS`. |
 | `credentials`, `cookies`, `cache` | - | no | Your own login material, on a `--remote-only` server only. See [Client cache on a remote-only server](#client-cache-on-a-remote-only-server). |
 
 You can also pass a service's own CLI options, in a nested `service_params` object or as
@@ -283,11 +291,13 @@ These keys are sent only when the title carries them, so a title without them se
 
 | Key | Type | On | Meaning |
 | --- | --- | --- | --- |
+| `availability` | object | all | Optional account-scoped metadata: `paid` is a boolean describing the catalogue offer; `access` is `"granted"`, `"denied"`, or `"unknown"`. Both fields are optional; missing or unknown access is not denial. Only these allowlisted fields are forwarded, including through remote services. |
 | `part` | integer | episode | Part index of a [split episode](../creating-a-service.md#split-episodes), counting from 1. |
 | `air_date` | string | episode | ISO air date of [daily and date-based content](../../guide/downloading.md#daily-and-date-based-content). unshackle names the episode by date instead of `SxxExx`. |
 | `absolute` | integer | episode | Absolute episode number across all seasons. |
 | `daily` | boolean | episode | The episode is daily/date-based. Set from the title, or from the service's `DAILY` class attribute. |
 | `sport` | boolean | episode | The episode is a sports event, so it uses the `sports` output template when one is set. Sent only when true. |
+| `series_cover_url` | string | episode | Optional series-level poster or artwork URL read from `title.data["series_cover_url"]`, forwarded through remote services. |
 | `anime` | boolean | episode, movie | The title is anime, so metadata lookups prefer AniList. Set from the title, or from the service's `ANIME` class attribute. |
 
 !!! info "`part` on a split episode"
@@ -322,7 +332,7 @@ Show the video, audio, and subtitle tracks for a title. For series, you can scop
 | `season` | int/string | no | Season number (combined with `episode`). |
 | `episode` | int/string | no | Episode number (combined with `season`). |
 | `part` | int/string | no | Part index of a split episode (combined with `season` and `episode`). |
-| `profile`, `proxy`, `no_proxy`, `cdm_type` | - | no | As on `list-titles`. |
+| `profile`, `proxy`, `no_proxy`, `cdm_type`, `language`, `country` | - | no | As on `list-titles`. |
 | `credentials`, `cookies`, `cache` | - | no | As on `list-titles`. |
 | `dl_params` | object | no | The `dl` track selection that the service reads from `ctx.parent.params`: `lang`, `v_lang`, `a_lang`, `s_lang`, `acodec`, `forced_subs` and `exact_lang`, as on [`POST /api/session/create`](#post-apisessioncreate). Some services select the manifests they fetch from these values. |
 
@@ -450,6 +460,7 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
 | `wanted` | string / string[] | `[]` | Episode/season selectors, as a list or as one comma-separated string. Accepts the part form, `"S01E01.2"`, and the air-date form, `"2026-08-11"` or `"2026-08-01:2026-08-31"`. For a music release, a selector is a track number, `"1-5"` or `"1,3,7"`, or `"{disc}x{track}"` such as `"2x3"`. |
 | `latest_episode` | boolean | `false` | Only the newest episode. |
 | `latest_episodes` | integer | `null` | Only the N newest episodes. A positive integer. When set, it overrides `latest_episode`. |
+| `language` / `country` | string | `null` | As on `search`. Without `lang`, `a_lang` or `s_lang`, the language also selects the tracks, as `lang` would. |
 | `lang` / `v_lang` / `a_lang` / `s_lang` | string[] | `["orig"]` / `[]` / `[]` / `["all"]` | Language filters. A missing `s_lang` language gives a warning and the job continues. |
 | `require_audio` | string[] | `[]` | Audio languages that must exist. The job fails if one is missing, even with `best_available`, or skips the title with `skip_missing`. |
 | `require_video` | string[] | `[]` | Video languages that must exist. The job fails if one is missing, even with `best_available`, or skips the title with `skip_missing`. |
@@ -461,6 +472,8 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
 | `exact_lang` | boolean | `false` | A language tag without a region never falls back to another variant. A tag with a region is always exact. |
 | `sub_format` | string | `null` | Output subtitle format. |
 | `sub_font` | string | `null` | Font for subtitles converted to ASS; implies `sub_format` ASS. With another `sub_format` the request returns `400`. |
+| `subtitle_track_name_template` | string | `null` | Template for muxed subtitle track names, as `--sub-track-name-template`. `""` turns off `subtitle.track_name_template`. A non-string or invalid template returns `400`. |
+| `subtitle_file_name_template` | string | `null` | Template for sidecar and no-mux subtitle file names, as `--sub-file-name-template`. `""` turns off `subtitle.file_name_template`. A non-string or invalid template returns `400`. |
 | `video_only` / `audio_only` / `subs_only` / `chapters_only` | boolean | `false` | Track-type restriction (at most one). |
 | `no_subs` / `no_audio` / `no_chapters` / `no_video` / `no_attachments` | boolean | `false` | Skip a track type. |
 | `skip_subtitle_errors` | boolean | `false` | Skip a subtitle that fails to download and keep the other tracks. |
@@ -474,6 +487,8 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
 | `cdm_only` | boolean | `null` | Force CDM-only (`true`) or vault-only (`false`) key retrieval. |
 | `proxy` / `no_proxy` / `no_proxy_download` / `proxy_download` | string / bool / bool / string | `null` / `false` / `false` / `null` | Proxy controls. `proxy` and `proxy_download` must be full proxy URIs on a public host unless the API key has `server_proxy`. A Control D resolver, `controld://<resolver>@dns.controld.com`, counts as a full proxy URI: the server runs a forwarder for it. |
 | `no_folder` / `no_source` / `no_mux` | boolean | `false` | Output/mux controls. |
+| `existing_file_policy` | string | `null` | `replace`, `skip` or `keep_both` when an output file already exists. `null` uses the server's config `existing_file_policy`. |
+| `output_template` | string | `null` | Optional filename template for this job. It uses variables supported by the resolved title kind. Omitted or `null` uses the configured filename template. |
 | `sample` | boolean/string | `null` | Download a short sample and write it with a `SAMPLE` tag on the filename in a `Sample` folder inside the output folder. `true` is 60 seconds from 2 minutes in; `"0-60"` is a window in seconds. |
 | `include_sample` | boolean | `false` | Download the full title, then also cut a 60 second sample from each muxed file into a `Sample` folder next to it. |
 | `workers` | int | `null` | Threads per track. |
@@ -588,7 +603,8 @@ Show download jobs, with optional filtering and sorting.
           "skipped_subtitles": [],
           "skipped_titles": [],
           "input_prompt": null,
-          "notice": null
+          "notice": null,
+          "approval": null
         }
       ]
     }
@@ -753,9 +769,9 @@ example an OTP code, a PIN, or a device-code confirmation. The job then shows th
 `input_prompt` field and in its `progress` events. Show the prompt to the user and send the
 answer here.
 
-A job that waits for an approval on another device, such as a pair code login, shows the
-message in its `notice` field instead. A notice needs no answer: show it to the user and keep
-polling.
+A job waiting for approval on another device provides an `approval` object in the job response.
+Show its `message` and any `url`, `code`, or `expires_at` to the user, then keep polling the job.
+Send an input response only for an `input_prompt`.
 
 === "Request"
 
@@ -783,6 +799,19 @@ polling.
 ---
 
 ## Server management
+
+### CDM devices
+
+| Endpoint | Access | Response |
+| --- | --- | --- |
+| `GET /api/cdm/devices` | `server_cdm` and the key's `devices` and `playready_devices` allowlists | Device descriptions, including public certificate fields and whether a device file is unreadable. |
+| `POST /api/cdm/devices/test` | `server_cdm` and the same per-kind allowlist | A vendor test verdict for the supplied `kind` (`widevine` or `playready`) and `name`. |
+| `POST /api/cdm/devices/reprovision` | `admin` and the PlayReady allowlist for named keys | The updated PlayReady device description and the backup filename for the supplied `name`. |
+
+Device names exclude the file extension.
+The server's unlisted admin key has access to all devices.
+Reprovisioning requires a provisioned PlayReady device with a group key and retains the original file as a `.bak` backup.
+The API does not return private key material.
 
 Endpoints for profiles, effective configuration, download history, environment checks, and maintenance actions.
 
@@ -976,7 +1005,21 @@ the newlines must go out at once.
 
 ### `POST /api/session/create`
 
-Make a remote session for a service and title. Authentication runs asynchronously in the background. This call returns immediately with `status: "authenticating"`, and you then poll the prompt endpoint. The body accepts `service` and `title_id` (both required). It also accepts a broad set of optional keys, because the body allows `additionalProperties`. These are `credentials` (`{username, password, extra?}`), `cookies` (base64 of zlib-compressed Netscape cookie file), `proxy`, `no_proxy`, `profile`, `cache` (map of forwarded cache files, keyed by the file path relative to the service cache directory with `/` separators and no `.json` suffix, so a nested key such as `session_web/<sha1>` lands in a subdirectory), `client_region`, `proxy_region`, `cdm_type`, `range_`, `vcodec`, `quality`, `best_available`, `dl_params`, `client`, and any service CLI options. `proxy_region` is the country code the client resolved `proxy` from; the server matches it against its own accounts. `client` is a freeform object the dashboard shows as sent (the CLI puts `version`, `code_hash`, `platform` and a redacted `argv` in it); the server ignores it above 4096 bytes of JSON.
+Supply `service` and a nonblank `title_id` to create a title-bound session.
+For login alone, send `auth_only` as the boolean `true` and omit `title_id`.
+The response and session info include `auth_only` only when true.
+The server starts authentication in the background and returns immediately with `status: "authenticating"`.
+Poll the prompt endpoint until authentication completes.
+Its transient `approval` contains `message` and optional `url`, `code` and `expires_at`.
+The server clears the approval when the wait ends and excludes it from history.
+See [remote sessions](remote-sessions.md) for the provider CLI contract and cache ownership.
+
+The request allows `additionalProperties`.
+Optional fields include `credentials` (`{username, password, extra?}`), `cookies` (base64 of zlib-compressed Netscape cookie file), `proxy`, `no_proxy`, `profile`, `cache` (map of forwarded cache files, keyed by the file path relative to the service cache directory with `/` separators and no `.json` suffix, so a nested key such as `session_web/<sha1>` lands in a subdirectory), `client_region`, `proxy_region`, `cdm_type`, `range_`, `vcodec`, `quality`, `best_available`, `dl_params`, `client`, and any service CLI options.
+`proxy_region` is the country code the client resolved `proxy` from.
+The server matches that country code against its own accounts.
+`client` is a freeform object the dashboard shows as sent (the CLI puts `version`, `code_hash`, `platform` and a redacted `argv` in it).
+The server ignores `client` above 4096 bytes of JSON.
 
 `dl_params` is an object with the `dl` track selection: `lang`, `v_lang`, `a_lang` and `s_lang` (arrays of language strings), `acodec` (an array of audio codec names or `dl -a` aliases such as `ddp`), and `forced_subs` and `exact_lang` (booleans). The service reads these values from `ctx.parent.params`. The server uses the `dl` default for each absent or malformed value, and drops an unknown codec name.
 
@@ -995,13 +1038,21 @@ The `proxy` value must be a full proxy URI, unless the operator gives your API k
     }
     ```
 
-`server_account` is `true` when the server authenticated with one of its own accounts (`serve.server_accounts`). Otherwise the server uses only what the client sent, and never falls back to its own credentials. When the login succeeds and the remote session does not use a server account, the login belongs to the client, and the client gets cookies, auth headers, and the remote session cache back. A remote session on the server's device is the exception: the client gets its cookies back, but no auth headers and no cache. For a server-account remote session the tracks and segments responses carry no cookies and no auth headers. The server also drops secret-looking keys from track data, and the cache stays on the server. A server-account service also refuses a client proxy URI, because the server's login would pass through it.
+`server_account` is `true` when the server authenticated with one of its own accounts (`serve.server_accounts`).
+A full-mode auth-only login can also use the local service profile and retain its cache on the server.
+Other sessions use only the login material the client sent.
+When a client-managed login succeeds, the login belongs to the client, and the client gets cookies, auth headers, and the remote session cache back.
+When the session uses the server's device, the client receives only its cookies.
+For a server-account remote session the tracks and segments responses carry no cookies and no auth headers.
+The server also drops secret-looking keys from track data, and the cache stays on the server.
+A server-account service also refuses a client proxy URI, because the server's login would pass through it.
 
 | Status | Error code | Meaning |
 | --- | --- | --- |
 | `200` | - | Session created; authentication in progress. |
-| `400` | `INVALID_INPUT` | Missing `service` or `title_id`. |
+| `400` | `INVALID_INPUT` | Missing service or invalid combination of `auth_only` and `title_id`. |
 | `400` | `INVALID_SERVICE` | Unknown or disallowed service. |
+| `403` | `FORBIDDEN` | The local login requires server account access, or a server login received a client proxy URI. |
 
 ### `GET /api/session/{session_id}/prompt`
 
@@ -1091,6 +1142,7 @@ A slow answer arrives as a [slow response](#slow-responses).
     }
     ```
 
+Auth-only sessions return `400 INVALID_INPUT`.
 Requires an authenticated remote session. Otherwise it returns `404 SESSION_NOT_FOUND`.
 
 ### `POST /api/session/{session_id}/tracks`
@@ -1121,7 +1173,7 @@ Get tracks and chapters for a specific title within the remote session. Body: `{
 | Status | Error code | Meaning |
 | --- | --- | --- |
 | `200` | - | Tracks returned. |
-| `400` | `INVALID_INPUT` | Missing or unknown `title_id`. |
+| `400` | `INVALID_INPUT` | Missing or unknown `title_id`, or an auth-only session. |
 | `404` | `SESSION_NOT_FOUND` | No such session. |
 
 ### `POST /api/session/{session_id}/segments`
@@ -1269,7 +1321,9 @@ Return remote session metadata and validity.
 
 ### `DELETE /api/session/{session_id}`
 
-Tear down a remote session. The server cancels its input bridge, harvests any updated cache files, and deletes the remote session and its cache directory.
+The server cancels the input bridge and closes the session.
+It returns updated client cache files and removes the temporary session cache.
+It keeps the persistent cache for server logins.
 
 === "Response `200`"
 

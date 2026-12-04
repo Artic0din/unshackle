@@ -25,9 +25,11 @@ from unshackle.core.console import GradientPulseBarColumn, console
 from unshackle.core.constants import AnyTrack, TrackT
 from unshackle.core.drm.verify import children, has_second_view, read_top_level_box
 from unshackle.core.events import events
+from unshackle.core.temp import processing_slot
 from unshackle.core.tracks.attachment import Attachment
 from unshackle.core.tracks.audio import Audio
 from unshackle.core.tracks.chapters import Chapter, Chapters
+from unshackle.core.tracks.priority import audio_format_rank, channel_rank, prefer_videos, range_formats
 from unshackle.core.tracks.subtitle import Subtitle
 from unshackle.core.tracks.track import (
     Track,
@@ -106,24 +108,31 @@ def select_videos(
     requests: Optional[list[str]],
     exact: bool,
     worst: bool,
+    range_priority: Sequence[str] = (),
+    codec_priority: Optional[Sequence[str]] = None,
 ) -> list[Video]:
     """One ``pick_video`` pick for each quality, range, codec and language group of the pool, without repeats.
 
     An empty quality, range or codec list puts no limit on that field. The groups come from ``video_language_groups``.
+    Each group's candidates go through ``prefer_videos`` with the priority lists first.
     """
     selected: list[Video] = []
     for res, range_, codec, group in product(
         qualities or (None,), ranges or (None,), codecs or (None,), video_language_groups(pool, requests, exact)
     ):
         match = pick_video(
-            [
-                v
-                for v in pool
-                if (not res or at_resolution(v, res))
-                and (not range_ or v.range == range_)
-                and (not codec or v.codec == codec)
-                and (group is None or str(v.language) in group)
-            ],
+            prefer_videos(
+                [
+                    v
+                    for v in pool
+                    if (not res or at_resolution(v, res))
+                    and (not range_ or v.range == range_)
+                    and (not codec or v.codec == codec)
+                    and (group is None or str(v.language) in group)
+                ],
+                range_priority,
+                codec_priority,
+            ),
             worst,
         )
         if match and match not in selected:
@@ -177,9 +186,45 @@ def remux_vvc(source: Path) -> Path:
     return output
 
 
+MP4_SUBTITLE_HANDLERS = frozenset({b"sbtl", b"subt", b"text", b"subp", b"clcp"})
+
+
+def mp4_box_body_offset(box: bytes) -> int:
+    """Header size of an ISOBMFF box: 16 bytes for extended 64-bit size (`size == 1`), else 8."""
+    return 16 if len(box) >= 16 and int.from_bytes(box[:4], "big") == 1 else 8
+
+
 def mp4_track_count(moov: Optional[bytes]) -> int:
     """How many tracks ``MP4Box -add`` takes from a file: each ``trak`` of its moov, or 1 for a file with none."""
-    return sum(1 for kind, _, _ in children(moov or b"", 8) if kind == b"trak") or 1
+    if not moov:
+        return 1
+    return sum(1 for kind, _, _ in children(moov, mp4_box_body_offset(moov)) if kind == b"trak") or 1
+
+
+def mp4_track_descriptors(moov: Optional[bytes]) -> list[tuple[int, bytes]]:
+    """Return ``(track_id, handler_type)`` for each ``trak`` box in ``moov``."""
+    if not moov:
+        return []
+    result: list[tuple[int, bytes]] = []
+    for kind, body_start, end in children(moov, mp4_box_body_offset(moov)):
+        if kind != b"trak":
+            continue
+        tid: Optional[int] = None
+        handler = b""
+        for child_kind, c_start, c_end in children(moov, body_start, end):
+            if child_kind == b"tkhd" and c_end - c_start >= 16:
+                version = moov[c_start]
+                id_off = c_start + (20 if version == 1 else 12)
+                if id_off + 4 <= c_end:
+                    tid = int.from_bytes(moov[id_off : id_off + 4], "big")
+            elif child_kind == b"mdia":
+                for m_kind, m_start, m_end in children(moov, c_start, c_end):
+                    if m_kind == b"hdlr" and m_end - m_start >= 12:
+                        handler = moov[m_start + 8 : m_start + 12]
+                        break
+        if tid is not None:
+            result.append((tid, handler))
+    return result
 
 
 class Tracks:
@@ -364,7 +409,8 @@ class Tracks:
         """Add a provided track to its appropriate array.
 
         A track whose ID is already in the collection raises ValueError. With `warn_only`
-        set, this method skips such a track and logs how many it skipped.
+        set, this method skips such a track and logs how many it skipped, except that a video
+        which carries more range formats than the held one replaces it.
         """
         if isinstance(tracks, Tracks):
             if tracks.manifest_url and not self.manifest_url:
@@ -373,7 +419,17 @@ class Tracks:
 
         duplicates = 0
         for track in flatten(tracks):
-            if self.exists(by_id=track.id):
+            held = next((x for x in self if x.id == track.id), None)
+            if held is not None:
+                if (
+                    warn_only
+                    and isinstance(track, Video)
+                    and isinstance(held, Video)
+                    and range_formats(track) > range_formats(held)
+                ):
+                    # one stream that a second manifest names more range formats of, such as DV+HDR10 for DV
+                    self.videos[self.videos.index(held)] = track
+                    continue
                 if not warn_only:
                     raise ValueError(f"Duplicate track ID {track.id}: track IDs must be unique and stable")
                 duplicates += 1
@@ -404,7 +460,7 @@ class Tracks:
             return (
                 Video,
                 track.codec,
-                track.range,
+                track.range_label,
                 track.stereo,
                 track.width,
                 track.height,
@@ -481,19 +537,23 @@ class Tracks:
         by_language: Optional[Sequence[Union[str, Language]]] = None,
         codec_priority: Optional[Sequence[str]] = None,
         exact_match: bool = False,
+        channel_priority: Optional[Sequence[str]] = None,
     ) -> None:
-        """Sort audio tracks by bitrate, codec priority, Atmos, descriptive, and optionally language."""
+        """Sort audio tracks by bitrate, channel priority, codec priority, Atmos, descriptive, and optionally language.
+
+        Both priority lists take the canonical names from ``unshackle.core.tracks.priority``. An unlisted value
+        sorts after every listed one. With codec_priority set, Atmos tracks rank where it lists ATMOS, or as
+        unlisted when it does not. Without it, Atmos tracks come first.
+        """
         if not self.audio:
             return
-        # bitrate (highest first)
         self.audio.sort(key=lambda x: float(x.bitrate or 0.0), reverse=True)
-        # codec priority (listed codecs ranked in order; unlisted fall to end with bitrate order preserved)
+        if channel_priority:
+            self.audio.sort(key=lambda x: channel_rank(x, channel_priority))
         if codec_priority:
-            rank = {str(c).upper(): i for i, c in enumerate(codec_priority)}
-            default_rank = len(rank)
-            self.audio.sort(key=lambda x: rank.get(x.codec.name if x.codec else "", default_rank))
-        # Atmos tracks first (prioritize over higher bitrate non-Atmos)
-        self.audio.sort(key=lambda x: not x.atmos)
+            self.audio.sort(key=lambda x: audio_format_rank(x, codec_priority))
+        else:
+            self.audio.sort(key=lambda x: not x.atmos)
         self.audio.sort(key=lambda x: x.descriptive)
         for language in reversed(by_language or []):
             if str(language) in ("all", "best"):
@@ -778,6 +838,7 @@ class Tracks:
         progress: Optional[partial] = None,
         skip_subtitles: bool = False,
         output_path: Optional[Path] = None,
+        embedded_audio: bool = True,
     ) -> tuple[Path, int, list[str]]:
         """
         Multiplex the Tracks into an MP4 Container with MP4Box.
@@ -825,11 +886,26 @@ class Tracks:
             delay = round((track.sample_start - sample_base) * 1000) if config.sample else 0
             moov = read_top_level_box(source, b"moov")
             flags = "" if moov else ":tkhd=enable,movie,preview:ID=-1"
-            cl.extend(["-add", f"{source}:lang={track.mux_language}{flags}" + (f":delay={delay}" if delay else "")])
+            delay_opt = f":delay={delay}" if delay else ""
+            if isinstance(track, Video) and (not embedded_audio or skip_subtitles):
+                descriptors = mp4_track_descriptors(moov)
+                if descriptors:
+                    selectors = [
+                        f"#trackID={tid}"
+                        for tid, handler in descriptors
+                        if (embedded_audio or handler != b"soun")
+                        and (not skip_subtitles or handler not in MP4_SUBTITLE_HANDLERS)
+                    ]
+                else:
+                    selectors = ["#video"] if not embedded_audio else [""]
+            else:
+                selectors = [""]
+            for selector in selectors:
+                cl.extend(["-add", f"{source}{selector}:lang={track.mux_language}{flags}{delay_opt}"])
             name = "" if isinstance(track, Video) else (track.get_track_name() or "")
             if name:
                 names.extend(["-name", f"{track_id + 1}={name}"])
-            track_id += mp4_track_count(moov)
+            track_id += len(selectors) if selectors != [""] else mp4_track_count(moov)
 
         if not track_id:
             raise ValueError("No tracks provided, at least one track must be provided.")
@@ -959,6 +1035,7 @@ class Tracks:
         title_language: Optional[Language] = None,
         skip_subtitles: bool = False,
         output_path: Optional[Path] = None,
+        embedded_audio: bool = True,
     ) -> tuple[Path, int, list[str]]:
         """
         Multiplex all the Tracks into a Matroska Container file.
@@ -980,7 +1057,24 @@ class Tracks:
             output_path: Explicit destination for the muxed container. When None (default)
                 unshackle derives the path from the first track, so callers muxing several track groups that
                 share a video list must pass distinct paths to avoid clobbering each other.
+            embedded_audio: Keep the audio streams inside the video files. False leaves them out of the container.
         """
+        with processing_slot("mux", config.mux_concurrency):
+            return self._mux(
+                title, delete, progress, audio_expected, title_language, skip_subtitles, output_path, embedded_audio
+            )
+
+    def _mux(
+        self,
+        title: str,
+        delete: bool,
+        progress: Optional[partial],
+        audio_expected: bool,
+        title_language: Optional[Language],
+        skip_subtitles: bool,
+        output_path: Optional[Path],
+        embedded_audio: bool = True,
+    ) -> tuple[Path, int, list[str]]:
         if self.videos and not self.audio and audio_expected:
             video_track = None
             if title_language:
@@ -1006,6 +1100,7 @@ class Tracks:
                 progress=progress,
                 skip_subtitles=skip_subtitles,
                 output_path=output_path,
+                embedded_audio=embedded_audio,
             )
 
         if not binaries.MKVToolNix:
@@ -1116,7 +1211,9 @@ class Tracks:
                 )
 
             a = ids.get("audio")
-            if vt.data.get("audio_language") and a is not None:
+            if not embedded_audio:
+                video_args.append("--no-audio")
+            elif vt.data.get("audio_language") and a is not None:
                 video_args.extend(
                     [
                         "--language",
@@ -1127,6 +1224,8 @@ class Tracks:
                         f"{a}:{vt.is_original_lang}",
                     ]
                 )
+            if skip_subtitles:
+                video_args.append("--no-subtitles")
 
             cl.extend(video_args + ["(", str(source), ")"])
 

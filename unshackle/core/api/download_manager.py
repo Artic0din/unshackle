@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -95,6 +96,33 @@ def _remove_job_temp_files(paths: Iterable[str]) -> None:
         for candidate in (path, *path.parent.glob(f"{path.name}.*.tmp")):
             with suppress(OSError):
                 candidate.unlink()
+
+
+def signal_worker(process: asyncio.subprocess.Process, sig: int) -> None:
+    """Send ``sig`` to a job worker and the native tools it runs, such as mp4decrypt and mkvmerge.
+
+    The worker leads its own process group, so a tool dies with the worker instead of running on
+    past the processing slot that the worker's death frees. The group outlives a worker that has
+    exited while a tool that ignores SIGTERM still runs, and the OS keeps its id from reuse until
+    the last member exits, so this signals the group even after the worker is reaped.
+    """
+    with suppress(ProcessLookupError, PermissionError):  # the group is gone, or only zombies are left
+        os.killpg(process.pid, sig)
+
+
+def worker_env(job_temp_dir: Path) -> Optional[Dict[str, str]]:
+    """The environment for a job worker: the config serve runs, copied into the job dir, or None to inherit.
+
+    A worker reads its config when it starts, so it would otherwise read a file that a reload rejected.
+    """
+    from unshackle.core.config import WORKER_CONFIG_ENV, config
+
+    if config.yaml_text is None:
+        return None
+    fd, path = tempfile.mkstemp(dir=job_temp_dir, suffix="_config.yaml")  # 0600: it holds credentials
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(config.yaml_text)
+    return {**os.environ, WORKER_CONFIG_ENV: path}
 
 
 # Job parameters may carry secrets (a raw "user:pass" credential, a proxy URL with embedded
@@ -555,11 +583,18 @@ def perform_download(
     # apply to defaults but never clobber client-sent values.
     from click.core import ParameterSource
 
+    # A serve: value is configured like a dl: value, so it counts as DEFAULT_MAP: a service dl override still
+    # replaces it, and an AUTO range priority list does not.
+    serve_keys = {key for key, value in (config.serve or {}).items() if value is not None}
     for param_name in ctx.params:
         source_key = "range" if param_name == "range_" else param_name
-        ctx.set_parameter_source(
-            param_name, ParameterSource.COMMANDLINE if source_key in client_keys else ParameterSource.DEFAULT
-        )
+        if source_key in client_keys:
+            source = ParameterSource.COMMANDLINE
+        elif source_key in serve_keys:
+            source = ParameterSource.DEFAULT_MAP
+        else:
+            source = ParameterSource.DEFAULT
+        ctx.set_parameter_source(param_name, source)
 
     dl_instance = dl(ctx=ctx, proxy_providers=None if params.get("server_proxy") is True else [], **ctx.params)
     # Per-request credential ("user:pass"); feed it into the map get_credentials() reads so a
@@ -626,6 +661,9 @@ def perform_download(
                 **{**ctx.params, "select_titles": False, "list_": False, "list_titles": False},
                 progress_sink=progress_callback,
             )
+
+    except click.BadParameter as exc:
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, exc.format_message()) from exc
 
     except SystemExit as exc:
         if exc.code != 0:
@@ -790,6 +828,8 @@ class DownloadQueueManager:
         elif job.status == JobStatus.DOWNLOADING:
             job.cancel_event.set()
             job.status = JobStatus.CANCELLED
+            job.approval = None
+            job.input_prompt = None
             log.info(f"Signaled cancellation for downloading job {sanitize_log(job_id)}")
 
             task = self._active_downloads.get(job_id)
@@ -799,11 +839,8 @@ class DownloadQueueManager:
 
             process = self._download_processes.get(job_id)
             if process:
-                try:
-                    process.terminate()
-                    log.info(f"Terminated worker process for job {sanitize_log(job_id)}")
-                except ProcessLookupError:
-                    log.debug(f"Worker process for job {sanitize_log(job_id)} already exited")
+                signal_worker(process, signal.SIGTERM)
+                log.info(f"Terminated worker process for job {sanitize_log(job_id)}")
 
             return True
 
@@ -907,22 +944,21 @@ class DownloadQueueManager:
         for task in self._active_downloads.values():
             task.cancel()
 
-        # Terminate worker processes
-        for job_id, process in list(self._download_processes.items()):
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                log.debug(f"Worker process for job {job_id} already exited during shutdown")
-
-        for job_id, process in list(self._download_processes.items()):
+        # Terminate all worker process groups concurrently so an exiting leader gets its group SIGKILLed
+        # immediately rather than waiting behind another worker's grace period.
+        async def stop_process(job_id: str, process: asyncio.subprocess.Process) -> None:
+            signal_worker(process, signal.SIGTERM)
             try:
                 await asyncio.wait_for(process.wait(), timeout=5)
             except asyncio.TimeoutError:
                 log.warning(f"Worker process for job {job_id} did not exit, killing")
-                process.kill()
-                await process.wait()
             finally:
+                signal_worker(process, signal.SIGKILL)
+                await process.wait()
                 self._download_processes.pop(job_id, None)
+
+        if self._download_processes:
+            await asyncio.gather(*(stop_process(jid, proc) for jid, proc in list(self._download_processes.items())))
 
         # Clean up any remaining temp files
         for paths in self._job_temp_files.values():
@@ -1059,6 +1095,8 @@ class DownloadQueueManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 pass_fds=(job_temp_lock,),
+                env=worker_env(job_temp_dir),
+                start_new_session=True,  # its own process group, which signal_worker stops as one
             )
         except BaseException:
             _remove_job_temp_dir(job_temp_dir, job_temp_lock)
@@ -1122,7 +1160,10 @@ class DownloadQueueManager:
                                 job.notice = progress_data["notice"]
                             if "approval" in progress_data:
                                 raw_approval = progress_data["approval"]
-                                job.approval = ApprovalNotice.from_dict(raw_approval) if raw_approval else None
+                                try:
+                                    job.approval = ApprovalNotice.from_dict(raw_approval) if raw_approval else None
+                                except (TypeError, ValueError):
+                                    job.approval = None
                             if "authentication" in progress_data:
                                 raw_authentication = progress_data["authentication"]
                                 job.authentication = (
@@ -1154,13 +1195,11 @@ class DownloadQueueManager:
 
                 if job.cancel_event.is_set() or job.status == JobStatus.CANCELLED:
                     log.info(f"Cancellation detected for job {job.job_id}, terminating worker process")
-                    process.terminate()
+                    signal_worker(process, signal.SIGTERM)
                     try:
                         await asyncio.wait_for(communicate_task, timeout=5)
                     except asyncio.TimeoutError:
                         log.warning(f"Worker process for job {job.job_id} did not terminate, killing")
-                        process.kill()
-                        await asyncio.wait_for(communicate_task, timeout=5)
                     raise asyncio.CancelledError("Job was cancelled")
 
             returncode = process.returncode
@@ -1215,6 +1254,10 @@ class DownloadQueueManager:
             return result_data.get("output_files", [])
 
         finally:
+            if job.cancel_event.is_set() or job.status == JobStatus.CANCELLED:
+                # cancel_job cancels this task right after its SIGTERM, and a tool that ignored that
+                # SIGTERM must not outlive the worker and its slot
+                signal_worker(process, signal.SIGKILL)
             if not communicate_task.done():
                 communicate_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -1254,6 +1297,12 @@ def get_download_manager() -> DownloadQueueManager:
         download_manager = DownloadQueueManager(max_concurrent, retention_hours)
 
     return download_manager
+
+
+async def stop_download_manager(_: Any) -> None:
+    """Stop the job workers with the server: each leads its own process group, out of reach of a terminal's Ctrl+C."""
+    if download_manager is not None:
+        await download_manager.shutdown()
 
 
 def busy_services() -> set[str]:

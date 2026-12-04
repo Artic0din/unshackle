@@ -94,7 +94,18 @@ def test_relayed_job_skips_service_dl(env, monkeypatch):
     baseline_workers = handlers.DEFAULT_DOWNLOAD_PARAMS["workers"]
     params = env(dl={"workers": 7})
     assert params["workers"] == baseline_workers
-    assert set(params["client_keys"]) >= set(handlers.DEFAULT_DOWNLOAD_PARAMS)
+    assert set(params["client_keys"]) >= set(handlers.DEFAULT_DOWNLOAD_PARAMS) - {"range"}
+
+
+@pytest.mark.parametrize("body, sent", [({}, False), ({"range": ["HDR10"]}, True)])
+def test_relayed_job_leaves_an_unsent_range_auto(env, monkeypatch, body, sent):
+    async def relay(data, request):
+        return "remote-server", {"tag": "EXAMPLE1"}, data
+
+    monkeypatch.setattr(handlers, "relay_target", relay)
+    params = env(body=body)
+    assert ("range" in params["client_keys"]) is sent
+    assert "workers" in params["client_keys"]
 
 
 def test_client_sent_keys_uses_the_stamp():
@@ -156,3 +167,22 @@ def test_a_json_shape_click_cannot_convert_is_a_400(env, monkeypatch, name, valu
 def test_a_flat_dl_key_never_fills_a_service_option_of_the_same_name(env, monkeypatch):
     use_cli(monkeypatch, click.Option(["--quality"], type=click.Choice(["SD", "HD"]), default="HD"))
     assert env(body={"quality": [1080]})["service_params"] == {"quality": "HD"}
+
+
+@pytest.mark.parametrize(
+    "where",
+    [{"serve": {"range_priority": ["DV", "HDR11"]}}, {"dl": {"range_priority": ["HDR11"]}}],
+    ids=["serve", "service-dl"],
+)
+def test_a_bad_configured_priority_list_is_refused_before_queuing(env, where):
+    with pytest.raises(APIError) as exc:
+        env(**where)
+    assert exc.value.error_code == APIErrorCode.INVALID_PARAMETERS
+    assert "HDR11" in exc.value.message
+
+
+@pytest.mark.parametrize("value", [False, 0, [5.1]])
+def test_a_priority_list_of_the_wrong_json_type_is_refused(env, value):
+    with pytest.raises(APIError) as exc:
+        env(body={"audio_quality_priority": value})
+    assert exc.value.error_code == APIErrorCode.INVALID_PARAMETERS

@@ -157,6 +157,8 @@ class TrackRequest:
     ranges: list[Video.Range] = [Video.Range.SDR]
     best_available: bool = False
     generate_dv: bool = False                 # --generate-dv: make Dolby Vision when a title has no DV track
+    range_fallback: bool = False              # ranges come from range_priority: skip a missing one
+    qualities: list[int] = []                 # -q heights, empty == the best there is
 ```
 
 !!! note "`generate_dv` and a hand-made HYBRID"
@@ -265,22 +267,27 @@ shared Rich console (`prompt_user`) so the prompt renders correctly alongside
 progress and log output.
 
 For a login that the user approves on another device (a pair code, a QR code),
-use `self.wait_for_approval(message, check, timeout)`, never a hand-written
-loop. It shows the message, then calls `check` at each interval until `check`
+use `self.wait_for_approval(message, check, timeout)`.
+Pass the pairing URL, code, and expiry through the optional `url`, `code`, and `expires_at` keyword arguments.
+The helper shows the approval, then calls `check` at each interval until `check`
 returns a value. `check` returns `None` while the approval is pending.
 
 ```python
 token = self.wait_for_approval(
-    f"Open {self.config['endpoints']['pair']} and enter code {code}",
+    "Open the provider and enter the code.",
     check=lambda: self.poll_pair_token(code),
     timeout=expires_in,
+    url=self.config["endpoints"]["pair"],
+    code=code,
 )
 ```
 
 It raises `TimeoutError` after `timeout` seconds. Under `serve` mode it also stops
 when the client deletes the remote session, so the loop does not continue on the
-server with no client. The message goes out as a log line, so a remote
-session shows it. A REST download job shows it in its `notice` field until the wait ends.
+server with no client.
+Remote clients read the structured `approval` value from `GET /api/session/{id}/prompt`.
+A REST download job exposes the same value until the wait ends.
+The approval contents stay out of logs.
 
 The wait sees a cancel only between two `check` calls, so `check` must return within a few
 seconds. A `check` that reads a socket keeps the socket open across calls and returns `None`
@@ -334,6 +341,29 @@ def get_titles(self) -> Titles_T:
         )
     ])
 ```
+
+### Optional availability metadata
+
+A service may set `title.data["availability"]` to a dict with two optional fields:
+
+- `paid`: a boolean describing the catalogue offer, not the account's entitlement.
+- `access`: `"granted"`, `"denied"`, or `"unknown"` for the authenticated account.
+  Report `"denied"` only when the platform explicitly confirms lack of access.
+  Missing or unverified access is not denial.
+
+Only these allowlisted fields reach the REST API as `availability`, including
+through remote title reconstruction. The CLI's `--list-titles` does not display
+them, and nothing in core reads them to select or authorize downloads.
+
+### Optional artwork metadata
+
+A service may set `title.data["cover_url"]` to a poster or thumbnail URL for
+that title (for example a movie poster or episode still).
+On an `Episode`, it may also set `title.data["series_cover_url"]` to a
+non-empty URL string for the show's series-level poster.
+`series_cover_url` is sent on `POST /api/list-titles` only for episodes that
+set it (and forwarded through remote title reconstruction); episodes without it
+and non-episode titles omit the key.
 
 Common constructor fields:
 
@@ -550,7 +580,10 @@ exists. Timestamps take `"HH:MM:SS[.mmm]"`, int milliseconds, or float seconds.
 ```python
 def get_chapters(self, title: Title_T) -> Chapters:
     chapters = [Chapter(name=c.get("name"), timestamp=c["start"]) for c in title.data.get("chapters", [])]
-    return Chapters(sorted(chapters, key=lambda c: c.timestamp))
+    unique: dict[str, Chapter] = {}
+    for chapter in sorted(chapters, key=lambda c: not c.named):
+        unique.setdefault(chapter.timestamp, chapter)
+    return Chapters(sorted(unique.values(), key=lambda c: c.timestamp))
 ```
 
 !!! warning "Sort by timestamp before you build the `Chapters`"
@@ -559,7 +592,7 @@ def get_chapters(self, title: Title_T) -> Chapters:
     lands before it.
 
     You never need to add `Chapter(0)`. An API chapter at `0` keeps its name. Drop
-    duplicate timestamps.
+    duplicate timestamps and keep the named chapter, as the example does.
 
 !!! note "Close a named range with an unnamed chapter"
     An unnamed `Chapter` ends the range before it: `Chapter(name="Intro")` at the
@@ -653,8 +686,14 @@ def search(self) -> Generator[SearchResult, None, None]:
                                params={"q": self.title}).json()
     for r in results["entries"]:
         yield SearchResult(id_=r["id"], title=r["title"],
-                           description=r.get("description"), url=r.get("url"))
+                           description=r.get("description"), url=r.get("url"),
+                           image=r.get("image"))
 ```
+
+`image` is optional: pass a poster or artwork URL string when the search response
+includes one.
+`POST /api/search` returns `"image"` only when set, so services that leave it
+unset serialize identically to before.
 
 ---
 

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import logging
+import math
+import os
 import re
 import warnings
 from pathlib import Path
 from typing import Any, Optional, Union
 
+import pycountry
 import yaml
 from appdirs import AppDirs
+from langcodes import standardize_tag, tag_is_valid
 
 from unshackle.core.service_repo import is_repo_spec
 from unshackle.core.utils.collections import ci_get
@@ -27,7 +31,6 @@ LANGUAGE_KEYS = frozenset(
         "require_video",
         "require_subs",
         "language_priority",
-        "default_language",
         "video",
         "audio",
         "audio_contain_all",
@@ -38,10 +41,11 @@ LANGUAGE_KEYS = frozenset(
 )
 
 OPAQUE_KEYS = frozenset({"tag_rules"})
+EXISTING_FILE_POLICIES = ("replace", "skip", "keep_both")
 
 
 def restore_bool_languages(data: Any) -> Any:
-    """Put back the language tags ``no`` and ``yes``, which YAML reads as booleans."""
+    """Put back the language tags ``no`` and ``yes``, and the ``sdh_mode`` value ``off``, which YAML reads as booleans."""
     if isinstance(data, list):
         return [restore_bool_languages(item) for item in data]
     if not isinstance(data, dict):
@@ -57,14 +61,67 @@ def restore_bool_languages(data: Any) -> Any:
                 value = BOOL_LANGUAGE_TAGS[value]
             elif isinstance(value, list):
                 value = [BOOL_LANGUAGE_TAGS[i] if isinstance(i, bool) else i for i in value]
+        elif key == "sdh_mode" and value is False:
+            value = "off"
         fixed[key] = restore_bool_languages(value)
 
     return fixed
 
 
+def service_language(value: Any) -> str:
+    """A service's language as a standard BCP 47 tag, such as ``en``, ``en-GB`` or ``de``; raises ValueError."""
+    if isinstance(value, bool):  # YAML reads a bare no/yes as a boolean
+        raise ValueError(f"{value!r} is not a language tag; quote it, such as 'no' for Norwegian")
+    if not isinstance(value, str) or not tag_is_valid(value) or value.lower().startswith("und"):
+        raise ValueError(f"{value!r} is not a language tag such as en, en-GB or de")
+    return standardize_tag(value)
+
+
+def service_country(value: Any) -> str:
+    """A service's country as an uppercase ISO 3166-1 alpha-2 code, such as ``AU``; raises ValueError."""
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[A-Za-z]{2}", value)
+        or not pycountry.countries.get(alpha_2=value)
+    ):
+        raise ValueError(f"{value!r} is not a two-letter country code such as AU, GB or US")
+    return value.upper()
+
+
+SERVICE_LOCALE_KEYS = {"default_language": service_language, "default_country": service_country}
+
+
+def normalize_service_locale(block: Any, where: str) -> None:
+    """Normalize ``block``'s ``default_language`` and ``default_country`` in place; raises ValueError naming ``where``."""
+    if not isinstance(block, dict):
+        return
+    for key, parse in SERVICE_LOCALE_KEYS.items():
+        if block.get(key) is not None:
+            try:
+                block[key] = parse(block[key])
+            except ValueError as e:
+                raise ValueError(f"{where}.{key}: {e}") from None
+
+
 def resolve_decryption(decryption_map: dict, default: str, service: str) -> str:
     """Pick the decryption backend for a service (case-insensitive), falling back to default."""
     return ci_get(decryption_map, service, default)
+
+
+def check_positive(key: str, value: Any, whole: bool) -> None:
+    """Raise ValueError naming ``key`` unless ``value`` is a finite positive number (an int when ``whole``).
+
+    ValueError, not SystemExit, so a serve config reload rejects the file and keeps running.
+    """
+    kind = int if whole else (int, float)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, kind)
+        or (isinstance(value, float) and not math.isfinite(value))
+        or value <= 0
+        or value > 2_147_483_647
+    ):
+        raise ValueError(f"{key} must be a positive {'whole number' if whole else 'number'}, not {value!r}")
 
 
 def resolve_cdm_name(cdm: dict, service: str, override: Any = None) -> Any:
@@ -117,10 +174,16 @@ class Config:
     repack: bool = False
 
     def __init__(self, **kwargs: Any) -> None:
+        # the file text this config was read from; serve hands it to job workers, so a rejected reload reaches none
+        self.yaml_text: Optional[str] = None
         self.dl: dict = kwargs.get("dl") or {}
         self.cdm: dict = kwargs.get("cdm") or {}
         self.chapter_fallback_name: str = kwargs.get("chapter_fallback_name") or ""
         self.network: dict = kwargs.get("network") or kwargs.get("curl_impersonate") or {}
+        for key in ("connect_timeout", "read_timeout"):
+            if key in self.network:
+                # whole: rnet takes only integer seconds, and both HTTP stacks must time out alike
+                check_positive(f"network.{key}", self.network[key], whole=True)
         self.curl_impersonate: dict = self.network
         if "curl_impersonate" in kwargs and "network" not in kwargs:
             warnings.warn(
@@ -157,17 +220,28 @@ class Config:
             setattr(self.filenames, name, filename)
 
         self.audio: dict = kwargs.get("audio") or {}
+        self.video: dict = kwargs.get("video") or {}
         self.headers: dict = kwargs.get("headers") or {}
         self.key_vaults: list[dict[str, Any]] = kwargs.get("key_vaults", [])
         self.vault_timeout: float = kwargs.get("vault_timeout", 10.0)
         self.muxing: dict = kwargs.get("muxing") or {}
+        # merges at once, across every unshackle process that shares the temp root
+        self.mux_concurrency: int = self.muxing.get("concurrency", 4)
+        check_positive("muxing.concurrency", self.mux_concurrency, whole=True)
         self.proxy_providers: dict = kwargs.get("proxy_providers") or {}
         self.remote_services: dict = kwargs.get("remote_services") or {}
         self.serve: dict = kwargs.get("serve") or {}
         self.services: dict = kwargs.get("services") or {}
+        for tag, block in self.services.items():
+            normalize_service_locale(block, f"services.{tag}")
         decryption_cfg = kwargs.get("decryption") or {}
+        # decryptions at once, across every unshackle process that shares the temp root; None is no cap
+        self.decryption_concurrency: Optional[int] = None
         if isinstance(decryption_cfg, dict):
             self.decryption_map = {k.upper(): v for k, v in decryption_cfg.items()}
+            self.decryption_concurrency = self.decryption_map.pop("CONCURRENCY", None)
+            if self.decryption_concurrency is not None:
+                check_positive("decryption.concurrency", self.decryption_concurrency, whole=True)
             self.decryption = self.decryption_map.get("DEFAULT", "shaka")
         else:
             self.decryption_map = {}
@@ -211,6 +285,13 @@ class Config:
         self.hdr10plus_probe: bool = kwargs.get("hdr10plus_probe", True)
         if not isinstance(self.hdr10plus_probe, bool):
             raise SystemExit(f"ERROR: hdr10plus_probe must be true or false, not {self.hdr10plus_probe!r}")
+        policy = kwargs.get("existing_file_policy")
+        self.existing_file_policy: str = "replace" if policy is None else policy
+        if not isinstance(self.existing_file_policy, str) or self.existing_file_policy not in EXISTING_FILE_POLICIES:
+            raise SystemExit(
+                f"ERROR: existing_file_policy must be one of {', '.join(EXISTING_FILE_POLICIES)}, "
+                f"not {self.existing_file_policy!r}"
+            )
         self.output_template: dict = kwargs.get("output_template") or {}
         folder_cfg = self.output_template.pop("folder", "")
         self.folder_template: str = ""
@@ -242,6 +323,26 @@ class Config:
         """Validate output template configurations and warn about potential issues."""
         if not self.output_template:
             return
+
+        all_templates = dict(self.output_template)
+        if self.folder_template:
+            all_templates["folder"] = self.folder_template
+        for kind, tmpl in self.folder_templates.items():
+            if kind not in {"movies", "series", "sports", "songs", "albums"}:
+                warnings.warn(f"Unknown folder template kind '{kind}' (expected movies/series/sports/songs/albums)")
+                continue
+            all_templates[f"folder.{kind}"] = tmpl
+
+        for template_type, template_str in all_templates.items():
+            for problem in self.output_template_problems(template_str, template_type):
+                warnings.warn(problem)
+
+    @staticmethod
+    def output_template_problems(template_str: object, template_type: str | None = None) -> list[str]:
+        """Check an output template, optionally limiting variables to a resolved title kind."""
+        label = template_type or "filename"
+        if not isinstance(template_str, str):
+            return [f"Template '{label}' must be a string, got {type(template_str).__name__}"]
 
         valid_variables = {
             "title",
@@ -311,41 +412,25 @@ class Config:
 
         unsafe_chars = r'[<>:"/\\|?*]'
 
-        all_templates = dict(self.output_template)
-        if self.folder_template:
-            all_templates["folder"] = self.folder_template
-        for kind, tmpl in self.folder_templates.items():
-            if kind not in {"movies", "series", "sports", "songs", "albums"}:
-                warnings.warn(f"Unknown folder template kind '{kind}' (expected movies/series/sports/songs/albums)")
-                continue
-            all_templates[f"folder.{kind}"] = tmpl
+        problems: list[str] = []
+        kind = template_type.split(".")[-1] if template_type else None
+        allowed = shared | type_only.get(kind, set()) if kind is not None else valid_variables
+        for variable in re.findall(r"\{([^}]+)\}", template_str):
+            name = variable.removesuffix("?")
+            if name not in valid_variables:
+                problems.append(f"Unknown template variable '{variable}' in {label} template")
+            elif name not in allowed:
+                problems.append(f"Template variable '{variable}' is not available in the {label} template")
 
-        for template_type, template_str in all_templates.items():
-            if not isinstance(template_str, str):
-                warnings.warn(f"Template '{template_type}' must be a string, got {type(template_str).__name__}")
-                continue
-
-            variables = re.findall(r"\{([^}]+)\}", template_str)
-
-            kind = template_type.split(".")[-1]
-            allowed = shared | type_only.get(kind, set())
-            for var in variables:
-                var_clean = var.rstrip("?")
-                if var_clean not in valid_variables:
-                    warnings.warn(f"Unknown template variable '{var}' in {template_type} template")
-                elif var_clean not in allowed:
-                    warnings.warn(f"Template variable '{var}' is not available in the {template_type} template")
-
-            test_template = re.sub(r"\{[^}]+\}", "TEST", template_str)
-            if template_type.startswith("folder"):
-                unsafe_segment = any(re.search(unsafe_chars, seg) for seg in re.split(r"[\\/]", test_template))
-            else:
-                unsafe_segment = bool(re.search(unsafe_chars, test_template))
-            if unsafe_segment:
-                warnings.warn(f"Template '{template_type}' may contain filesystem-unsafe characters")
-
-            if not template_str.strip():
-                warnings.warn(f"Template '{template_type}' is empty")
+        text = re.sub(r"\{[^{}]+\}", "TEST", template_str)
+        segments = re.split(r"[\\/]", text) if template_type and template_type.startswith("folder") else [text]
+        if any(re.search(unsafe_chars, segment) for segment in segments):
+            problems.append(f"Template '{label}' may contain filesystem-unsafe characters")
+        if template_type is None and re.search(r"[{}\x00-\x1f\x7f]", text):
+            problems.append("Filename template contains unmatched braces or control characters")
+        if not template_str.strip() or (template_type is None and not re.search(r"[^.\s-]", text)):
+            problems.append(f"Template '{label}' is empty")
+        return problems
 
     def get_folder_template(self, kind: str) -> str:
         """Find the folder template for the given title kind.
@@ -382,7 +467,10 @@ class Config:
             raise FileNotFoundError(f"Config file path ({path}) was not found")
         if not path.is_file():
             raise FileNotFoundError(f"Config file path ({path}) is not to a file.")
-        return cls(**restore_bool_languages(load_yaml(path) or {}))
+        text = path.read_text(encoding="utf8")
+        loaded = cls(**restore_bool_languages(load_yaml(path, text) or {}))
+        loaded.yaml_text = text
+        return loaded
 
 
 def duplicate_key_lines(root: Any) -> list[tuple[int, int]]:
@@ -416,9 +504,9 @@ def duplicate_key_lines(root: Any) -> list[tuple[int, int]]:
 _warned: set[str] = set()
 
 
-def load_yaml(path: Path) -> Any:
-    """yaml.safe_load a file, and warn with the lines of each duplicate key, which PyYAML takes silently."""
-    loader = yaml.SafeLoader(path.read_text(encoding="utf8"))
+def load_yaml(path: Path, text: Optional[str] = None) -> Any:
+    """yaml.safe_load a file, or its ``text`` already read, and warn with the lines of each duplicate key."""
+    loader = yaml.SafeLoader(path.read_text(encoding="utf8") if text is None else text)
     try:
         node = loader.get_single_node()
         if node is None:
@@ -434,6 +522,8 @@ def load_yaml(path: Path) -> Any:
         loader.dispose()
 
 
+# a serve job worker reads the config serve runs, which this names, not the file on disk
+WORKER_CONFIG_ENV = "UNSHACKLE_WORKER_CONFIG"
 # noinspection PyProtectedMember
 PACKAGE_CONFIG_PATH = Config._Directories.namespace_dir / Config._Filenames.root_config
 USER_CONFIG_PATH = Path(Config._Directories.app_dirs.user_config_dir) / Config._Filenames.root_config
@@ -452,6 +542,8 @@ def get_config_path() -> Optional[Path]:
 
     Returns None if no config file could be found.
     """
+    if worker_config := os.environ.get(WORKER_CONFIG_ENV):
+        return Path(worker_config)
     for path in POSSIBLE_CONFIG_PATHS:
         if path.exists():
             return path
@@ -460,7 +552,10 @@ def get_config_path() -> Optional[Path]:
 
 config_path = get_config_path()
 if config_path:
-    config = Config.from_yaml(config_path)
+    try:
+        config = Config.from_yaml(config_path)
+    except ValueError as e:
+        raise SystemExit(f"ERROR: {e}") from None
 else:
     config = Config()
 

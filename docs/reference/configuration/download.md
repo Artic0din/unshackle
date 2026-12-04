@@ -156,11 +156,12 @@ the next segment it needs and appends every segment that is ready in order, then
 segment file. With [`decrypt_segments`](drm.md#decrypt_segments) also on, each segment is
 appended after its decryption completes, never before.
 
-This option is off by default because it disables resume, and because its cost during the
-download is not measured. The append reads each segment straight after a worker wrote it, so
-the read usually comes from the page cache. On a hard disk, the append to one file while the
-workers write many segment files can still make the head seek. If a download gets slower with
-the option on, turn it off.
+This option is off by default because it disables resume. In a measurement of a 3 GiB track in
+1500 segments with 16 workers, on an SSD and a loopback server, the merge during the download took
+0.9 s more than the merge after it on Linux and 1.1 s less on Windows. With each connection limited
+to 8 MiB/s, it took 2.2 s less on Linux and 8.0 s less on Windows. On a hard disk, the append to one
+file while the workers write many segment files can make the head seek. If a download gets slower
+with the option on, turn it off.
 
 This applies to video and audio tracks from DASH, ISM, and HLS. An HLS track qualifies
 only when every segment shares one init segment and one `EXT-X-KEY`, with no
@@ -186,13 +187,16 @@ in or writes them as sidecar files. See [Subtitles](../../guide/subtitles.md) fo
 
 | Sub-key | Type | Default | Description |
 |---------|------|---------|-------------|
-| `strip_sdh` | bool | `true` | Strip SDH/CC cues (hearing-impaired annotations) into a clean track. |
+| `sdh_mode` | str | `"in_addition"` | Which SDH and CC tracks to keep: `off` drops them, `instead` keeps them in place of the plain track of their language, `in_addition` keeps both. `--sdh-mode` overrides it. |
+| `strip_sdh` | bool | `true` | Strip SDH/CC cues (hearing-impaired annotations) into a clean track. `sdh_mode: off` makes none. |
 | `sdh_method` | str | `"auto"` | SDH-stripping backend to use. |
 | `preserve_formatting` | bool | `true` | Pass WebVTT cue text through as written. `false` re-encodes it through pycaption, which merges identical cues but flattens styling. unshackle removes WebVTT-only cue markup either way. |
 | `convert_before_strip` | bool | `true` | Convert to the working format before stripping SDH. |
 | `conversion_method` | str | `"auto"` | Subtitle conversion backend. |
 | `output_mode` | str | `"mux"` | `mux` embeds subtitles in the MKV; `sidecar` writes separate files; `both` writes sidecars and still muxes. |
 | `sidecar_format` | str | `"srt"` | Format for sidecar files when `output_mode` is `sidecar` or `both`. |
+| `track_name_template` | str | *(unset)* | Name for muxed subtitle tracks, such as `{name} [{variant}]`. Unset keeps the default names. See [name templates](../../guide/subtitles.md#name-templates). |
+| `file_name_template` | str | *(unset)* | Name for sidecar and `--no-mux` subtitle files without the extension, such as `{base}.{tag}{flag}`. Unset keeps `{base}.{language}[.forced][.sdh]`. |
 | `type_priority` | list | *(unset)* | Ordered ranking of subtitle types (`forced`, `normal`, `sdh`; CC counts as SDH). Types you leave out fall to the end. |
 | `group_by` | str | `"type"` | Which key groups the subtitle tracks. `type` puts all forced tracks together, then all normal, then all SDH. `language` keeps each language next to its own variants. |
 | `language_priority` | list | *(unset)* | Languages to sort to the top, in the order you give. The rest keep the default order: original language first, then alphabetical. Nothing is removed. |
@@ -262,27 +266,73 @@ subtitle:
 
 - **Type:** `dict` &nbsp;·&nbsp; **Default:** `{}`
 
-Audio handling options. The most notable sub-key is **`codec_priority`**, an ordered list of
-audio codecs used to break ties in track selection. **`language_priority`** is an ordered list
-of languages that sort to the top of the audio tracks.
+Audio handling options. **`codec_priority`** is an ordered list of audio formats: `ATMOS` and the
+`-a` codec names (`EAC3`, `AC3`, `AAC`, `FLAC`, `OPUS`, `DTS` and the rest).
+**`channel_priority`** is an ordered list of channel layouts, such as `7.1`, `5.1`, `2.0` and `1.0`.
+**`language_priority`** is an ordered list of languages that sort to the top of the audio tracks.
+`--acodec-priority` and `--audio-quality-priority` override the two priority lists for one run.
 
 ```yaml
 audio:
   codec_priority:
+    - ATMOS
     - EAC3
     - AC3
+    - AAC
+  channel_priority:
+    - "7.1"
+    - "5.1"
+    - "2.0"
   language_priority:
     - orig
     - en
 ```
 
-!!! note "`codec_priority` is a soft priority: nothing is dropped"
-    `codec_priority` outranks bitrate: any listed codec sorts above every unlisted one, and among
-    listed codecs the list order decides. Bitrate order survives only within a single codec rank.
-    Nothing is ever removed. Two higher-level rules still override it: **Atmos
-    tracks always take precedence over `codec_priority`**, and **audio-description tracks are
-    always forced to the end** regardless of it. When `codec_priority` is unset, tracks sort by
-    bitrate alone, with those same Atmos/descriptive rules still applied.
+!!! note "The priority lists are soft: nothing is dropped"
+    The track AUTO picks for each language is the first one in this order: format by
+    `codec_priority`, then layout by `channel_priority`, then bitrate.
+    A listed value sorts above every unlisted one, so an unlisted value is used only when the title
+    has no listed one. Nothing is ever removed.
+    An Atmos track ranks where `codec_priority` lists `ATMOS`.
+    When the list leaves `ATMOS` out, Atmos tracks rank as unlisted, after every listed format.
+    When the list is unset, Atmos tracks come before every other track, as before.
+    A layout matches the way `-c` does, so `5.1` also matches `6.0`.
+    Audio-description tracks always sort to the end.
+    An unknown entry stops the run with an error.
+
+## `video`
+
+- **Type:** `dict` &nbsp;·&nbsp; **Default:** `{}`
+
+Ordered fallback lists for AUTO video selection.
+`--range-priority` and `--vcodec-priority` override them for one run, and the API takes them as
+`range_priority` and `vcodec_priority`.
+An empty value (`--range-priority ""`, or `[]` or `""` over the API) clears the config's list for that run.
+Leaving the flag or field out keeps the config's list.
+The same holds for the two `audio` lists.
+
+```yaml
+video:
+  range_priority: [DV+HDR10+, DV+HDR10, DV, HDR10+, HDR10, HLG, SDR]
+  codec_priority: [AVC, HEVC, VP8, VP9, AV1, OTHER]
+```
+
+| Sub-key | Values | Applies when |
+|---------|--------|--------------|
+| `range_priority` | `DV+HDR10+`, `DV+HDR10`, `DV`, `HDR10+`, `HDR10`, `VIVID`, `HLG`, `SDR` | No `-r` is set on the CLI, in `dl:`, in `serve:` or in the service's `dl:`, and no `--generate-dv`. |
+| `codec_priority` | The `-v` codec names, and `OTHER` for every unlisted codec | No `-v` is set. |
+
+With `range_priority`, the service is asked for every range the list names, and a range the title
+lacks is skipped instead of failing the run.
+`DV+HDR10+` and `DV+HDR10` are Dolby Vision tracks that carry an HDR10+ or HDR10 base.
+At each resolution and requested language, AUTO keeps the tracks of the highest-listed range, then of the
+highest-listed codec, then takes the highest bitrate.
+A request for `en` ranks `en-GB` and `en-AU` tracks together.
+Without `codec_priority` or `-v`, every codec competes, so a listed HDR10 track beats a higher-bitrate SDR one.
+A value the list leaves out is used only when the title has nothing listed at that resolution.
+When no listed range returns any video, or none at a resolution `-q` asks for, SDR is fetched as the last fallback.
+An explicit `-r` or `-v`, even with several values, still takes one track of each value.
+`HYBRID` is not a priority entry, because building a hybrid is an explicit `-r HYBRID` choice.
 
 ## `muxing`
 
@@ -299,7 +349,7 @@ Matroska (MKV) muxing options.
 | `merge_video` | bool | `false` | Merge video tracks that share height, range, and codec into one file, so only language varies inside a file. `--merge-video` on the CLI flips this on. |
 | `track_names` | str | `english` | The language of the name unshackle gives a track that the service left unnamed: `english` (`Chinese (Traditional)`), `native`, the name in the language itself (`中文（繁體）`), or `none`, which leaves the track unnamed. Read [Track names and language tags](../../guide/output-and-naming.md#track-names-and-language-tags). |
 | `original_label` | str | unset | Text that unshackle adds after the name of an audio or subtitle track in the title's original language, such as `[Original]`. Read [Track names and language tags](../../guide/output-and-naming.md#track-names-and-language-tags). |
-| `concurrency` | int | `4` | How many mkvmerge processes run at the same time when a title muxes more than one output file (one per video variant or audio codec). Each process uses one CPU core, so this shortens the mux step on an SSD. Set it to `1` on a hard disk, where parallel writes are slower. |
+| `concurrency` | int | `4` | How many muxes run at the same time. The limit is shared by every unshackle process that uses the same temp directory, so concurrent `serve` jobs count against it too. Each mux uses one CPU core, so a higher value shortens the mux step on an SSD. Set it to `1` on a hard disk, where parallel writes are slower. Must be a positive whole number. |
 
 ```yaml
 muxing:
@@ -408,6 +458,26 @@ dual_multi_mode: strict
     counts as its macrolanguage: `cmn` and `zh` are one language, and so are `arb` and `ar`.
     Norwegian `nb` (Bokmål) and `nn` (Nynorsk) count as `no`.
     Cantonese (`yue`) stays separate, so `cmn` and `yue` audio give `{dual}`.
+
+## `existing_file_policy`
+
+- **Type:** `str` &nbsp;·&nbsp; **Default:** `replace`
+
+What unshackle does when a finished file's destination already exists.
+It applies to muxed files, `--no-mux` track files, sidecar subtitles, Audio Vivid tracks, `--include-sample` samples and synced lyrics.
+Sidecars are named after the file they sit beside, so a `keep_both` copy `Movie (1).mkv` gets `Movie (1).en.srt`.
+A directory at the destination stops the run instead of being replaced.
+`--existing-file-policy` overrides it for one run, and `existing_file_policy` for one REST download.
+
+| Value | Action |
+|-------|--------|
+| `replace` | Overwrite the existing file, without a prompt. |
+| `skip` | Leave the existing file and discard the new one. The skipped file is not in the run's output files. |
+| `keep_both` | Write the new file as `<name> (1).<ext>`, or the first free `(n)`. |
+
+```yaml
+existing_file_policy: keep_both
+```
 
 ## `hdr10plus_probe`
 

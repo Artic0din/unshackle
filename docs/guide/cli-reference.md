@@ -83,6 +83,10 @@ unshackle dl [OPTIONS] SERVICE [SERVICE ARGS...]
 | `--generate-dv` | off | With `-r HYBRID`, make Dolby Vision from the HDR10+ metadata or the decoded video when a title has no Dolby Vision track. With `-r HDR10` or `-r HDR10P`, make it for that base and ignore a Dolby Vision track. See [Dolby Vision without a DV track](downloading.md#dolby-vision-without-a-dv-track). |
 | `-c`, `--channels` | - | Audio channels; matches sub-layouts (5.1 ≈ 6.0). |
 | `-naa`, `--noatmos` | off | Exclude Dolby Atmos audio tracks. |
+| `--range-priority` | `video.range_priority` | Ranges AUTO tries in order when no `-r` is set, e.g. `DV+HDR10+,DV,HDR10,SDR`. See [`video`](../reference/configuration/download.md#video). |
+| `--vcodec-priority` | `video.codec_priority` | Video codecs AUTO prefers in order when no `-v` is set, e.g. `HEVC,AVC,OTHER`. |
+| `--acodec-priority` | `audio.codec_priority` | Audio formats AUTO prefers in order, e.g. `ATMOS,EC3,AC3,AAC`. |
+| `--audio-quality-priority` | `audio.channel_priority` | Channel layouts AUTO prefers in order, e.g. `7.1,5.1,2.0`. Bitrate breaks ties. |
 | `--worst` | off | Pick the lowest-bitrate video at each requested resolution, or at the lowest resolution if none is set. |
 | `--best-available`, `--warn-only` | off | Warn and continue when a requested resolution, range, video language, or audio language is absent, instead of failing. With `--all-drm`, also when one DRM system does not license. |
 | `-rvb`, `--real-video-bitrate` | off | Probe real media size for true video bitrates, overriding the manifest. |
@@ -96,6 +100,8 @@ unshackle dl [OPTIONS] SERVICE [SERVICE ARGS...]
 | Flag | Default | Description |
 |---|---|---|
 | `-l`, `--lang` | `orig` | Language(s) for **both** video and audio. `orig` = the title's original language; e.g. `orig,en`. A `-` prefix excludes, e.g. `all,-es`. |
+| `--language` | `services.<TAG>.default_language` | Language the service uses, e.g. `en-GB`. Without `-l`, `-al` or `-sl` it also selects the tracks. |
+| `--country` | `services.<TAG>.default_country` | Country the service uses, a two-letter code such as `AU`. |
 | `-vl`, `--v-lang` | - | Video-only language (overrides `-l` for video). A `-` prefix excludes. |
 | `-al`, `--a-lang` | - | Audio-only language (overrides `-l` for audio). A `-` prefix excludes. |
 | `-sl`, `--s-lang` | `all` | Subtitle language(s). A `-` prefix excludes, e.g. `all,-es`. |
@@ -106,9 +112,12 @@ unshackle dl [OPTIONS] SERVICE [SERVICE ARGS...]
 | `-fs`, `--forced-subs` | off | Include forced subtitle tracks. |
 | `-fso`, `--forced-subs-only` | off | Keep only forced subtitle tracks; drop the other subtitles. Implies `-fs`. |
 | `-fsl`, `--forced-s-lang` | none | Language(s) wanted for forced subtitles; implies `-fs`. A `-` prefix excludes. |
+| `--sdh-mode` | `subtitle.sdh_mode`, else `in_addition` | SDH and CC subtitles: `off` drops them and skips Closed Caption extraction, `instead` keeps them in place of the plain track of their language, `in_addition` keeps both. |
 | `--exact-lang` | off | A tag without a region selects only the variant it means and never falls back to another: `-l es` does not select `es-419`. A tag with a region, such as `es-419`, is always exact. Applies to selection and to sort order. |
 | `--sub-format` | - | Output subtitle format (`SRT`/`srt`, `VTT`/`webvtt`, `ASS`/`ssa`, `TTML`, `SMI`, ...), or `original` to keep the source format. |
 | `--sub-font` | - | Font for subtitles converted to ASS, with the rest of the look from `subtitle.ass_style`. Implies `--sub-format ASS` and overrides a `sub_format` from the configuration file; a typed `--sub-format` of another format is an error. |
+| `--sub-track-name-template` | - | Template for muxed subtitle track names, such as `{name} [{variant}]`. Overrides `subtitle.track_name_template`; an empty value turns it off. See [name templates](subtitles.md#name-templates). |
+| `--sub-file-name-template` | - | Template for sidecar and `--no-mux` subtitle file names without the extension, such as `{base}.{tag}{flag}`. Overrides `subtitle.file_name_template`; an empty value turns it off. |
 
 !!! tip "These flags select languages, they do not order them"
     Naming languages with `-l` or `-sl` removes the others. To keep every language but put
@@ -156,6 +165,11 @@ Keep only certain track types, or skip certain track types.
 | `--no-folder` | Disable folder creation for TV shows. |
 | `--no-source` | Remove the source tag from the filename/path. |
 | `--no-mux` | Do not mux; keep individual track files. |
+| `--mux-video` / `--no-mux-video` | Mux video tracks, or save them as separate files beside the muxed file. Defaults to config `muxing.mux_video`. |
+| `--mux-audio` / `--no-mux-audio` | Mux audio tracks, or save them as separate files beside the muxed file. Defaults to config `muxing.mux_audio`. |
+| `--mux-subtitles` / `--no-mux-subtitles` | Mux subtitle tracks, or save them as sidecar files. Defaults to config `muxing.mux_subtitles`. |
+| `--existing-file-policy` | When an output file already exists: `replace` it, `skip` the new one, or `keep_both` with a numbered name. Defaults to config `existing_file_policy` (`replace`). |
+| `--output-template TEXT` | Use this filename template for the current download. The template must use variables supported by the selected title kind. |
 | `--sample` | Download a short sample and write it with a `SAMPLE` tag on the filename in a `Sample` folder inside the output folder. Bare `--sample` = 60 seconds from 2 minutes in; `--sample 0-60` = a custom window in seconds. |
 | `--include-sample` | Download the full title, then also cut a 60 second sample from each muxed file into a `Sample` folder next to it. |
 | `--tag` | Group tag override. |
@@ -256,6 +270,8 @@ unshackle logs in to the service before the search. A service that declares a se
 | `--proxy` | Proxy URI, country or location code, or `provider:region` (e.g. `controld:ca`). |
 | `--local-proxy` | With `--remote`, send the server's search requests through your machine's own connection, or through a `--proxy` that your machine connects to. |
 | `--no-proxy` | Force-disable all proxy use. |
+| `--language` | Language the service uses, e.g. `en-GB`. Default: `services.<TAG>.default_language`. |
+| `--country` | Country the service uses, e.g. `AU`. Default: `services.<TAG>.default_country`. |
 | `--remote` | Search on a remote unshackle server. The server logs in to the service. unshackle sends it your credentials, cookies and cache for the profile, and saves the cache that the server sends back. A service that searches with no login gets none of them. |
 | `--local` | Search with the local service code, also when the config sets `remote: true` for the service. |
 | `--server` | Name a remote server from the `remote_services` config. |

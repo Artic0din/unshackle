@@ -131,8 +131,15 @@ def run_proxy_for(frame: Optional[FrameType]) -> Optional[str]:
 
 
 def fallback_session() -> requests.Session:
-    """A new requests session for a core helper that got no session, on the proxy of the calling service."""
+    """A new requests session for a core helper that got no session, on the proxy of the calling service.
+
+    It applies the network timeouts to each request that passes no ``timeout=``.
+    """
+    from unshackle.core.session import TimeoutHTTPAdapter  # session imports this module
+
     session = requests.Session()
+    session.mount("https://", TimeoutHTTPAdapter())
+    session.mount("http://", TimeoutHTTPAdapter())
     proxy = run_proxy_for(sys._getframe(1))
     if proxy:
         session.proxies.update({"all": proxy})

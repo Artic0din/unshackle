@@ -3,9 +3,10 @@ import time
 from abc import ABCMeta, abstractmethod
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.cookiejar import CookieJar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, Sequence, TypeVar, Union
+from typing import TYPE_CHECKING, Any, Final, Optional, Sequence, TypeVar, Union
 
 if TYPE_CHECKING:
     from unshackle.core.api.input_bridge import InputBridge
@@ -18,7 +19,7 @@ from requests.adapters import HTTPAdapter, Retry
 from rich.padding import Padding
 from rich.rule import Rule
 
-from unshackle.core.approval import ApprovalNotice
+from unshackle.core.approval import ApprovalNotice, format_approval_expiry
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState, AuthMethod
 from unshackle.core.cacher import Cacher
 from unshackle.core.config import config
@@ -31,30 +32,29 @@ from unshackle.core.proxies.resolve import pick_proxy
 from unshackle.core.search_result import SearchResult
 from unshackle.core.session import (
     BACKOFF_FACTOR,
-    CONNECT_TIMEOUT,
     MAX_BACKOFF,
     MAX_RETRIES,
     POOL_MAX_SIZE,
-    READ_TIMEOUT,
     RETRY_METHODS,
     STATUS_FORCELIST,
+    TimeoutHTTPAdapter,
+    network_timeout,
 )
 from unshackle.core.title_cacher import TitleCacher, get_account_hash
 from unshackle.core.titles import Title_T, Titles_T, remap_titles
 from unshackle.core.tracks import Chapters, Tracks
+from unshackle.core.tracks.tracks import at_resolution
 from unshackle.core.tracks.video import Video
 from unshackle.core.utilities import declared_kwargs
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.ip_info import get_ip_info, verify_proxy_exit
 from unshackle.core.utils.redact import mask_proxy
 
-# Default (connect, read) timeout for the requests path, mirroring RnetSession's
-# connect_timeout / read_timeout construction defaults. A per-request timeout= wins.
-DEFAULT_TIMEOUT = (CONNECT_TIMEOUT, READ_TIMEOUT)
+AUTH_ONLY_TITLE: Final[str] = ""
 
 
 class TimeoutSession(requests.Session):
-    """requests.Session applying DEFAULT_TIMEOUT when the caller passes none.
+    """requests.Session applying network_timeout() when the caller passes none.
 
     requests has no native default timeout. Without one, a stalled connect or
     read hangs forever. RnetSession bounds every request through its client's
@@ -66,30 +66,8 @@ class TimeoutSession(requests.Session):
     """
 
     def request(self, *args: Any, **kwargs: Any) -> requests.Response:
-        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
+        kwargs.setdefault("timeout", network_timeout())
         return super().request(*args, **kwargs)
-
-
-class TimeoutHTTPAdapter(HTTPAdapter):
-    """HTTPAdapter applying DEFAULT_TIMEOUT when the caller passes none.
-
-    Backstops :class:`TimeoutSession` for the ``session.send(prepared)`` path,
-    which bypasses ``Session.request``. RnetSession bounds those too through its
-    client, so this keeps parity. A per-request non-None ``timeout=`` wins.
-    ``None`` (unset, or explicitly passed) gets the default, because the adapter
-    cannot distinguish the two, and rnet has no unbounded mode either.
-    """
-
-    __attrs__ = [*HTTPAdapter.__attrs__, "default_timeout"]
-
-    def __init__(self, *args: Any, timeout: Any = DEFAULT_TIMEOUT, **kwargs: Any) -> None:
-        self.default_timeout = timeout
-        super().__init__(*args, **kwargs)
-
-    def send(self, request: requests.PreparedRequest, *args: Any, **kwargs: Any) -> requests.Response:
-        if kwargs.get("timeout") is None:
-            kwargs["timeout"] = getattr(self, "default_timeout", DEFAULT_TIMEOUT)
-        return super().send(request, *args, **kwargs)
 
 
 def grow_session_pool(session: Any, size: int) -> None:
@@ -123,12 +101,19 @@ class TrackRequest:
     Attributes:
         codecs: Requested codecs from CLI. Empty list means no filter (accept any).
         ranges: Requested ranges from CLI. Defaults to [SDR].
+        range_fallback: The ranges come from a range priority list, so one the title lacks is skipped.
+        qualities: Requested heights from CLI. Empty means the best there is.
     """
 
     codecs: list[Video.Codec] = field(default_factory=list)
     ranges: list[Video.Range] = field(default_factory=lambda: [Video.Range.SDR])
     best_available: bool = False
     generate_dv: bool = False
+    range_fallback: bool = False
+    qualities: list[int] = field(default_factory=list)
+    languages: list[str] = field(default_factory=list)
+    excluded_languages: list[str] = field(default_factory=list)
+    exact_lang: bool = False
 
 
 def sanitize_proxy_for_log(uri: Optional[str], mask_host: bool = False) -> Optional[str]:
@@ -182,7 +167,14 @@ class Service(metaclass=ABCMeta):
     def __init__(self, ctx: click.Context) -> None:
         console.print(Padding(Rule(f"[rule.text]Service: {self.__class__.__name__}"), (1, 2)))
 
+        # A request's --language/--country beat services.<TAG>.default_language/default_country. Every caller hands
+        # ctx.obj a config dict of its own, built per run, so writing the result into it never reaches the global
+        # config, and self.config stays the dict a loader such as lend_server_device() refills.
+        params = ctx.parent.params if ctx.parent else {}
         self.config = ctx.obj.config
+        self.default_language: Optional[str] = params.get("language") or self.config.get("default_language")
+        self.default_country: Optional[str] = params.get("country") or self.config.get("default_country")
+        self.config.update(default_language=self.default_language, default_country=self.default_country)
 
         self.log = logging.getLogger(self.__class__.__name__)
 
@@ -201,11 +193,27 @@ class Service(metaclass=ABCMeta):
         range_ = ctx.parent.params.get("range_") if ctx.parent else None
         best_available = ctx.parent.params.get("best_available", False) if ctx.parent else False
         generate_dv = ctx.parent.params.get("generate_dv", False) if ctx.parent else False
+        from unshackle.core.utilities import partition_exclusions
+
+        lang_raw = ctx.parent.params.get("lang") if ctx.parent else ()
+        v_lang_raw = ctx.parent.params.get("v_lang") if ctx.parent else ()
+        lang_inc, lang_excl = partition_exclusions(list(lang_raw or ()))
+        v_lang_inc, v_lang_excl = partition_exclusions(list(v_lang_raw or ()))
+        if lang_excl and not lang_inc:
+            lang_inc = ["orig"]
+        eff_langs = v_lang_inc or lang_inc
+        req_langs = [tok for tok in eff_langs if tok.lower() != "all"]
+        excl_langs = list(dict.fromkeys(v_lang_excl + ([] if v_lang_inc else lang_excl)))
         self.track_request = TrackRequest(
             codecs=list(vcodec) if vcodec else [],
             ranges=list(range_) if range_ else [Video.Range.SDR],
             best_available=bool(best_available),
             generate_dv=bool(generate_dv),
+            range_fallback=bool(ctx.parent.params.get("range_fallback")) if ctx.parent else False,
+            qualities=list(ctx.parent.params.get("quality") or []) if ctx.parent else [],
+            languages=req_langs,
+            excluded_languages=excl_langs,
+            exact_lang=bool(ctx.parent.params.get("exact_lang", False)) if ctx.parent else False,
         )
 
         whose = "the server's" if ctx.parent and ctx.parent.params.get("served") else "your"
@@ -338,6 +346,9 @@ class Service(metaclass=ABCMeta):
         then merges the DV tracks into the HDR10 result. With no DV video and
         ``generate_dv`` requested, it merges the HDR10P tracks instead.
 
+        With ``range_fallback``, a range the title lacks is skipped, and SDR is fetched when no listed
+        range returned a video track, or none at a resolution ``-q`` asked for.
+
         Args:
             title: The title to process.
             fetch_fn: A callable that fetches tracks for a specific codec/range.
@@ -356,6 +367,18 @@ class Service(metaclass=ABCMeta):
 
         codecs: Sequence[Optional[Video.Codec]] = self.track_request.codecs or [None]
         ranges = self.track_request.ranges or [Video.Range.SDR]
+
+        def fetch_range(range_val: Video.Range) -> None:
+            for codec_val in codecs:
+                try:
+                    tracks = fetch_fn(title, codec=codec_val, range_=range_val)
+                except (ValueError, SystemExit) as e:
+                    if self.track_request.best_available or self.track_request.range_fallback:
+                        codec_name = codec_val.name if codec_val else "default"
+                        self.log.warning(f" - {range_val.name}/{codec_name} not available, skipping ({e})")
+                        continue
+                    raise
+                merge(tracks)
 
         for range_val in ranges:
             if range_val == Video.Range.HYBRID:
@@ -386,16 +409,42 @@ class Service(metaclass=ABCMeta):
                         else:
                             merge(hdr10p_tracks)
             else:
-                for codec_val in codecs:
-                    try:
-                        tracks = fetch_fn(title, codec=codec_val, range_=range_val)
-                    except (ValueError, SystemExit) as e:
-                        if self.track_request.best_available:
-                            codec_name = codec_val.name if codec_val else "default"
-                            self.log.warning(f" - {range_val.name}/{codec_name} not available, skipping ({e})")
-                            continue
-                        raise
-                    merge(tracks)
+                fetch_range(range_val)
+
+        if self.track_request.range_fallback and Video.Range.SDR not in ranges:
+            # a priority list that leaves SDR out must still find an SDR-only title, resolution, or language
+            from unshackle.core.utilities import matched_language_tags, matching_languages, resolve_sort_langs
+
+            candidates = list(all_tracks.videos)
+            if self.track_request.excluded_languages:
+                resolved_excl = resolve_sort_langs(
+                    self.track_request.excluded_languages, title.language, exact=self.track_request.exact_lang
+                )
+                dropped = matched_language_tags(
+                    resolved_excl,
+                    [v.language for v in candidates],
+                    self.track_request.exact_lang,
+                    every_variant=True,
+                )
+                candidates = [v for v in candidates if str(v.language) not in dropped]
+            need_sdr = not candidates
+            if not need_sdr and self.track_request.languages:
+                resolved_langs = resolve_sort_langs(
+                    self.track_request.languages, title.language, exact=self.track_request.exact_lang
+                )
+                for tok in resolved_langs:
+                    hits = matching_languages(tok, [v.language for v in candidates], self.track_request.exact_lang)
+                    lang_videos = [v for v in candidates if str(v.language) in hits]
+                    if not lang_videos or any(
+                        not any(at_resolution(v, q) for v in lang_videos) for q in self.track_request.qualities
+                    ):
+                        need_sdr = True
+                        break
+            elif not need_sdr and self.track_request.qualities:
+                need_sdr = any(not any(at_resolution(v, q) for v in candidates) for q in self.track_request.qualities)
+            if need_sdr:
+                self.log.info(" - No listed range has every requested resolution/language, falling back to SDR")
+                fetch_range(Video.Range.SDR)
 
         return all_tracks
 
@@ -486,7 +535,15 @@ class Service(metaclass=ABCMeta):
             publish_authentication(observation)
 
     def wait_for_approval(
-        self, message: str, check: Callable[[], Optional[T]], timeout: float, interval: float = 3.0
+        self,
+        message: str,
+        check: Callable[[], Optional[T]],
+        timeout: float,
+        interval: float = 3.0,
+        *,
+        url: Optional[str] = None,
+        code: Optional[str] = None,
+        expires_at: Optional[Union[str, datetime]] = None,
     ) -> T:
         """Show ``message``, then call ``check`` until it returns a value.
 
@@ -495,8 +552,8 @@ class Service(metaclass=ABCMeta):
         seconds. Raises TimeoutError after ``timeout`` seconds, and RuntimeError when the
         remote session no longer exists. Approval text is transient and never logged.
         """
+        approval = ApprovalNotice(message, url, code, format_approval_expiry(expires_at))
         self.log.info("Waiting for device approval")
-        approval = ApprovalNotice(message)
         if self._input_bridge is not None:
             self._input_bridge.set_approval(approval)
         else:
@@ -665,12 +722,30 @@ class Service(metaclass=ABCMeta):
         titles = self.title_cache.get_cached_titles(
             title_id=str(title_id),
             fetch_function=self.get_titles,
-            region=self.current_region,
+            region=self.title_cache_region,
             account_hash=account_hash,
             no_cache=no_cache,
             reset_cache=reset_cache,
         )
         return self.apply_title_map(titles)
+
+    @property
+    def title_cache_region(self) -> Optional[str]:
+        """The region part of the title cache key: the proxy region plus the resolved language and country.
+
+        One locale's titles never answer another's, such as ``fr``/``FR`` reading a cached ``de``/``DE`` list,
+        or language-only ``fr`` colliding with country-only ``FR`` after lowercasing.
+        """
+        if not self.default_language and not self.default_country:
+            return self.current_region
+        parts = []
+        if self.current_region:
+            parts.append(f"r-{self.current_region}")
+        if self.default_language:
+            parts.append(f"l-{self.default_language}")
+        if self.default_country:
+            parts.append(f"c-{self.default_country}")
+        return "_".join(parts)
 
     def apply_title_map(self, titles: Titles_T) -> Titles_T:
         """
@@ -797,4 +872,4 @@ class Service(metaclass=ABCMeta):
         """
 
 
-__all__ = ("Service", "TrackRequest")
+__all__ = ("AUTH_ONLY_TITLE", "Service", "TrackRequest")

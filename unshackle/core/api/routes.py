@@ -18,6 +18,7 @@ from unshackle.core.api.cdm_devices import (
     reprovision_cdm_device,
     test_cdm_device,
 )
+from unshackle.core.api.download_manager import stop_download_manager
 from unshackle.core.api.errors import (
     APIError,
     APIErrorCode,
@@ -641,6 +642,15 @@ async def search(request: web.Request) -> web.Response:
                       url:
                         type: string
                         description: URL to the title page
+                      image:
+                        type: string
+                        description: Optional URL to artwork or a poster image for the search result
+                      entitlement:
+                        type: string
+                        description: Optional description of whether the viewer's plan includes the title
+                      channel:
+                        type: string
+                        description: Optional partner channel carrying the title
                 count:
                   type: integer
                   description: Number of results returned
@@ -977,6 +987,35 @@ async def download(request: web.Request) -> web.Response:
               no_atmos:
                 type: boolean
                 description: Exclude Atmos audio tracks (default - false)
+              range_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Ranges AUTO tries in order when range is not sent: DV+HDR10+, DV+HDR10, DV, HDR10+, HDR10, VIVID,
+                  HLG, SDR. The service is asked for each, and the best one the title has wins at each resolution
+                  (default - the server's video.range_priority; [] clears it)
+              vcodec_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Video codecs AUTO prefers in order when vcodec is not sent, e.g. ["HEVC", "AVC", "OTHER"]; OTHER
+                  ranks every unlisted codec (default - the server's video.codec_priority; [] clears it)
+              acodec_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Audio formats AUTO prefers in order: ATMOS and the acodec names, e.g. ["ATMOS", "EAC3", "AAC"]
+                  (default - the server's audio.codec_priority; [] clears it)
+              audio_quality_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Channel layouts AUTO prefers in order, bitrate breaking ties, e.g. ["7.1", "5.1", "2.0", "1.0"]
+                  (default - the server's audio.channel_priority; [] clears it)
               wanted:
                 type: array
                 items:
@@ -1038,6 +1077,10 @@ async def download(request: web.Request) -> web.Response:
                 items:
                   type: string
                 description: Languages wanted for forced subtitles, implies forced_subs (a '-' prefix excludes) (default - [])
+              sdh_mode:
+                type: string
+                enum: ["off", "instead", "in_addition"]
+                description: SDH and CC subtitles; off drops them and skips Closed Caption extraction, instead keeps them in place of the plain track of their language, in_addition keeps both (default - subtitle.sdh_mode, else in_addition)
               exact_lang:
                 type: boolean
                 description: A language tag without a region never falls back to another variant; a tag with a region is always exact (default - false)
@@ -1047,6 +1090,12 @@ async def download(request: web.Request) -> web.Response:
               sub_font:
                 type: string
                 description: Font for subtitles converted to ASS, implies sub_format ASS (default - None)
+              subtitle_track_name_template:
+                type: string
+                description: Template for muxed subtitle track names, such as "{name} [{variant}]" (default - None)
+              subtitle_file_name_template:
+                type: string
+                description: Template for sidecar and no-mux subtitle file names without the extension, such as "{base}.{tag}{flag}" (default - None)
               video_only:
                 type: boolean
                 description: Only download video tracks (default - false)
@@ -1144,6 +1193,24 @@ async def download(request: web.Request) -> web.Response:
               no_mux:
                 type: boolean
                 description: Do not mux tracks into a container file (default - false)
+              mux_video:
+                type: boolean
+                description: Mux video tracks, or save them as separate files beside the muxed file. Overrides config `muxing.mux_video` (default - null)
+              mux_audio:
+                type: boolean
+                description: Mux audio tracks, or save them as separate files beside the muxed file. Overrides config `muxing.mux_audio` (default - null)
+              mux_subtitles:
+                type: boolean
+                description: Mux subtitles tracks, or save them as sidecar files beside the muxed file. Overrides config `muxing.mux_subtitles` (default - null)
+              existing_file_policy:
+                type: string
+                nullable: true
+                enum: [replace, skip, keep_both, null]
+                description: When an output file already exists, replace it, skip the new one, or keep both with a numbered name (default - config existing_file_policy, replace)
+              output_template:
+                type: string
+                nullable: true
+                description: Filename template for this job. Omitting it uses the configured template for each title kind.
               include_sample:
                 type: boolean
                 description: Also cut a 60 second sample from each muxed file into a Sample folder next to it (default - false)
@@ -1909,7 +1976,7 @@ async def session_create(request: web.Request) -> web.Response:
     Make a remote session.
     ---
     summary: Make remote session
-    description: Authenticate with a service, get titles, tracks, and chapters in one call
+    description: Start provider authentication with a title or an auth-only session
     requestBody:
       required: true
       content:
@@ -1919,12 +1986,17 @@ async def session_create(request: web.Request) -> web.Response:
             additionalProperties: true
             required:
               - service
-              - title_id
             properties:
               service:
                 type: string
+              auth_only:
+                type: boolean
+                default: false
+                description: Start authentication without selecting a title
               title_id:
                 type: string
+                nullable: true
+                description: Required for title-bound sessions and must be absent or blank for auth-only sessions
               credentials:
                 type: object
                 additionalProperties: true
@@ -2038,6 +2110,9 @@ async def session_create(request: web.Request) -> web.Response:
             schema:
               type: object
               properties:
+                auth_only:
+                  type: boolean
+                  description: Present and true for an auth-only session
                 session_id:
                   type: string
                 service:
@@ -2071,7 +2146,8 @@ async def session_create(request: web.Request) -> web.Response:
       '403':
         description: |
           SERVER_CDM_CAPPED when `quality` asks for more than the server CDM limit and the client
-          reported no local CDM
+          reported no local CDM.
+          FORBIDDEN when local login requires server account access or a server login receives a client proxy URI.
       '401':
         description: Authentication failed
     """
@@ -2147,7 +2223,7 @@ async def session_titles(request: web.Request) -> web.Response:
     Get titles for an authenticated remote session.
     ---
     summary: Get titles
-    description: Fetch titles from the authenticated remote session
+    description: Fetch titles from a title-bound session. Auth-only sessions return HTTP 400.
     parameters:
       - name: session_id
         in: path
@@ -2160,6 +2236,8 @@ async def session_titles(request: web.Request) -> web.Response:
           List of titles.
           After 30 s the route sends 200 and a newline every 30 s. A failure after that time
           arrives as the error body with status 200.
+      '400':
+        description: INVALID_INPUT for an auth-only session
       '404':
         description: Remote session not found
     """
@@ -2205,6 +2283,8 @@ async def session_tracks(request: web.Request) -> web.Response:
           Tracks and chapters for the title.
           After 30 s the route sends 200 and a newline every 30 s. A failure after that time
           arrives as the error body with status 200.
+      '400':
+        description: INVALID_INPUT for an auth-only session
       '404':
         description: Remote session or title not found
     """
@@ -2479,7 +2559,7 @@ async def session_info(request: web.Request) -> web.Response:
     Get remote session info.
     ---
     summary: Remote session info
-    description: Make sure that the remote session is valid, and get metadata
+    description: Get session metadata including auth_only when true
     parameters:
       - name: session_id
         in: path
@@ -2552,6 +2632,12 @@ async def session_prompt_get(request: web.Request) -> web.Response:
                   description: Transient device-approval data; never retain it in logs or history
                   properties:
                     message:
+                      type: string
+                    url:
+                      type: string
+                    code:
+                      type: string
+                    expires_at:
                       type: string
                 authentication:
                   type: object
@@ -3385,6 +3471,12 @@ async def remote_logins(request: web.Request) -> web.Response:
                         properties:
                           message:
                             type: string
+                          url:
+                            type: string
+                          code:
+                            type: string
+                          expires_at:
+                            type: string
                       authentication:
                         type: object
                         nullable: true
@@ -3517,6 +3609,7 @@ def setup_routes(
         add[method](path, handler)
     app.on_response_prepare.append(generic_server_header)
     app.on_shutdown.append(close_tunnels)
+    app.on_shutdown.append(stop_download_manager)
 
 
 async def generic_server_header(request: web.Request, response: web.StreamResponse) -> None:

@@ -44,6 +44,7 @@ from unshackle.core.authentication import (
     AuthenticationObservation,
     AuthenticationState,
 )
+from unshackle.core.cacher import write_cache_file
 from unshackle.core.config import config
 from unshackle.core.console import (
     SyncLive,
@@ -59,8 +60,10 @@ from unshackle.core.drm import BlowfishStripe, cbcs, real_kids
 from unshackle.core.manifests.snapshot import match_track, restore
 from unshackle.core.proxies.resolve import is_loopback
 from unshackle.core.search_result import SearchResult
+from unshackle.core.service import AUTH_ONLY_TITLE
 from unshackle.core.session import MAX_BACKOFF
 from unshackle.core.titles import Title_T, Titles_T, remap_titles
+from unshackle.core.titles.availability import availability_metadata
 from unshackle.core.titles.episode import Episode, Series
 from unshackle.core.titles.movie import Movie, Movies
 from unshackle.core.titles.music import MUSIC_DATA_KEYS, SONG_FIELDS, Album, Song
@@ -624,6 +627,12 @@ def apply_title_fields(title: Title_T, info: Dict[str, Any]) -> None:
             setattr(title, key, info[key])
 
     extra = {k: info[k] for k in ("date", "cover_url") if info.get(k) is not None}
+    series_cover_url = info.get("series_cover_url")
+    if isinstance(title, Episode) and isinstance(series_cover_url, str) and series_cover_url:
+        extra["series_cover_url"] = series_cover_url
+    availability = availability_metadata(info.get("availability"))
+    if availability is not None:
+        extra["availability"] = availability
     music_data = info.get("music_data")
     if isinstance(music_data, dict):
         extra.update({key: music_data[key] for key in MUSIC_DATA_KEYS if key in music_data})
@@ -811,19 +820,38 @@ def remote_service_params(info: dict, data: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in service_options(data, names).items() if v is not None and v is not False}
 
 
+def locale_fields(params: Dict[str, Any]) -> Dict[str, Any]:
+    """The run's ``--language`` / ``--country`` for a server request; an unset one lets the server use its default."""
+    return {key: params[key] for key in ("language", "country") if params.get(key)}
+
+
+def remote_session_title(title: Optional[str], auth_only: bool) -> str:
+    if not isinstance(auth_only, bool):
+        raise TypeError("auth_only must be a boolean")
+    if auth_only:
+        if title is not None and (not isinstance(title, str) or title.strip()):
+            raise ValueError("auth_only sessions must not provide title_id")
+        return AUTH_ONLY_TITLE
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("Missing required parameter: title_id")
+    return title
+
+
 def make_remote_service(
     ctx: click.Context,
     server_name: Optional[str],
     service_tag: str,
-    title_id: str,
+    title_id: Optional[str],
     data: Dict[str, Any],
     apply_overrides: bool = True,
+    auth_only: bool = False,
 ) -> "RemoteService":
     """A RemoteService for one ``remote_services`` server, set up the way ``dl --remote`` sets one up.
 
     ``apply_overrides`` False keeps the per-service ``remote_services.<name>.services`` overrides out of this
     process's global config.
     """
+    title_id = remote_session_title(title_id, auth_only)
     url, api_key, live = resolve_server(server_name)
     own = ci_get(live, service_tag)
     # resolve_server hands back the live config dict; concurrent requests for other tags must not share it
@@ -839,7 +867,9 @@ def make_remote_service(
     services_config["_client_config"] = info.get("client_config")
     services_config["_anonymous_search"] = info.get("anonymous_search")
     params = remote_service_params(info, data)
-    return RemoteService(ctx, service_tag, title_id, url, api_key, services_config, service_params=params)
+    return RemoteService(
+        ctx, service_tag, title_id, url, api_key, services_config, service_params=params, auth_only=auth_only
+    )
 
 
 def load_credentials_for_transport(service_tag: str, profile: Optional[str]) -> Optional[Dict[str, str]]:
@@ -1079,6 +1109,7 @@ class RemoteService:
     ANIME: bool = False
     DAILY: bool = False
     server_cdm_type: str = "widevine"
+    auth_only: bool = False
     # the poller or login that set the shared approval, and so the only one that clears it
     _approval_owner: Optional[object] = None
     # what this service last passed to an approval handler, which cannot be read back like a bridge
@@ -1088,17 +1119,19 @@ class RemoteService:
         self,
         ctx: click.Context,
         service_tag: str,
-        title_id: str,
+        title_id: Optional[str],
         server_url: str,
         api_key: str,
         services_config: dict,
         service_params: Optional[Dict[str, Any]] = None,
+        auth_only: bool = False,
     ) -> None:
+        self.title_id = remote_session_title(title_id, auth_only)
+        self.auth_only = auth_only
         self.__class__.__name__ = service_tag
         console.print(Padding(Rule(f"[rule.text]Service: {service_tag} (Remote)"), (1, 2)))
 
         self.service_tag = service_tag
-        self.title_id = title_id
         self.client = RemoteClient(
             server_url, api_key, services_config.get("_auth_headers"), services_config.get("_timeout")
         )
@@ -1206,7 +1239,7 @@ class RemoteService:
         """Search on the server, which logs in to the service itself with the login material sent here."""
         params = self.ctx.parent.params if self.ctx.parent else {}
         profile = params.get("profile")
-        data: Dict[str, Any] = {"service": self.service_tag, "query": self.title_id}
+        data: Dict[str, Any] = {"service": self.service_tag, "query": self.title_id, **locale_fields(params)}
         if profile:
             data["profile"] = profile
         if not self._anonymous_search:
@@ -1226,8 +1259,18 @@ class RemoteService:
                 self.client.tunnel.stop()
         self.save_returned_cache(response.get("cache") or {}, profile)
         for result in response.get("results") or []:
+            image = result.get("image")
+            entitlement = result.get("entitlement")
+            channel = result.get("channel")
             yield SearchResult(
-                result["id"], result["title"], result.get("description"), result.get("label"), result.get("url")
+                result["id"],
+                result["title"],
+                result.get("description"),
+                result.get("label"),
+                result.get("url"),
+                image=image if isinstance(image, str) else None,
+                entitlement=entitlement if isinstance(entitlement, str) else None,
+                channel=channel if isinstance(channel, str) else None,
             )
 
     def client_login(self, profile: Optional[str]) -> Dict[str, Any]:
@@ -1267,7 +1310,11 @@ class RemoteService:
         proxy = self.ctx.parent.params.get("proxy") if self.ctx.parent else None
         no_proxy = self.ctx.parent.params.get("no_proxy", False) if self.ctx.parent else False
 
-        create_data: Dict[str, Any] = {"service": self.service_tag, "title_id": self.title_id}
+        create_data: Dict[str, Any] = {"service": self.service_tag}
+        if self.auth_only:
+            create_data["auth_only"] = True
+        else:
+            create_data["title_id"] = self.title_id
 
         if self._server_accounts is None:
             create_data.update(self.client_login(profile))
@@ -1342,6 +1389,9 @@ class RemoteService:
                 create_data["best_available"] = True
             if self.ctx.parent.params.get("generate_dv"):
                 create_data["generate_dv"] = True
+            if self.ctx.parent.params.get("range_fallback"):
+                create_data["range_fallback"] = True
+            create_data.update(locale_fields(self.ctx.parent.params))
             # Services pick the manifests to fetch from these. They go in their own
             # object: flat, a service option with the same name would take them (or override them).
             # An empty list is sent as-is, because only an absent key falls back to the dl default.
@@ -1586,24 +1636,25 @@ class RemoteService:
         try:
             with recovering():
                 self.authenticate(credential=self.credential)
-                listing = self.client.get(f"/api/session/{self._session_id}/titles").get("titles", [])
-                fresh_titles = [build_title(t, self.service_tag, self.title_id) for t in listing]
-                for old in self._titles or []:
-                    same = [t for t in fresh_titles if title_key(t) == title_key(old)]
-                    if len(same) == 1 and str(same[0].id) != str(old.id):
-                        self._title_alias[str(old.id)] = str(same[0].id)
-                title = self._current_title
-                if title is not None:
-                    held = self._tracks_by_title.pop(str(title.id), None)
-                    try:
-                        fresh = list(self.get_tracks(title))
-                    finally:  # dl holds the old track objects, so the cache keeps them
-                        if held is not None:
-                            self._tracks_by_title[str(title.id)] = held
-                    for track in held or []:
-                        match = match_track(track, fresh)
-                        if match is not None and str(match.id) != str(track.id):
-                            self._track_alias[str(track.id)] = str(match.id)
+                if not self.auth_only:
+                    listing = self.client.get(f"/api/session/{self._session_id}/titles").get("titles", [])
+                    fresh_titles = [build_title(t, self.service_tag, self.title_id) for t in listing]
+                    for old in self._titles or []:
+                        same = [t for t in fresh_titles if title_key(t) == title_key(old)]
+                        if len(same) == 1 and str(same[0].id) != str(old.id):
+                            self._title_alias[str(old.id)] = str(same[0].id)
+                    title = self._current_title
+                    if title is not None:
+                        held = self._tracks_by_title.pop(str(title.id), None)
+                        try:
+                            fresh = list(self.get_tracks(title))
+                        finally:  # dl holds the old track objects, so the cache keeps them
+                            if held is not None:
+                                self._tracks_by_title[str(title.id)] = held
+                        for track in held or []:
+                            match = match_track(track, fresh)
+                            if match is not None and str(match.id) != str(track.id):
+                                self._track_alias[str(track.id)] = str(match.id)
         except RemoteError as e:
             if e.kind not in RECOVERABLE:
                 raise
@@ -1697,12 +1748,8 @@ class RemoteService:
             raise
         finally:
             self.close_cdm_sessions()
-            if self.auth_approval is not None:
-                self.auth_approval = None
-                if self._input_bridge is not None:
-                    self._input_bridge.set_approval(None)
-                else:
-                    show_approval(None)
+            if self.auth_approval is not None or self._approval_owner is self:
+                self.auth_approval = self.relay_approval(None, self.auth_approval, self)
             current = getattr(self, "auth_observation", None)
             if current is not None and not current.is_terminal:
                 self.set_authentication_observation(None)
@@ -1886,6 +1933,8 @@ class RemoteService:
         sessions.clear()
 
     def get_titles(self) -> Titles_T:
+        if self.auth_only:
+            raise RuntimeError("Auth-only remote sessions do not support title discovery")
         if self._titles is not None:
             return self._titles
         try:
@@ -2414,8 +2463,7 @@ class RemoteService:
                     continue
                 # Not with_suffix: that would turn the key "keys.v2" into "keys.json".
                 target = cache_dir / f"{safe_name}.json"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(decompressed)
+                write_cache_file(target, decompressed)
                 saved += 1
             except Exception as e:
                 self.log.warning(f"Failed to save returned cache file '{safe_name}': {e}")
