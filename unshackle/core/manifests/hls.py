@@ -874,8 +874,8 @@ class HLS:
             Parameters:
                 include_this_segment: Whether to include the current segment in the
                     list of segments to merge and decrypt. This should be False if
-                    decrypting on EXT-X-KEY changes, or True when decrypting on the
-                    last segment.
+                    decrypting where a new span starts (a new EXT-X-KEY tag or init
+                    segment), or True when decrypting on the last segment.
 
             Returns the decrypted path.
             """
@@ -954,8 +954,8 @@ class HLS:
             Parameters:
                 include_this_segment: Whether to include the current segment in the
                     list of segments to merge and decrypt. This should be False if
-                    decrypting on EXT-X-KEY changes, or True when decrypting on the
-                    last segment.
+                    decrypting where a new span starts (a new EXT-X-KEY tag or init
+                    segment), or True when decrypting on the last segment.
                 include_map_data: Whether to prepend the init map data before the
                     segment files when merging.
             """
@@ -980,7 +980,6 @@ class HLS:
                 i += 1
                 new_span = i in plan.keys
                 key = plan.keys.get(i)
-                key_changed = bool(new_span and i and encryption_data and encryption_data[0] != key)
 
                 if isinstance(track, Subtitle):
                     segment_file_ext = get_extension(segment.uri) or ""
@@ -1008,8 +1007,8 @@ class HLS:
                     discon_i += 1
                     range_offset = 0  # TODO: Should this be reset or not?
                     map_data = None
-
-                if key_changed and master.segments[real_i - 1] in unwanted_segments:
+                elif new_span and i and encryption_data:
+                    # the span before decrypts with its own init segment and DRM, before this span replaces them
                     decrypt(include_this_segment=False)
 
                 if segment.init_section and (not map_data or segment.init_section != map_data[0]):
@@ -1017,12 +1016,10 @@ class HLS:
                     map_data = (segment.init_section, init_content)
 
             if new_span:
-                if key_changed:
-                    decrypt(include_this_segment=False)
-
                 if key is None:
                     encryption_data = (None, session_drm) if isinstance(session_drm, CustomDRM) else None
-                elif not encryption_data or encryption_data[0] != key:
+                elif i or not encryption_data:
+                    # a later init segment can name another Key ID under the same tag; the plan licenses each pair once
                     previous = encryption_data[1] if encryption_data else None
                     encryption_data = (key, plan.switch(ctx, key, previous, map_data))
 
@@ -1436,8 +1433,8 @@ class HLS:
 
         A real first Key ID adds each other real tenc Key ID once, in playlist order. Empty when `only_unsupported_keys`
         is false of `manifest`, or when the init segment changes with no EXT-X-DISCONTINUITY: the merge splits there
-        only on a changed EXT-X-KEY. The pssh boxes count only in a one-key playlist, as `get_stitched_kids` reads them:
-        an all-zero tenc takes any content key.
+        only where an EXT-X-KEY tag is in force, and a bridged track keeps none. The pssh boxes count only in a one-key
+        playlist, as `get_stitched_kids` reads them: an all-zero tenc takes any content key.
         """
         keyed = [span for span in key_spans(manifest, segments) if span.init_section and HLS.encrypts(span.keys)]
         if not keyed or not HLS.only_unsupported_keys(manifest):
