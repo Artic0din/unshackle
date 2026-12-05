@@ -328,6 +328,14 @@ def test_omdb_picks_the_result_named_like_the_title_without_its_year(monkeypatch
     assert omdb_search(monkeypatch, "Lost (2010)", 2010, found)[0] == "tt1"
 
 
+def test_omdb_skips_a_closer_result_that_fails_the_title_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    found = [
+        {"Title": "Run 3D", "Year": "2023", "imdbID": "tt2"},
+        {"Title": "Run 2023", "Year": "2023", "imdbID": "tt1"},
+    ]
+    assert omdb_search(monkeypatch, "Run 2023", 2023, found)[0] == "tt1"
+
+
 @YEAR_IN_THE_NAME
 def test_simkl_searches_for_and_accepts_a_title_without_its_year(
     monkeypatch: pytest.MonkeyPatch, title: str, year: int, query: str

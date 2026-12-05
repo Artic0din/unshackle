@@ -97,6 +97,9 @@ class OMDBProvider(MetadataProvider):
                 candidate_year = parse_year(candidate.get("Year"))
                 if year and candidate_year and abs(year - candidate_year) > 1:
                     continue
+                # a closer name can still fail the title check, so rank only results that pass it
+                if not result_matches(MetadataResult(title=name, year=candidate_year), title, year):
+                    continue
                 best_ratio = ratio
                 best_match = candidate
 
@@ -106,9 +109,6 @@ class OMDBProvider(MetadataProvider):
 
         result_title = best_match.get("Title")
         result_year = parse_year(best_match.get("Year"))
-        if not result_title or not result_matches(MetadataResult(title=result_title, year=result_year), title, year):
-            self.log.debug("OMDb title mismatch: searched %r, got %r", title, result_title)
-            return None
 
         imdb_id = best_match.get("imdbID")
         self.log.debug("OMDb -> %s (ID %s)", result_title, imdb_id)
