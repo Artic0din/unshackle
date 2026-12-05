@@ -189,16 +189,27 @@ def test_a_caption_under_the_code_is_ignored() -> None:
     assert read_qr_image(encode_png((0,), (255,), colour=0, caption=True)) == URL
 
 
-def test_an_image_over_the_size_limit_is_not_decoded(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("width", "height", "depth", "colour", "channels"),
+    [
+        pytest.param(1500, 1500, 16, 6, 4, id="too-many-bytes"),
+        # a 1-bit PNG packs eight pixels a byte, so it passes the byte limit with millions of rows or pixels
+        pytest.param(1, 8_000_000, 1, 0, 1, id="tall-narrow"),
+        pytest.param(4100, 4100, 1, 0, 1, id="too-many-pixels"),
+    ],
+)
+def test_an_image_outside_the_size_limits_is_not_decoded(
+    monkeypatch, width: int, height: int, depth: int, colour: int, channels: int
+) -> None:
     from unshackle.core.utils import qr_read
 
     def no_unfilter(*args: object) -> None:
-        raise AssertionError("decoded an image over the limit")
+        raise AssertionError("built the rows of an image outside the size limits")
 
     monkeypatch.setattr(qr_read, "_unfilter", no_unfilter)
-    side = 2100
-    header = struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0)
-    assert read_qr_image(png_file(header, bytes((side * 4 + 1) * side))) is None
+    header = struct.pack(">IIBBBBB", width, height, depth, colour, 0, 0, 0)
+    stride = (width * channels * depth + 7) // 8
+    assert read_qr_image(png_file(header, bytes((stride + 1) * height))) is None
 
 
 def interlaced(png: bytes) -> bytes:

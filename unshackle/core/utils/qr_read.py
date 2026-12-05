@@ -6,6 +6,9 @@ import zlib
 from segno import consts, encoder
 
 MAX_RAW_BYTES = 1 << 24
+# 2048 x 2048: a low-depth PNG packs many pixels a byte, so the byte limit alone does not bound the rows
+MAX_PIXELS = 1 << 22
+MIN_SIDE = 21  # the modules per side of the smallest QR code, version 1
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
@@ -47,7 +50,13 @@ def _grey_rows(data: bytes) -> list[bytes]:
     channels = CHANNELS[colour]
     bpp = max(1, channels * depth // 8)
     stride = (width * channels * depth + 7) // 8
-    if interlace or depth not in (1, 2, 4, 8, 16) or not width or not 0 < (stride + 1) * height <= MAX_RAW_BYTES:
+    if (
+        interlace
+        or depth not in (1, 2, 4, 8, 16)
+        or min(width, height) < MIN_SIDE
+        or width * height > MAX_PIXELS
+        or (stride + 1) * height > MAX_RAW_BYTES
+    ):
         raise ValueError("unsupported PNG")
     raw = zlib.decompressobj().decompress(b"".join(idat), (stride + 1) * height)
     if len(raw) < (stride + 1) * height:
