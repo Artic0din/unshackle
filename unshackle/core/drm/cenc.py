@@ -74,7 +74,7 @@ def key_data(key: Any) -> str:
 
 
 def init_kid(init_data: bytes) -> UUID | None:
-    """The track's own KID: FFprobe's enc_key_id, then the first real tenc KID, then the first real PIFF tenc KID.
+    """The track's own KID: the first real KID of FFprobe's enc_key_id, then of the tenc, then of the PIFF tenc.
 
     A pssh box is no source, because it can name the KIDs of other renditions too. The PIFF box is read by
     offset, and only when its AlgorithmID is not 0 (clear): pymp4 parses it but cannot build it again, so
@@ -86,16 +86,16 @@ def init_kid(init_data: bytes) -> UUID | None:
         probe = {}
     for stream in (probe or {}).get("streams") or []:
         enc_key_id = stream.get("tags", {}).get("enc_key_id")
-        if enc_key_id:
-            return UUID(bytes=base64.b64decode(enc_key_id))
+        if enc_key_id and (probe_kid := UUID(bytes=base64.b64decode(enc_key_id))) not in PLACEHOLDER_KIDS:
+            return probe_kid
     for tenc in get_boxes(init_data, b"tenc"):
-        if tenc.key_ID.int != 0:
+        if tenc.key_ID not in PLACEHOLDER_KIDS:
             return tenc.key_ID
     marker = b"uuid" + PIFF_TENC
     at = init_data.find(marker)
     while at != -1:
         kid = init_data[at + 28 : at + 44]
-        if len(kid) == 16 and any(kid) and init_data[at + 26]:
+        if len(kid) == 16 and UUID(bytes=kid) not in PLACEHOLDER_KIDS and init_data[at + 26]:
             return UUID(bytes=kid)
         at = init_data.find(marker, at + 1)
     return None

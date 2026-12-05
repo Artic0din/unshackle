@@ -11,7 +11,7 @@ from typing import Any
 
 from unshackle.core import binaries
 from unshackle.core.config import config
-from unshackle.core.drm import CustomDRM, real_kids
+from unshackle.core.drm import CustomDRM
 from unshackle.core.drm.clearkey_cenc import ClearKeyCENC
 from unshackle.core.drm.key_args import _hex
 from unshackle.core.drm.playready import PlayReady
@@ -49,7 +49,7 @@ class SegmentPool:
     """Decrypts segments on a thread pool as they arrive; a subclass decrypts one segment file into another."""
 
     track_keys: list[str]
-    """The KID:KEY pairs that decrypt the segments: a resume reuses a decrypted segment only with the same pairs."""
+    """The ID:KEY pairs that decrypt the segments: a resume reuses a decrypted segment only with no pair the prior run lacked."""
 
     def __init__(self, workers: int | None = None) -> None:
         cap = config.decryption_concurrency or MAX_WORKERS
@@ -122,11 +122,8 @@ class SegmentDecrypter(SegmentPool):
         self.drm = drm
         track_kids = kidless_track_kids(init_data)
         self.key_args = drm.mp4decrypt_key_args(track_kids)
-        keys = drm.content_keys
-        self.track_keys = sorted(
-            f"{_hex(kid)}:{_hex(keys[kid])}" for kid in {*real_kids(drm), *track_kids.values()} if kid in keys
-        )
-        """The KID:KEY pairs of the KIDs this track names: a licence can return keys for other tracks too."""
+        self.track_keys = sorted(self.key_args[1::2])
+        """Every ID:KEY pair mp4decrypt gets, so a change to any key it may use stops a resume reusing a segment."""
 
         work_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir = Path(tempfile.mkdtemp(prefix="segdec-", dir=work_dir))

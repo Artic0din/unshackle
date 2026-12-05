@@ -31,8 +31,10 @@ def segment_key(keys: list[m3u8.model.Key], cdm: object, drm_preference: str | N
 class HlsKeyPlan:
     """Which EXT-X-KEY tag, Key ID and DRM decrypt each keyed span of the wanted segments of an HLS track.
 
-    `keys` maps the start of each keyed span to its EXT-X-KEY tag. `drm` is the DRM in force before the first
-    tag: the track's own DRM or a FairPlay bridge stub, until `license` puts the DRM of the first tag in its place.
+    `keys` maps the start of each keyed span to its EXT-X-KEY tag, and the start of an untagged first span to None
+    when a later span has a tag, so the download keeps that clear lead out of every decrypt pass. `drm` is the DRM
+    in force before the first tag: the track's own DRM or a FairPlay bridge stub, until `license` puts the DRM of
+    the first tag in its place.
     Each pair of tag and init Key ID gets one DRM and one licence.
     """
 
@@ -80,6 +82,8 @@ class HlsKeyPlan:
 
         spans = key_spans(manifest, wanted_segments)
         keys = {span.start: segment_key(span.keys, cdm, track.drm_preference) for span in spans if span.keys}
+        if keys and not spans[0].keys:
+            keys = {spans[0].start: None, **keys}
         first_init = next((segment.init_section for segment in manifest.segments if segment.init_section), None)
         return cls(track, session, read_init, spans, keys, drm, first_init)
 

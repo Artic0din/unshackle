@@ -28,18 +28,30 @@ class FakeServer:
         self.active = 0
         self.overlaps = 0
         self.down = False
+        self.connections: list[FakeConnection] = []
+        self.closes = 0
         self.guard = threading.Lock()
 
     def connect(self, **kwargs: Any) -> FakeConnection:
         self.connects += 1
         self.kwargs = kwargs
-        return FakeConnection(self, kwargs["db"])
+        self.connections.append(FakeConnection(self, kwargs["db"]))
+        return self.connections[-1]
+
+    def drop_connections(self, error: pymysql.err.Error) -> None:
+        """Every open connection now fails its queries with *error*, as after a NAT or VPN drops it."""
+        for connection in self.connections:
+            connection.dropped_with = error
 
 
 class FakeConnection:
     def __init__(self, server: FakeServer, db: str) -> None:
         self.server = server
         self.db = db
+        self.dropped_with: pymysql.err.Error | None = None
+
+    def close(self) -> None:
+        self.server.closes += 1
 
     def ping(self, reconnect: bool = True) -> None:
         self.server.pings += 1
@@ -67,6 +79,8 @@ class FakeCursor:
             self.server.active -= 1
 
     def execute(self, sql: str, args: Any = ()) -> None:
+        if self.connection.dropped_with:
+            raise self.connection.dropped_with
         tables = self.server.tables
         if sql == "SHOW GRANTS":
             self.rows = [{"Grants": "GRANT ALL PRIVILEGES ON *.* TO `user`@`%`"}]
@@ -176,6 +190,23 @@ def test_a_server_that_goes_down_is_skipped_for_the_rest_of_the_run(
     assert vaults.unreachable == set(vaults.vaults)
     server.down = False
     assert vaults.vaults[0].get_key(KID, "EXAMPLE") == KEY
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(pymysql.err.OperationalError(2013, "Lost connection to MySQL server during query"), id="lost"),
+        pytest.param(pymysql.err.InterfaceError(0, ""), id="closed"),
+    ],
+)
+def test_the_call_after_a_lost_connection_reconnects(server: FakeServer, error: pymysql.err.Error) -> None:
+    vault = make_vault()
+    server.drop_connections(error)
+
+    with pytest.raises(type(error)):
+        vault.get_key(KID, "EXAMPLE")
+    assert vault.get_key(KID, "EXAMPLE") == KEY
+    assert (server.connects, server.closes) == (2, 1)
 
 
 def test_get_keys_frees_the_connection_before_it_yields(server: FakeServer) -> None:

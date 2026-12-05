@@ -15,7 +15,15 @@ from filelock import FileLock
 
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY, DownloadCancelled
-from unshackle.core.temp import LOCK_NAME, RESUME_STASH, STASH_MAX_AGE, resume_stash, sweep_task_dirs, task_temp_dir
+from unshackle.core.temp import (
+    LOCK_NAME,
+    RESUME_STASH,
+    STALE_GRACE,
+    STASH_MAX_AGE,
+    resume_stash,
+    sweep_task_dirs,
+    task_temp_dir,
+)
 from unshackle.core.tracks import Video
 from unshackle.core.tracks.segment_store import DownloadMode, SegmentStore
 
@@ -261,6 +269,92 @@ def test_existing_stash_target_is_left_alone(temp_root, monkeypatch):
         assert save_dir.exists()
 
 
+def test_a_restore_during_the_stash_claims_nothing(temp_root, monkeypatch):
+    """A concurrent run that restores while a failed run stashes must not take the entry before its sidecar lands."""
+    monkeypatch.setattr(config, "continue_downloads", True)
+    with task_temp_dir() as task_dir:
+        failed = task_dir / SEG_NAME
+        seed(SimpleNamespace(save_dir=failed))
+        restored = task_dir / "next_run" / SEG_NAME
+        restored.parent.mkdir()
+        replace = Path.replace
+        interleaved: list[bool] = []
+
+        def restore_after_the_first_move(self: Path, target: Path) -> Path:
+            moved = replace(self, target)
+            if not interleaved:
+                interleaved.append(True)
+                store(restored).restore()
+            return moved
+
+        monkeypatch.setattr(Path, "replace", restore_after_the_first_move)
+        store(failed).abandon()
+        monkeypatch.setattr(Path, "replace", replace)
+
+        assert interleaved == [True]
+        assert not restored.exists()
+
+        store(restored).restore()
+        assert (restored / "0.mp4").read_bytes() == b"complete segment"
+        assert open_store(restored)
+
+
+def test_a_long_nested_stash_is_not_taken_for_one_that_died(temp_root, monkeypatch):
+    """HLS keeps its segments in a nested directory, and a move there leaves the in-progress directory's mtime alone.
+
+    A second failed run of the same track that stashes after the first has moved files for STALE_GRACE must
+    leave the first stash whole.
+    """
+    monkeypatch.setattr(config, "continue_downloads", True)
+    with task_temp_dir() as task_dir:
+        first, second = (task_dir / run / SEG_NAME for run in ("first", "second"))
+        for save_dir in (first, second):
+            open_store(save_dir)
+            (save_dir / "segments").mkdir()
+            for index in (0, 1):
+                (save_dir / "segments" / f"{index}.mp4").write_bytes(save_dir.parent.name.encode())
+        building = temp_root / RESUME_STASH / f"{SEG_NAME}.tmp"
+        replace = Path.replace
+        moves: list[Path] = []
+
+        def moves_past_the_grace(self: Path, target: Path) -> Path:
+            if first in self.parents:
+                moves.append(self)
+                if len(moves) == 2:
+                    store(second).abandon()
+                stamp = time.time() - STALE_GRACE - 1
+                with contextlib.suppress(OSError):
+                    os.utime(building, (stamp, stamp))
+            return replace(self, target)
+
+        monkeypatch.setattr(Path, "replace", moves_past_the_grace)
+        store(first).abandon()
+        monkeypatch.setattr(Path, "replace", replace)
+
+    stashed = temp_root / RESUME_STASH / SEG_NAME
+    assert len(moves) == 2
+    assert [path.read_bytes() for path in sorted((stashed / "segments").iterdir())] == [b"first", b"first"]
+    assert store(stashed).sidecar.exists()
+
+
+def test_a_stash_that_died_part_way_does_not_block_the_next_one(temp_root, monkeypatch):
+    monkeypatch.setattr(config, "continue_downloads", True)
+    died = temp_root / RESUME_STASH / f"{SEG_NAME}.tmp"
+    died.mkdir(parents=True)
+    (died / "9.mp4").write_bytes(b"from the run that died")
+    stamp = time.time() - STALE_GRACE - 60
+    os.utime(died, (stamp, stamp))
+
+    with task_temp_dir():
+        with pytest.raises(RuntimeError):
+            run_download(monkeypatch, failing_parser)
+
+    stashed = temp_root / RESUME_STASH / SEG_NAME
+    assert sorted(path.name for path in stashed.iterdir()) == ["0.mp4"]
+    assert store(stashed).sidecar.exists()
+    assert not died.exists()
+
+
 def test_restore_is_a_noop_without_stash_or_with_present_dir(temp_root, monkeypatch):
     monkeypatch.setattr(config, "continue_downloads", True)
     with task_temp_dir() as task_dir:
@@ -395,14 +489,15 @@ def test_stash_refreshes_mtime(temp_root, monkeypatch):
 def test_a_partial_still_open_does_not_block_the_stash(temp_root, monkeypatch):
     """On Windows a worker that still writes a partial file after the failure blocks the rename of its directory.
 
-    The directory patches emulate that, so a stash that renames the directory finds nothing stashed.
+    The directory patches emulate that for a directory holding a partial file, so a stash that renames the
+    directory finds nothing stashed.
     """
     monkeypatch.setattr(config, "continue_downloads", True)
     rename, replace, unlink = Path.rename, Path.replace, Path.unlink
 
     def refuse_dir(move):
         def windows(self, target):
-            if self.is_dir():
+            if self.is_dir() and any(self.rglob("*.!dev")):
                 raise PermissionError(5, "Access is denied", str(self))
             return move(self, target)
 

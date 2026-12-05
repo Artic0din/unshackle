@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 
+from tests.core.test_zero_kid_fallback import _widevine
 from unshackle.core import binaries
 from unshackle.core.drm.segment_decrypt import SegmentDecrypter
 from unshackle.core.tracks.segment_store import decrypted
@@ -92,3 +93,28 @@ def test_failure_reraises_and_leaves_no_temp_files(tmp_path: Path, monkeypatch: 
 
     assert [p.name for p in segment_dir.iterdir()] == ["000.mp4"]
     assert not decrypter.work_dir.exists()
+
+
+SIBLING = UUID(hex="33333333333333333333333333333333")
+
+
+def resume_keys(kid: UUID, keys: dict[UUID, str], work: Path) -> list[str]:
+    """The resume keys of a segment decrypter for a Widevine DRM that names ``kid`` and holds ``keys``."""
+    drm = _widevine(kid)
+    drm.content_keys.update(keys)
+    decrypter = SegmentDecrypter(drm, b"init-data", work)
+    decrypter.close()
+    return decrypter.track_keys
+
+
+@pytest.mark.parametrize(
+    "kid, before, after",
+    [
+        pytest.param(KID, {KID: KEY, SIBLING: "44" * 16}, {KID: KEY, SIBLING: "55" * 16}, id="sibling key"),
+        pytest.param(UUID(int=0), {SIBLING: "44" * 16}, {SIBLING: "55" * 16}, id="sole key, no named KID"),
+    ],
+)
+def test_a_change_to_any_key_the_decrypter_passes_changes_its_resume_keys(
+    tmp_path: Path, stub_mp4decrypt: Path, kid: UUID, before: dict[UUID, str], after: dict[UUID, str]
+) -> None:
+    assert resume_keys(kid, before, tmp_path) != resume_keys(kid, after, tmp_path)

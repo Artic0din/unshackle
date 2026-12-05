@@ -116,12 +116,18 @@ class ServerMessages:
                 self.recent_logs.append(message.strip())
                 self.log_seq = seq
 
-    def answer_cdm(self, call: dict[str, Any]) -> dict[str, Any]:
-        """Run one of the server's CDM calls on this machine's device; both adapters share its CDM sessions."""
+    def answer_cdm(self, call: dict[str, Any], stopped: Callable[[], bool] | None = None) -> dict[str, Any]:
+        """Run one of the server's CDM calls on this machine's device; both adapters share its CDM sessions.
+
+        A poller passes *stopped*: once it is true, the call is refused, as no cleanup would close a session it opens.
+        """
         from unshackle.core.cdm.client_relay import answer_cdm_call
 
-        with self.cdm_lock:
-            answer = answer_cdm_call(self.service.local_cdm, call, self.cdm_sessions)
+        with self.cdm_lock:  # the lock close_cdm_sessions holds, so the stop check cannot race the cleanup
+            if stopped is not None and stopped():
+                answer: dict[str, Any] = {"error": "the CDM poller has stopped"}
+            else:
+                answer = answer_cdm_call(self.service.local_cdm, call, self.cdm_sessions)
         self.service.log.debug(
             f"Answered a server CDM call: {call.get('op')} ({'refused' if 'error' in answer else 'ok'})"
         )
@@ -379,7 +385,9 @@ class PollingChannel:
                 call = reply.get("cdm_call")
                 if isinstance(call, dict):
                     with quiet():
-                        self.answer(json.dumps(self.messages.answer_cdm(call)))
+                        # the latest poller's stop: a request still in flight closes the session the call opens
+                        answer = self.messages.answer_cdm(call, lambda: self.cdm_stop.is_set())
+                        self.answer(json.dumps(answer))
                 with quiet():  # a service can ask for a device approval after login too
                     self.messages.relay_approval(reply.get("approval"), stop)
             # RuntimeError: a bridge with no user refuses the approval, and the poller must keep answering CDM calls

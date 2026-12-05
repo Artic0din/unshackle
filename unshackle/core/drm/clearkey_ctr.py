@@ -98,19 +98,20 @@ class ClearKeyCTR:
 
 
 def rewrite_paged(path: Path) -> None:
-    """Replace a decrypted paged AAC file with the M4A file MP4Box makes of it, or with one ADTS stream.
+    """Convert a decrypted paged AAC staging file to M4A or ADTS.
 
     The M4A file declares HE-AACv2, and its edit list skips the coder delay and ends at the sample count of the header
     page. Without MP4Box, or when its step fails, the file is one ADTS stream, which declares AAC-LC.
     """
     data = path.read_bytes()
-    stream = to_adts(data)
-    tool, timing = binaries.MP4Box, cut(data)
+    tool = binaries.MP4Box
+    timing = cut(data) if tool else None
     if tool and timing:
         delay, true, rate = timing
         adts, output = path.with_suffix(".paged.aac"), path.with_suffix(".paged.m4a")
         try:
-            adts.write_bytes(stream)
+            with adts.open("wb") as stream:
+                stream.writelines(to_adts(data))
             run_step(
                 [
                     tool,
@@ -134,9 +135,11 @@ def rewrite_paged(path: Path) -> None:
         finally:
             adts.unlink(missing_ok=True)
             output.unlink(missing_ok=True)
-    if not tool:
+    elif not tool:
         log.debug(f"MP4Box not found, {path.name} stays one ADTS stream")
-    path.write_bytes(stream)
+    # The paged bytes are in memory and the caller still holds the ciphertext, so the staging file is rewritten.
+    with path.open("wb") as stream:
+        stream.writelines(to_adts(data))
 
 
 def whole_file_cipher(track: Any) -> ClearKeyCTR | None:

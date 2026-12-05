@@ -368,6 +368,8 @@ def test_shaka_non_zero_exit_raises(
 
     with pytest.raises(subprocess.CalledProcessError):
         drm.decrypt_with_shaka_packager(path)
+    assert path.read_bytes() == b"encrypted"
+    assert not (tmp_path / "track_decrypted.mp4").exists()
 
 
 class FakePackager:
@@ -410,13 +412,13 @@ def shaka_run(tmp_path: Path, make: Callable[[], Any], raises: type[BaseExceptio
 @pytest.mark.parametrize("make", DRMS)
 @pytest.mark.usefixtures("fake_packager")
 def test_every_drm_passes_the_fake_clock(tmp_path: Path, make: Callable[[], Any]) -> None:
-    shaka_run(tmp_path, make, FileNotFoundError)
+    shaka_run(tmp_path, make, RuntimeError)
     assert "--use_fake_clock_for_muxer" in FakePackager.argv
 
 
 @pytest.mark.usefixtures("fake_packager")
 def test_clearkey_gives_no_zero_kid_fallback(tmp_path: Path) -> None:
-    shaka_run(tmp_path, lambda: ClearKeyCENC(kids=[A]), FileNotFoundError)
+    shaka_run(tmp_path, lambda: ClearKeyCENC(kids=[A]), RuntimeError)
     assert FakePackager.argv[FakePackager.argv.index("--keys") + 1] == f"label=0:key_id={A.hex}:key={KEY}"
 
 
@@ -449,6 +451,21 @@ def test_a_skipped_shaka_stream_keeps_the_input(tmp_path: Path, make: Callable[[
     drm.decrypt_with_shaka_packager(path)
 
     assert path.read_bytes() == b"encrypted"
+    assert not stray.exists()
+
+
+@pytest.mark.usefixtures("fake_packager")
+@pytest.mark.parametrize("make", DRMS)
+def test_a_shaka_run_without_output_keeps_the_input_over_a_stale_output(
+    tmp_path: Path, make: Callable[[], Any]
+) -> None:
+    stray = tmp_path / "track_decrypted.mp4"
+    stray.write_bytes(b"PARTIAL")
+
+    error = shaka_run(tmp_path, make, RuntimeError)
+
+    assert str(error) == f"shaka-packager failed: output file {stray} is missing or empty"
+    assert categorize_exception(error).error_code == APIErrorCode.DRM_ERROR
     assert not stray.exists()
 
 
