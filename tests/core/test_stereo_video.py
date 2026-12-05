@@ -11,15 +11,17 @@ from typing import Any
 import pytest
 from langcodes import Language
 
-from unshackle.commands.dl import dl, hybrid_plan
+from unshackle.commands.dl import dl
 from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.drm.verify import decrypter_for
 from unshackle.core.manifests import DASH, HLS
+from unshackle.core.mux_step import hybrid_plan
 from unshackle.core.titles.movie import Movie
 from unshackle.core.tracks import Audio, Chapter, Chapters, Track, Tracks, Video
 from unshackle.core.tracks import tracks as tracks_module
 from unshackle.core.tracks.tracks import pick_video
+from unshackle.core.wire import track_from_dict, track_to_dict
 
 VIDEO_IDS = itertools.count()
 
@@ -59,7 +61,7 @@ def test_hls_marks_stereo_tracks_from_the_layout_or_the_codec() -> None:
 def test_a_stereo_track_lists_as_3d_and_keeps_the_flag_through_to_dict() -> None:
     video = Video(url="https://x/v.mp4", language="en", codec=Video.Codec.HEVC, range_=Video.Range.DV, stereo=True)
     assert str(video).startswith("VID | [H.265, DV, 3D] |")
-    assert Video.from_dict(video.to_dict()).stereo
+    assert track_from_dict(track_to_dict(video)).stereo
 
 
 def stereo_video(tmp_path: Path, stereo: bool = True, **kwargs: Any) -> Video:
@@ -282,6 +284,23 @@ def test_mp4_names_skip_the_extra_tracks_of_a_3d_video_file(tmp_path: Path, mp4b
     Tracks([video, audio])._mux_mp4(title="Film", output_path=tmp_path / "out.mkv")
     command = mp4box_commands[0]
     assert command[command.index("-name") + 1] == "3=English"
+
+
+def test_an_mp4_mux_adds_only_the_own_stream_of_each_file(tmp_path: Path, mp4box_commands: list[list[str]]) -> None:
+    video = stereo_video(tmp_path, stereo=False)
+    video.data["own_stream_only"] = True
+    video.path.write_bytes(box(b"moov", box(b"trak") + box(b"trak")))
+    audio = Audio(url="https://x/a.mp4", language="en", codec=Audio.Codec.EC3, name="English")
+    audio.path = tmp_path / "a.mp4"
+    audio.path.write_bytes(b"\x00" * 16)
+    audio.data["own_stream_only"] = True
+    source = video.path
+    Tracks([video, audio])._mux_mp4(title="Film", output_path=tmp_path / "out.mkv")
+    command = mp4box_commands[0]
+    adds = [command[i + 1] for i, arg in enumerate(command) if arg == "-add"]
+    assert adds[0].startswith(f"{source}#video:")
+    assert "#audio:" in adds[1]
+    assert command[command.index("-name") + 1] == "2=English"
 
 
 def test_a_3d_mux_that_loses_its_second_view_warns(

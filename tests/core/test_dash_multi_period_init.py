@@ -9,14 +9,19 @@ so the request stays for every period and only the probe is dropped.
 
 from __future__ import annotations
 
+import sys
 import threading
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import requests
 
+from tests.core.test_dash_clear_pssh import pssh_without_kid, tenc_without_kid
+from unshackle.core import binaries
 from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY
+from unshackle.core.drm import Widevine
 from unshackle.core.manifests import DASH
 from unshackle.core.tracks.track import DownloadContext, Track
 from unshackle.core.utils.xml import load_xml
@@ -26,7 +31,10 @@ INIT_LEN = 100
 
 
 class _Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def do_HEAD(self):
+        self.do_GET(head=True)
+
+    def do_GET(self, head=False):
         server = self.server
         rng = self.headers.get("Range")
         with server.lock:
@@ -47,7 +55,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if not head:
+            self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -190,6 +199,28 @@ def test_segment_base_range_survives_a_skipped_probe(server, probes):
     assert not probes
 
 
+def test_segment_base_init_on_another_file_is_not_fetched_without_a_probe(server, probes):
+    mpd = base_mpd(server).replace(f'range="0-{INIT_LEN - 1}"', 'sourceURL="p1/init.bin"')
+    tree = load_xml(mpd.encode())
+    period = tree.findall("Period")[1]
+    aset = period.find("AdaptationSet")
+
+    init_data, segments, *_ = DASH.get_period_segments(
+        period,
+        aset,
+        aset.find("Representation"),
+        tree,
+        Track(url=base(server), language="en"),
+        f"{base(server)}manifest.mpd",
+        requests.Session(),
+        probe_kid=False,
+    )
+
+    assert init_data is None
+    assert segments == [(f"{base(server)}p1.mp4", None)]
+    assert not server.requests
+
+
 def test_segment_template_can_fetch_later_init_without_probing_kid(server, probes):
     tree = load_xml(template_mpd(server).encode())
     period = tree.findall("Period")[1]
@@ -211,3 +242,24 @@ def test_segment_template_can_fetch_later_init_without_probing_kid(server, probe
     assert init_data == MEDIA[:INIT_LEN]
     assert track_kid is None
     assert not probes
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["init-before-index", "head-of-file"])
+def test_clear_first_period_does_not_hide_encryption_in_a_later_single_file(
+    server, probes, licence_only, tmp_path, monkeypatch, indexed
+):
+    clear_init, encrypted_init = pssh_without_kid(), pssh_without_kid() + tenc_without_kid()
+    server.routes["/p0.mp4"] = clear_init + MEDIA
+    server.routes["/p1.mp4"] = encrypted_init + (MEDIA if indexed else b"")
+    index = f' indexRange="{len(encrypted_init)}-{len(encrypted_init) + 99}"' if indexed else ""
+    mpd = base_mpd(server).replace(f'range="0-{INIT_LEN - 1}"', f'range="0-{len(clear_init) - 1}"', 1)
+    mpd = mpd.replace(
+        f"""<SegmentBase>
+          <Initialization range="0-{INIT_LEN - 1}"/>
+        </SegmentBase>""",
+        f"<SegmentBase{index}/>",
+    )
+    monkeypatch.setattr(binaries, "FFProbe", Path(sys.executable))
+
+    with pytest.raises(Widevine.Exceptions.KIDNotFound):
+        DASH.download_track(make_track(mpd, server), make_ctx(tmp_path))
