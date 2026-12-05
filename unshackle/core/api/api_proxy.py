@@ -82,6 +82,20 @@ def host_refusal(proxy: str, resolver: Resolver = system_resolver) -> str | None
     return None
 
 
+def refuse_server_account_uri(service: str, proxy: Any, server_account: Callable[[], bool]) -> None:
+    """FORBIDDEN for a proxy URI on a service that runs on a server account, which is asked only for a URI."""
+    if (
+        proxy
+        and (PROXY_URI.match(str(proxy)) or str(proxy).startswith(("controld://", "tunnel:")))
+        and server_account()
+    ):
+        raise APIError(
+            APIErrorCode.FORBIDDEN,
+            "A server-account service takes a country code or no proxy, not a proxy URI",
+            details={"service": service},
+        )
+
+
 def decide(
     grant: ProxyGrant,
     service: str,
@@ -101,16 +115,7 @@ def decide(
     reports: an identifier, not a security boundary. No region, or an unknown one on either side, never refuses.
     """
     resolved = proxy
-    if (
-        proxy
-        and (PROXY_URI.match(str(proxy)) or str(proxy).startswith(("controld://", "tunnel:")))
-        and server_account()
-    ):
-        raise APIError(
-            APIErrorCode.FORBIDDEN,
-            "A server-account service takes a country code or no proxy, not a proxy URI",
-            details={"service": service},
-        )
+    refuse_server_account_uri(service, proxy, server_account)
 
     if isinstance(proxy, str) and not no_proxy and not grant.local_proxy:
         refusal = host_refusal(proxy, resolver)
@@ -213,21 +218,24 @@ def admit(
 ) -> None:
     """Refuse the proxy values of a download job that ``grant`` does not allow.
 
-    A tunnel belongs to one --remote client run, so a job refuses it. Without ``server_proxy`` the proxy and the
-    download proxy get the checks of :func:`decide`; with it, dl resolves them when the job runs.
+    A tunnel belongs to one --remote client run, so a job refuses it, and a server-account service refuses a proxy URI
+    under any grant. Without ``server_proxy`` the proxy and the download proxy get the checks of :func:`decide`; with
+    it, dl resolves them when the job runs. dl drops the download proxy under ``no_proxy_download``, so it goes unread.
     """
-    download = params.get("proxy_download")
+    proxy, download = params.get("proxy"), download_proxy(params)
     if download is not None and not isinstance(download, str):
         raise APIError(APIErrorCode.INVALID_INPUT, "proxy_download must be a string.")
-    if any(str(params.get(key) or "").startswith("tunnel:") for key in ("proxy", "proxy_download")):
+    if any(str(value or "").startswith("tunnel:") for value in (proxy, download)):
         raise APIError(
             APIErrorCode.INVALID_PROXY,
             "A download job cannot use a tunnel: proxy, because a tunnel belongs to one --remote client run.",
         )
+    for value in (proxy, download):
+        refuse_server_account_uri(service, value, server_account)
     if grant.server_proxy:
         return
     no_proxy = params.get("no_proxy", False)
-    decide(grant, service, params.get("proxy"), params.get("client_region"), no_proxy, resolver, server_account)
+    decide(grant, service, proxy, params.get("client_region"), no_proxy, resolver, server_account)
     if download:
         decide(grant, service, download, None, no_proxy, resolver, server_account)
 
@@ -240,10 +248,14 @@ def recheck(service: str, params: dict[str, Any], resolver: Resolver = system_re
     """
     if params.get("no_proxy") or params.get("local_proxy"):
         return
-    for key in ("proxy", "proxy_download"):
-        value = params.get(key)
+    for value in (params.get("proxy"), download_proxy(params)):
         if isinstance(value, str) and (refusal := host_refusal(value, resolver)):
             raise APIError(APIErrorCode.INVALID_PROXY, refusal, details={"service": service})
+
+
+def download_proxy(params: dict[str, Any]) -> Any:
+    """The download proxy a job's dl uses: none under ``no_proxy_download``, which makes dl drop it."""
+    return None if params.get("no_proxy_download") else params.get("proxy_download")
 
 
 def job_providers(params: dict[str, Any]) -> list:
