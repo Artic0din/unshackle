@@ -3,7 +3,7 @@ from __future__ import annotations
 import requests
 
 from unshackle.core.config import config
-from unshackle.core.providers._base import ExternalIds, MetadataProvider, MetadataResult, fuzzy_match
+from unshackle.core.providers._base import ExternalIds, MetadataProvider, MetadataResult, result_matches, strip_year
 
 
 class SimklProvider(MetadataProvider):
@@ -21,7 +21,7 @@ class SimklProvider(MetadataProvider):
 
         filename = f"{title}"
         if year:
-            filename = f"{title} {year}"
+            filename = f"{strip_year(title, year)} {year}"
         if kind == "tv":
             filename += " S01E01.mkv"
         else:
@@ -126,7 +126,9 @@ class SimklProvider(MetadataProvider):
         result_year = info.get("year")
 
         # Verify title matches
-        if not result_title or not fuzzy_match(result_title, search_title):
+        if not result_title or not result_matches(
+            MetadataResult(title=result_title, year=result_year), search_title, search_year
+        ):
             self.log.debug("Simkl title mismatch: searched %r, got %r", search_title, result_title)
             return None
 

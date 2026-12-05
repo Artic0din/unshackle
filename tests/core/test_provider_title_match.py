@@ -6,6 +6,8 @@ from unshackle.core.providers import MetadataResult, fuzzy_match, result_matches
 from unshackle.core.providers._base import clean, strip_year, title_ratio
 from unshackle.core.providers.anilist import AniListProvider
 from unshackle.core.providers.imdb import IMDBProvider
+from unshackle.core.providers.omdb import OMDBProvider
+from unshackle.core.providers.simkl import SimklProvider
 from unshackle.core.providers.tmdb import TMDBProvider
 
 IMDB_NODE = {
@@ -276,3 +278,67 @@ def test_tmdb_prefers_the_series_that_first_aired_in_the_year_on_a_title_tie(
         {"id": 3, "name": "EXAMPLE OTHER", "first_air_date": "2024-01-01"},
     ]
     assert tmdb_search(monkeypatch, results, year)[0] == expected
+
+
+class JSONResponse:
+    def __init__(self, payload: dict) -> None:
+        self.payload = payload
+
+    def raise_for_status(self) -> None:
+        pass
+
+    def json(self) -> dict:
+        return self.payload
+
+
+YEAR_IN_THE_NAME = pytest.mark.parametrize(
+    ("title", "year", "query"),
+    [("Lost (2010)", 2010, "Lost"), ("Blade Runner 2049", 2017, "Blade Runner 2049")],
+    ids=["year-in-the-name", "number-that-is-not-the-year"],
+)
+
+
+def omdb_search(
+    monkeypatch: pytest.MonkeyPatch, title: str, year: int, found: list[dict]
+) -> tuple[str | None, list[str]]:
+    searched: list[str] = []
+
+    def get(url: str, params: dict, timeout: int) -> JSONResponse:
+        if "s" not in params:
+            return JSONResponse({"Response": "False"})
+        searched.append(params["s"])
+        return JSONResponse({"Response": "True", "Search": found})
+
+    p = OMDBProvider()
+    monkeypatch.setattr(p, "_session", type("S", (), {"get": staticmethod(get)})())
+    result = p.search(title, year, "movie")
+    return (result.external_ids.imdb_id if result else None), searched
+
+
+@YEAR_IN_THE_NAME
+def test_omdb_searches_for_and_accepts_a_title_without_its_year(
+    monkeypatch: pytest.MonkeyPatch, title: str, year: int, query: str
+) -> None:
+    found = [{"Title": query, "Year": str(year), "imdbID": "tt1"}]
+    assert omdb_search(monkeypatch, title, year, found) == ("tt1", [query])
+
+
+def test_omdb_picks_the_result_named_like_the_title_without_its_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    found = [{"Title": "Lost 2", "Year": "2010", "imdbID": "tt2"}, {"Title": "Lost", "Year": "2010", "imdbID": "tt1"}]
+    assert omdb_search(monkeypatch, "Lost (2010)", 2010, found)[0] == "tt1"
+
+
+@YEAR_IN_THE_NAME
+def test_simkl_searches_for_and_accepts_a_title_without_its_year(
+    monkeypatch: pytest.MonkeyPatch, title: str, year: int, query: str
+) -> None:
+    files: list[str] = []
+
+    def post(url: str, json: dict, headers: dict, timeout: int) -> JSONResponse:
+        files.append(json["file"])
+        return JSONResponse({"type": "movie", "movie": {"title": query, "year": year, "ids": {"imdb": "tt1"}}})
+
+    p = SimklProvider()
+    monkeypatch.setattr(p, "_session", type("S", (), {"post": staticmethod(post)})())
+    result = p.search(title, year, "movie")
+    assert (result.external_ids.imdb_id if result else None, files) == ("tt1", [f"{query} {year} 2160p.mkv"])
