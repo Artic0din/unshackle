@@ -122,6 +122,11 @@ def test_a_trailing_year_in_the_name_itself_still_matches() -> None:
     assert result_matches(MetadataResult(title="EXAMPLE 2024"), "EXAMPLE 2024", 2024)
 
 
+@pytest.mark.parametrize(("result_year", "expected"), [(2010, True), (2004, False)], ids=["same-year", "other-year"])
+def test_a_title_without_its_year_matches_only_a_release_of_that_year(result_year: int, expected: bool) -> None:
+    assert result_matches(MetadataResult(title="Lost", year=result_year), "Lost (2010)", 2010) is expected
+
+
 class StubProvider:
     NAME = "stub"
 
