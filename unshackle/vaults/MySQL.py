@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections.abc import Iterator
@@ -236,8 +237,9 @@ class ConnectionFactory:
     """One connection per vault, shared by every thread, because a vault lookup runs on a new thread each time.
 
     A pymysql connection is not thread-safe, so each cursor holds the lock until it closes. The cursor pings a
-    connection idle for PING_AFTER seconds first, since a NAT or VPN can drop it silently. A failed connect raises
-    ConnectionError, so Vaults skips the vault for the rest of the run.
+    connection idle for PING_AFTER seconds since its last query that worked, since a NAT or VPN can drop it
+    silently, and drops a connection whose query lost the link. A failed connect raises ConnectionError, so Vaults
+    skips the vault for the rest of the run.
     """
 
     PING_AFTER = 10.0
@@ -261,5 +263,9 @@ class ConnectionFactory:
             try:
                 with self._conn.cursor() as cursor:
                     yield cursor
-            finally:
-                self._used = time.monotonic()
+            except (pymysql.err.OperationalError, pymysql.err.InterfaceError):
+                with contextlib.suppress(pymysql.err.Error):
+                    self._conn.close()
+                self._conn = None
+                raise
+            self._used = time.monotonic()
