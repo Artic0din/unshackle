@@ -1225,20 +1225,19 @@ class DASH:
             same_file = init_url == rep_base_url
             init_range_header = {"Range": f"bytes={init_range}"} if init_range else None
             if (same_file and init_range) or (not same_file and (probe_kid or probe_init)):
-                res = unrecorded(session, "get", init_url, headers=init_range_header, stream=True)
-                res.raise_for_status()
-                content_range = None
-                if init_range_header:
-                    content_range = range_answer(
-                        Mode.ITEM, init_range_header, res.status_code, res.headers.get("Content-Range")
-                    ).content_range
-                    if content_range is None:
-                        res.close()
-                        raise click.ClickException(
-                            f"Init range {init_range} of {safe_display_url(init_url)} got {res.status_code} "
-                            f"with Content-Range {res.headers.get('Content-Range')!r}"
-                        )
-                init_data = res.content
+                with unrecorded(session, "get", init_url, headers=init_range_header, stream=True) as res:
+                    res.raise_for_status()
+                    content_range = None
+                    if init_range_header:
+                        content_range = range_answer(
+                            Mode.ITEM, init_range_header, res.status_code, res.headers.get("Content-Range")
+                        ).content_range
+                        if content_range is None:
+                            raise click.ClickException(
+                                f"Init range {init_range} of {safe_display_url(init_url)} got {res.status_code} "
+                                f"with Content-Range {res.headers.get('Content-Range')!r}"
+                            )
+                    init_data = res.content
                 if probe_kid:
                     track_kid = track.get_key_id(init_data)
                 if content_range and same_file:

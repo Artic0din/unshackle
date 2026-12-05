@@ -9,11 +9,13 @@ so the request stays for every period and only the probe is dropped.
 
 from __future__ import annotations
 
+import io
 import sys
 import threading
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -263,3 +265,35 @@ def test_clear_first_period_does_not_hide_encryption_in_a_later_single_file(
 
     with pytest.raises(Widevine.Exceptions.KIDNotFound):
         DASH.download_track(make_track(mpd, server), make_ctx(tmp_path))
+
+
+class Raw(io.BytesIO):
+    """The body of a streamed response, which records the release of its connection."""
+
+    released = False
+
+    def release_conn(self) -> None:
+        self.released = True
+
+
+def test_a_segment_base_init_request_that_fails_closes_its_response():
+    """A streamed response holds its connection until it is closed."""
+    response = requests.Response()
+    response.status_code = 404
+    response.raw = raw = Raw()
+    tree = load_xml(base_mpd(SimpleNamespace(server_address=("127.0.0.1", 9))).encode())
+    period = tree.find("Period")
+    aset = period.find("AdaptationSet")
+
+    with pytest.raises(requests.HTTPError, match="404"):
+        DASH.get_period_segments(
+            period,
+            aset,
+            aset.find("Representation"),
+            tree,
+            Track(url="http://127.0.0.1:9/", language="en"),
+            "http://127.0.0.1:9/manifest.mpd",
+            SimpleNamespace(get=lambda url, **kwargs: response),
+        )
+
+    assert (raw.closed, raw.released) == (True, True)
