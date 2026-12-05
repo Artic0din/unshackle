@@ -1630,13 +1630,14 @@ class DASH:
     def get_clearkey(protection: Element, protections: list[Element]) -> ClearKeyCENC | None:
         """The ClearKeyCENC of a ClearKey or W3C common PSSH ContentProtection, or None when it names no real KID.
 
-        The KID is the default_KID of the element, else of a sibling (DASH-IF puts it on mp4protection), else each KID
-        of its common PSSH box.
+        The KID is the first real default_KID of the element, else of a sibling (DASH-IF puts it on mp4protection), else
+        each KID of its common PSSH box.
         """
-        kid = next(filter(None, map(DASH.default_kid, [protection, *protections])), None)
+        default_kids = map(DASH.default_kid, [protection, *protections])
+        kid = next((k for k in default_kids if k and k not in PLACEHOLDER_KIDS), None)
         kids = (
             [kid]
-            if kid and kid not in PLACEHOLDER_KIDS
+            if kid
             else common_pssh_kids(protection.findtext("{urn:mpeg:cenc:2013}pssh") or protection.findtext("pssh"))
         )
         if not kids:

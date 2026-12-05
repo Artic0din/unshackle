@@ -144,6 +144,21 @@ def test_get_drm_clearkey_kid_from_sibling_mp4protection() -> None:
     assert drm[0].laurl is None
 
 
+@pytest.mark.parametrize(
+    "placeholder", ["00000000-0000-0000-0000-000000000000", "00010203-0405-0607-0809-0a0b0c0d0e0f"]
+)
+def test_get_drm_clearkey_skips_a_placeholder_kid_for_the_sibling_kid(placeholder: str) -> None:
+    clearkey = protection(
+        f'<ContentProtection xmlns:cenc="{CENC_NS}" schemeIdUri="{CLEARKEY_URN}" cenc:default_KID="{placeholder}"/>'
+    )
+
+    drm = DASH.get_drm([mp4protection(str(KID)), clearkey])
+
+    assert len(drm) == 1
+    assert isinstance(drm[0], ClearKeyCENC)
+    assert drm[0].kids == [KID]
+
+
 def test_get_drm_clearkey_without_any_kid_is_skipped() -> None:
     elem = protection(f'<ContentProtection schemeIdUri="{CLEARKEY_URN}"/>')
     assert DASH.get_drm([elem]) == []
