@@ -34,7 +34,7 @@ directories:
 | `data` | path | `unshackle/` | No protected | Base for the data subdirectories above. |
 | `core_dir` | path | `unshackle/core` | No protected | Package core. |
 | `namespace_dir` | path | `unshackle/` | No protected | Package root. |
-| `app_dirs` | - | `AppDirs("unshackle", False)` | No protected | Internal AppDirs instance. |
+| `app_dirs` | - | - | No protected | Reserved former directory setting; overrides are ignored. |
 
 !!! note "The `services` directory is special"
     `services` may be a **list**, and each entry can be either a local directory or a
