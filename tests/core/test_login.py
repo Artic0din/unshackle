@@ -13,6 +13,7 @@ from multiprocessing.synchronize import Barrier
 from pathlib import Path
 
 import pytest
+import requests
 from requests.cookies import create_cookie
 
 from unshackle.core import login
@@ -291,3 +292,13 @@ def test_two_processes_saving_one_cookie_file_keep_every_cookie(tmp_path: Path) 
     assert [writer.exitcode for writer in writers] == [0, 0]
     expected = {"seed"} | {f"{prefix}{i}" for prefix in ("dl", "signin") for i in range(SAVES_PER_PROCESS)}
     assert {cookie.name for cookie in login.load_cookie_file(file)} == expected
+
+
+def test_an_html_entity_in_a_value_survives_save_and_reload(tmp_path: Path) -> None:
+    file = tmp_path / "cookies.txt"
+    saved = CookieJar()
+    saved.set_cookie(requests.cookies.create_cookie("sid", "a&amp;b&#39;c", domain=".example.com"))
+
+    login.save_cookies(file, saved)
+
+    assert _names(login.load_cookie_file(file)) == {"sid": "a&amp;b&#39;c"}

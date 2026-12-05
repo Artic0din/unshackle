@@ -147,7 +147,7 @@ class IMDBProvider(MetadataProvider):
             self.log.debug("IMDb has %d titles named like %r up to %s", scores.count(top), search_title, year)
             return None
         result = title_to_result(nodes[scores.index(top)], kind)
-        if not result or not result_matches(result, title):
+        if not result or not result_matches(result, title, year):
             self.log.debug("IMDb title mismatch: searched %r, got %r", title, result.title if result else None)
             return None
 

@@ -586,3 +586,27 @@ def test_a_song_stays_a_song_of_an_album_through_export_and_import(tmp_path: Pat
     assert [(type(t).__name__, t.artist, t.album, t.track) for t in titles] == [
         ("Song", "Example Artist", "Example Album", 4)
     ]
+
+
+def test_a_written_snapshot_leaves_memory_and_is_not_captured_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long collection export must not hold every title's manifest snapshot until the run ends."""
+    snapshot = {"manifests": [{"url": "https://example.test/m.mpd"}], "track_manifests": [], "hls_playlists": []}
+    captures: list[object] = []
+
+    def fake_capture(tracks: object) -> dict:
+        captures.append(tracks)
+        return snapshot
+
+    monkeypatch.setattr("unshackle.core.export_writer.capture", fake_capture)
+    writer = make_writer(tmp_path)
+    title = make_title()
+
+    writer.record(title, title.tracks.videos[0])
+    assert writer.snapshots == {"movie-1": None}
+    writer.record(title, title.tracks.audio[0])
+
+    assert len(captures) == 1
+    assert writer.snapshots == {"movie-1": None}
+    assert entry(written(writer))["x-unshackle"]["snapshot"] == snapshot

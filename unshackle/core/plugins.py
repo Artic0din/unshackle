@@ -87,19 +87,26 @@ class DrmPlugin:
 
 PLUGINS: dict[str, DrmPlugin] | None = None
 LOCK = threading.RLock()
+LOADING = False
 
 
 def plugins() -> dict[str, DrmPlugin]:
-    """Every loaded plugin by id; the first call loads the plugin folder."""
-    global PLUGINS
+    """Every loaded plugin by id; the first call loads the plugin folder, and other threads wait for it."""
+    global PLUGINS, LOADING
     if PLUGINS is not None:
         return PLUGINS
     with LOCK:
-        if PLUGINS is None:
-            from unshackle.core.config import config
+        if PLUGINS is not None:
+            return PLUGINS
+        if LOADING:
+            return {}  # only the loading thread re-enters the lock: a plugin that reads the registry finds it empty
+        from unshackle.core.config import config
 
-            PLUGINS = {}  # a plugin that looks up the registry while it loads finds it empty, not a deadlock
+        LOADING = True
+        try:
             PLUGINS = load_folder(config.directories.plugins)
+        finally:
+            LOADING = False
         return PLUGINS
 
 
@@ -109,18 +116,24 @@ def get(plugin_id: Any) -> DrmPlugin | None:
 
 
 def load_folder(folder: Path) -> dict[str, DrmPlugin]:
-    """The plugins in ``folder`` by id. A plugin that fails to load, or repeats an id, logs one warning."""
+    """The plugins in ``folder`` by id. A plugin that fails to load, or repeats an id or a name, logs one warning."""
     found: dict[str, DrmPlugin] = {}
     if not folder.is_dir():
         return found
+    imported: set[str] = set()
     for path in sorted(folder.iterdir()):
         if not (path.suffix == ".zip" or (path / "__init__.py").is_file()):
+            continue
+        # a folder and a zip of one name share a module namespace: importing the second would mix their modules
+        if path.stem in imported:
+            log.warning(f"DRM plugin {path.name} repeats the name {path.stem!r}, skipped")
             continue
         try:
             plugin = load_plugin(path)
         except (Exception, SystemExit) as e:
             log.warning(f"DRM plugin {path.name} failed to load: {e!r}")
             continue
+        imported.add(path.stem)
         if plugin.id in found:
             log.warning(f"DRM plugin {path.name} repeats the id {plugin.id!r}, skipped")
             continue

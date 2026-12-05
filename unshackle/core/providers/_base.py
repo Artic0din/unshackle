@@ -119,6 +119,11 @@ def fuzzy_match(a: str, b: str, threshold: float = 0.8) -> bool:
     return title_ratio(a, b) >= threshold
 
 
-def result_matches(result: MetadataResult, title: str) -> bool:
-    """Return True if ``title`` matches the title of ``result`` or one of its ``names``."""
-    return any(fuzzy_match(name, title) for name in (result.title, *result.names) if name)
+def result_matches(result: MetadataResult, title: str, year: int | None = None) -> bool:
+    """Return True if ``title``, or ``title`` without its trailing ``year``, matches ``result`` or one of its ``names``.
+
+    A short title loses too much of its score to a year suffix, so "Lost (2010)" must also match "Lost",
+    but only a "Lost" whose year is unknown or is that year.
+    """
+    titles = {title, strip_year(title, year)} if year and result.year in (None, year) else {title}
+    return any(fuzzy_match(name, t) for name in (result.title, *result.names) if name for t in titles)

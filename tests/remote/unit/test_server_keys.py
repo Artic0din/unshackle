@@ -4,17 +4,19 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from pywidevine.license_protocol_pb2 import WidevinePsshData
 from pywidevine.pssh import PSSH
 
 import unshackle.core.cdm as cdm_mod
 import unshackle.core.cdm.detect as detect_mod
 from tests.core.key_resolver import MemoryVault, StandInCdm, vaults_of
+from tests.core.test_playready_bare_header import bare_header
 from tests.remote.sessions import session_entry
 from unshackle.core.api import server_keys
 from unshackle.core.api.key_policy import KeyPolicy
 from unshackle.core.api.server_keys import ServerKeys
 from unshackle.core.config import config
-from unshackle.core.drm import Widevine
+from unshackle.core.drm import PlayReady, Widevine
 from unshackle.core.remote_protocol import LicensingMode, Licensor
 from unshackle.core.tracks import Audio, Video
 from unshackle.vaults.SQLite import SQLite
@@ -145,6 +147,89 @@ def test_a_batch_keys_each_track_or_says_why_not(server, monkeypatch):
     assert batch.drm_types == {"aud": "widevine"} and batch.drm_type == "widevine"
     assert session.served_keys == {other.hex: ("a" * 32, "memory")}
     assert server.service.licensed == []
+
+
+@pytest.mark.parametrize("failure", ["raises", "no keys"])
+def test_a_failed_licence_leaves_the_pssh_to_the_next_track(server, monkeypatch, failure):
+    licence = server.service.get_widevine_license
+    attempts = []
+
+    def first_licence_fails(*, challenge, title, track):
+        attempts.append(track.id)
+        if len(attempts) > 1:
+            return licence(challenge=challenge, title=title, track=track)
+        if failure == "raises":
+            raise ConnectionError("licence server unreachable")
+        return b"stand-in"
+
+    monkeypatch.setattr(server.service, "get_widevine_license", first_licence_fails)
+    keys = server.keys(LicensingMode(Licensor.SERVER_CDM))
+
+    video = media(Video, "vid", [Widevine(pssh=pssh(KID))], height=1080, width=1920)
+    first = keys.resolve_track(video, None, ["widevine"], None)
+    second = keys.resolve_track(media(Audio, "aud", [Widevine(pssh=pssh(KID))]), None, ["widevine"], None)
+
+    assert first.keys == {} and first.drm_type is None
+    assert second.keys == {KID.hex: KID.hex[::-1]} and second.drm_type == "widevine"
+    assert attempts == ["vid", "aud"]
+
+
+def test_a_failed_licence_runs_once_when_the_init_segment_has_the_same_pssh(server, monkeypatch):
+    attempts = []
+
+    def licence_fails(*, challenge, title, track):
+        attempts.append(track.id)
+        raise ConnectionError("licence server unreachable")
+
+    monkeypatch.setattr(server.service, "get_widevine_license", licence_fails)
+    track = media(Video, "vid", [Widevine(pssh=pssh(KID))], height=1080, width=1920)
+
+    result = server.keys(LicensingMode(Licensor.SERVER_CDM)).resolve_track(
+        track, None, ["widevine"], KID, pssh(KID).dump()
+    )
+
+    assert result.keys == {} and result.refusal is None
+    assert attempts == ["vid"]
+
+
+def test_an_init_segment_widevine_header_with_the_same_kid_gets_its_own_licence(server, monkeypatch):
+    manifest, init = (
+        PSSH.new(system_id=PSSH.SystemId.Widevine, init_data=WidevinePsshData(key_ids=[KID.bytes], content_id=name))
+        for name in (b"manifest", b"init")
+    )
+    licence = server.service.get_widevine_license
+
+    def only_the_init_header_has_the_key(*, challenge, title, track):
+        if track.drm[0].pssh.dumps() != init.dumps():
+            return b"stand-in"
+        return licence(challenge=challenge, title=title, track=track)
+
+    monkeypatch.setattr(server.service, "get_widevine_license", only_the_init_header_has_the_key)
+    track = media(Video, "vid", [Widevine(pssh=manifest)], height=1080, width=1920)
+
+    result = server.keys(LicensingMode(Licensor.SERVER_CDM)).resolve_track(track, None, ["widevine"], KID, init.dump())
+
+    assert result.keys == {KID.hex: KID.hex[::-1]}
+    assert result.pssh == init.dumps()
+
+
+def test_tracks_that_share_a_pssh_each_run_the_licence_of_their_own_drm_system(server, monkeypatch):
+    header = PlayReady.from_pssh_b64(bare_header("4.0.0.0", KID))
+    licensed = []
+
+    def licence(service, title, track, pssh_b64, drm_type, *args, **kwargs):
+        licensed.append((track.id, drm_type))
+        return {KID.hex: "a" * 32}
+
+    monkeypatch.setattr(server_keys, "handle_single_server_cdm", licence)
+    keys = server.keys(LicensingMode(Licensor.SERVER_CDM))
+
+    widevine = keys.resolve_track(media(Audio, "wv", [header]), None, ["widevine", "playready"], None)
+    playready = keys.resolve_track(media(Audio, "pr", [header]), None, ["playready", "widevine"], None)
+
+    assert widevine.drm_type == "widevine" and playready.drm_type == "playready"
+    assert widevine.keys == playready.keys == {KID.hex: "a" * 32}
+    assert licensed == [("wv", "widevine"), ("pr", "playready")]
 
 
 @pytest.mark.parametrize("bridged", [False, True], ids=["licence", "bridged-licence"])

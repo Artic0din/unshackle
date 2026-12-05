@@ -193,7 +193,8 @@ class KeyPolicy:
         """:func:`load_service_config` with the key's own block merged over it.
 
         A top-level section that sets one of the block's plain values (a profile section with its own identity) takes
-        the key's value too, so a client cannot pick the server's identity back through the profile it names.
+        the key's value too, so a client cannot pick the server's identity back through the profile it names. The
+        block's own section of that name keeps the values it sets.
         """
         service_config = load_service_config(service)
         block = copy.deepcopy(self.service_config(service))
@@ -205,8 +206,10 @@ class KeyPolicy:
             merge_dict(block, service_config)
             scalars = {key for key, value in block.items() if not isinstance(value, (dict, list))}
             for name, section in service_config.items():
-                if isinstance(section, dict) and name not in block:
-                    for key in scalars & section.keys():
+                if isinstance(section, dict):
+                    own = block.get(name)
+                    own_keys = own.keys() if isinstance(own, dict) else set()
+                    for key in (scalars & section.keys()) - own_keys:
                         section[key] = block[key]
         return service_config
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import sys
+import threading
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,6 +107,25 @@ def test_a_plugin_that_reads_the_registry_while_it_loads_does_not_deadlock(
     assert plugins.get("example") is not None
 
 
+def test_a_thread_that_asks_while_another_loads_the_registry_gets_the_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
+    others: list[threading.Thread] = []
+    seen: list[DrmPlugin | None] = []
+
+    def load_while_another_thread_asks(folder: Path) -> dict[str, DrmPlugin]:
+        other = threading.Thread(target=lambda: seen.append(plugins.get("example")))
+        others.append(other)
+        other.start()
+        other.join(timeout=0.5)  # long enough for an unblocked lookup to finish before the load does
+        return {"example": EXAMPLE}
+
+    monkeypatch.setattr(plugins, "PLUGINS", None)
+    monkeypatch.setattr(plugins, "load_folder", load_while_another_thread_asks)
+
+    assert plugins.get("example") is EXAMPLE
+    others[0].join()
+    assert seen == [EXAMPLE]
+
+
 def test_a_second_plugin_with_the_same_id_is_skipped(tmp_path: Path, caplog) -> None:
     plugin_folder(tmp_path, "first")
     plugin_zip(tmp_path, "second")
@@ -114,6 +135,31 @@ def test_a_second_plugin_with_the_same_id_is_skipped(tmp_path: Path, caplog) -> 
 
     assert list(found) == ["example"]
     assert caplog.messages == ["DRM plugin second.zip repeats the id 'example', skipped"]
+
+
+def test_a_zip_with_the_name_of_a_loaded_plugin_folder_is_skipped_before_it_imports(tmp_path: Path, caplog) -> None:
+    folder = plugin_folder(tmp_path, "same_stem")
+    plugin_zip(tmp_path, "same_stem", plugin_id="other")
+
+    with caplog.at_level(logging.WARNING):
+        found = load_folder(tmp_path)
+
+    assert list(found) == ["example"]
+    assert caplog.messages == ["DRM plugin same_stem.zip repeats the name 'same_stem', skipped"]
+    assert sys.modules[f"{plugins.PACKAGE}.same_stem"].__file__ == str(folder / "__init__.py")
+    assert sys.modules[f"{plugins.PACKAGE}.same_stem.helper"].__file__ == str(folder / "helper.py")
+
+
+def test_a_zip_loads_when_the_plugin_folder_of_its_name_failed(tmp_path: Path, caplog) -> None:
+    (tmp_path / "broken_stem").mkdir()
+    (tmp_path / "broken_stem" / "__init__.py").write_text("raise ValueError('broken')", encoding="utf-8")
+    plugin_zip(tmp_path, "broken_stem")
+
+    with caplog.at_level(logging.WARNING):
+        found = load_folder(tmp_path)
+
+    assert list(found) == ["example"]
+    assert caplog.messages == ["DRM plugin broken_stem failed to load: ValueError('broken')"]
 
 
 def test_a_missing_plugin_folder_loads_nothing(tmp_path: Path) -> None:
