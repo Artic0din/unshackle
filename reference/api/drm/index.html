@@ -2712,6 +2712,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unshackle.core.drm.needs_decode_check" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;needs_decode_check
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#unshackle.core.drm.held_key" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3485,6 +3496,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;device_licensed
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#unshackle.core.drm.needs_decode_check" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;needs_decode_check
       
     </span>
   </a>
@@ -4439,7 +4461,7 @@ given, the plugin reads them from <code>data</code>.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Decrypt <code>path</code> with the plugin into <code>output</code>.</p>
+        <p>Decrypt <code>path</code> with the plugin into <code>output</code>, which must then hold bytes this call wrote.</p>
 
 
     </div>
@@ -5286,6 +5308,26 @@ the challenge and the session ID.</p>
     <div class="doc doc-contents ">
 
         <p>True for a plugin DRM that a plugin device licenses, which the server may license and the decode check judges.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h2 id="unshackle.core.drm.needs_decode_check" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">needs_decode_check</span>
+
+
+<a href="#unshackle.core.drm.needs_decode_check" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">needs_decode_check</span><span class="p">(</span><span class="n">drm</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>True for a bridged DRM or a device-licensed plugin DRM: no vault gets its licence keys until a decode check passes.</p>
 
 
     </div>
