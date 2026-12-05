@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import struct
 import tracemalloc
@@ -135,26 +136,31 @@ def test_magic_accepts_the_expected_signature(tmp_path: Path) -> None:
 TRIMMABLE = header(FIRST, total=7081, first_record=config_record(true=1000)) + FIRST
 
 
-def test_a_paged_file_that_cannot_be_cut_becomes_one_adts_stream(tmp_path: Path) -> None:
-    paged = file(FIRST)
+@pytest.mark.parametrize(
+    ("tool", "paged"),
+    [(Path("MP4Box"), file(FIRST)), (None, TRIMMABLE)],
+    ids=["no-valid-cut", "no-mp4box"],
+)
+def test_adts_fallback_needs_only_one_staging_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: Path | None, paged: bytes
+) -> None:
     path = tmp_path / "track.m4a"
     path.write_bytes(ctr_encrypt(paged))
+    staging = tmp_path / "track.decrypted.m4a"
+    real_open = Path.open
+
+    def open_with_space_for_one_staging_file(target: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if mode == "wb" and target.parent == tmp_path and target != staging:
+            raise OSError(errno.ENOSPC, "No space for another staging file", target)
+        return real_open(target, mode, *args, **kwargs)
+
+    monkeypatch.setattr(binaries, "MP4Box", tool)
+    monkeypatch.setattr(Path, "open", open_with_space_for_one_staging_file)
 
     keyed(PAGED_AAC).decrypt(path)
 
     assert path.read_bytes() == adts_stream(paged)
     assert path.read_bytes().startswith(b"\xff\xf1")
-    assert list(tmp_path.iterdir()) == [path]
-
-
-def test_a_paged_file_without_mp4box_becomes_one_adts_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(binaries, "MP4Box", None)
-    path = tmp_path / "track.m4a"
-    path.write_bytes(ctr_encrypt(TRIMMABLE))
-
-    keyed(PAGED_AAC).decrypt(path)
-
-    assert path.read_bytes() == adts_stream(TRIMMABLE)
     assert list(tmp_path.iterdir()) == [path]
 
 

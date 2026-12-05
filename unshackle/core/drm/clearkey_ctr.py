@@ -98,43 +98,48 @@ class ClearKeyCTR:
 
 
 def rewrite_paged(path: Path) -> None:
-    """Replace a decrypted paged AAC file with the M4A file MP4Box makes of it, or with one ADTS stream.
+    """Convert a decrypted paged AAC staging file to M4A or ADTS.
 
     The M4A file declares HE-AACv2, and its edit list skips the coder delay and ends at the sample count of the header
     page. Without MP4Box, or when its step fails, the file is one ADTS stream, which declares AAC-LC.
     """
     data = path.read_bytes()
+    tool = binaries.MP4Box
+    timing = cut(data) if tool else None
+    if not tool or not timing:
+        # The paged bytes are in memory and the caller still holds the ciphertext.
+        with path.open("wb") as stream:
+            stream.writelines(to_adts(data))
+        if not tool:
+            log.debug(f"MP4Box not found, {path.name} stays one ADTS stream")
+        return
+
+    delay, true, rate = timing
     adts, output = path.with_suffix(".paged.aac"), path.with_suffix(".paged.m4a")
     try:
         with adts.open("wb") as stream:
             stream.writelines(to_adts(data))
-        tool, timing = binaries.MP4Box, cut(data)
-        if tool and timing:
-            delay, true, rate = timing
-            try:
-                run_step(
-                    [
-                        tool,
-                        "-for-test",
-                        "--moovts=-1",
-                        "-add",
-                        f"{adts}:psx",
-                        "-edits",
-                        f"1=re0-{true}/{rate},{delay}/{rate}",
-                        "-new",
-                        output,
-                    ],
-                    output=output,
-                    label="paged AAC to M4A",
-                )
-                output.replace(path)
-                return
-            except (OSError, RuntimeError) as error:
-                log.warning(f"MP4Box failed on {path.name}, wrote one ADTS stream")
-                log.debug(error)
-        if not tool:
-            log.debug(f"MP4Box not found, {path.name} stays one ADTS stream")
-        adts.replace(path)
+        try:
+            run_step(
+                [
+                    tool,
+                    "-for-test",
+                    "--moovts=-1",
+                    "-add",
+                    f"{adts}:psx",
+                    "-edits",
+                    f"1=re0-{true}/{rate},{delay}/{rate}",
+                    "-new",
+                    output,
+                ],
+                output=output,
+                label="paged AAC to M4A",
+            )
+            output.replace(path)
+        except (OSError, RuntimeError) as error:
+            log.warning(f"MP4Box failed on {path.name}, wrote one ADTS stream")
+            log.debug(error)
+            adts.replace(path)
     finally:
         adts.unlink(missing_ok=True)
         output.unlink(missing_ok=True)
