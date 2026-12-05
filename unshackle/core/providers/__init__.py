@@ -108,24 +108,18 @@ def search_metadata(
         log.debug("Metadata lookups are disabled by config; not searching for %r", title)
         return None
 
-    ordered = provider_order(kind, anime, prefer)
-
-    if title_cacher and cache_title_id:
-        for cls in ordered:
-            p = cls()
-            if not p.is_available():
-                continue
+    # each provider's cache, then its live search, before the next: a cached fallback must not beat the preferred
+    for cls in provider_order(kind, anime, prefer):
+        p = cls()
+        if not p.is_available():
+            continue
+        if title_cacher and cache_title_id:
             cached = title_cacher.get_cached_provider(p.NAME, cache_title_id, kind, cache_region, cache_account_hash)
             if cached:
                 result = cached_to_result(cached, p.NAME, kind)
                 if result and result_matches(result, title, year):
                     log.debug("Using cached %s data for %r", p.NAME, title)
                     return result
-
-    for cls in ordered:
-        p = cls()
-        if not p.is_available():
-            continue
         try:
             result = p.search(title, year, kind)
         except (requests.RequestException, ValueError, KeyError) as exc:

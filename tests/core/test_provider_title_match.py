@@ -165,6 +165,41 @@ def test_search_metadata_uses_a_cached_imdb_result_that_matches_on_its_original_
     assert result is not None and result.external_ids.imdb_id == "tt2560140"
 
 
+class FallbackCacher:
+    """Holds a cached IMDb result and nothing for any other provider."""
+
+    def get_cached_provider(self, provider_name: str, *args: object) -> dict | None:
+        return IMDB_NODE if provider_name == "imdb" else None
+
+
+class PreferredHit:
+    NAME = "preferred"
+
+    def is_available(self) -> bool:
+        return True
+
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
+        return MetadataResult(title="Attack on Titan", kind=kind, source=self.NAME)
+
+
+class PreferredMiss(PreferredHit):
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
+        return None
+
+
+@pytest.mark.parametrize(("preferred", "source"), [(PreferredHit, "preferred"), (PreferredMiss, "imdb")])
+def test_search_metadata_tries_each_provider_live_before_the_cache_of_the_next(
+    monkeypatch: pytest.MonkeyPatch, preferred: type, source: str
+) -> None:
+    monkeypatch.setattr(config, "disable_metadata", False)
+    monkeypatch.setattr(providers, "provider_order", lambda *args: [preferred, IMDBProvider])
+    monkeypatch.setattr(providers, "enrich_ids", lambda result: None)
+    monkeypatch.setattr(IMDBProvider, "search", lambda *args: pytest.fail("a cache hit must not search again"))
+
+    result = providers.search_metadata("Attack on Titan", None, "tv", FallbackCacher(), "show-1")  # type: ignore[arg-type]
+    assert result is not None and result.source == source
+
+
 def test_search_metadata_accepts_an_anilist_result_found_by_another_title_variant(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
