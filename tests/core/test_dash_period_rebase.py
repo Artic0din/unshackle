@@ -1,6 +1,7 @@
 import re
 import struct
 import threading
+import tracemalloc
 from collections.abc import Iterator
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -344,9 +345,9 @@ def audio_fragment(
     return box(b"moof", box(b"mfhd", b"\0" * 8) + traf) + box(b"mdat", bytes(range(samples)))
 
 
-def encrypted_init(timescale: int) -> bytes:
+def encrypted_init(timescale: int, constant_iv: bytes | None = None) -> bytes:
     mdhd = full_box(b"mdhd", 0, 0, struct.pack(">III", 0, 0, timescale) + b"\0" * 8)
-    enca = box(b"enca", b"\0" * 28 + build_sinf(b"mp4a", b"\1" * 16, 8))
+    enca = box(b"enca", b"\0" * 28 + build_sinf(b"mp4a", b"\1" * 16, 8, constant_iv))
     stsd = full_box(b"stsd", 0, 0, struct.pack(">I", 1) + enca)
     return box(b"ftyp", b"iso6") + box(b"moov", box(b"trak", box(b"mdia", mdhd + box(b"minf", box(b"stbl", stsd)))))
 
@@ -502,3 +503,47 @@ def test_trim_overlaps_logs_a_fragment_it_cannot_rewrite(tmp_path: Path, caplog:
     with caplog.at_level("DEBUG", logger="DASH"):
         assert trim_overlaps(path, {JOIN}) == 0
     assert "1 overlapping audio fragments" in caplog.text
+
+
+def trim_with_peak(path: Path, joins: set[int]) -> tuple[int, int]:
+    """Trim ``path`` at ``joins``: how many samples it dropped, and the peak bytes it allocated on the way."""
+    tracemalloc.start()
+    try:
+        dropped = trim_overlaps(path, joins)
+        return dropped, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize(("count", "dropped"), [(5, 2), (10_000_000, 0)], ids=["the-run", "another-count"])
+def test_trim_overlaps_reads_no_senc_whose_count_is_not_the_run(tmp_path: Path, count: int, dropped: int) -> None:
+    """With a constant IV and no subsamples a senc entry takes no bytes, so the box cannot bound its own count."""
+    senc = full_box(b"senc", 0, 0, struct.pack(">I", count))
+    saiz = full_box(b"saiz", 0, 0, struct.pack(">BI", 0, 5) + bytes(5))
+    saio = full_box(b"saio", 0, 0, struct.pack(">II", 1, 0))
+    first = bytearray(audio_fragment(0, 5, extra=senc + saiz + saio))
+    struct.pack_into(">I", first, box_at(first, b"saio") + 16, box_at(first, b"senc") + 16)
+    original = encrypted_init(48000, constant_iv=bytes(16)) + first + audio_fragment(JOIN, 2)
+    path = tmp_path / "audio.mp4"
+    path.write_bytes(original)
+
+    trimmed, peak = trim_with_peak(path, {JOIN})
+
+    assert trimmed == dropped
+    assert (path.read_bytes() == original) == (not dropped)
+    assert peak < 1_000_000
+
+
+def test_trim_overlaps_holds_the_samples_of_the_fragments_it_cuts_only(tmp_path: Path) -> None:
+    """A two-hour AAC track has about 340,000 samples and a period join or two."""
+    samples, fragments, restart = 250, 1200, 600
+    span = samples * 1024
+    join = restart * span - 2 * 1024 + 100
+    times = [n * span for n in range(restart)] + [join + n * span for n in range(fragments - restart)]
+    path = tmp_path / "audio.mp4"
+    path.write_bytes(init_segment(48000) + b"".join(audio_fragment(t, samples) for t in times))
+
+    dropped, peak = trim_with_peak(path, {join})
+
+    assert dropped == 2
+    assert peak < 8 * samples * fragments
