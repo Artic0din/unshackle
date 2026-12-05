@@ -280,8 +280,8 @@ def anilist_id_for(ids: ExternalIds, kind: str, season: int | None = None) -> in
     if ids.tmdb_kind not in (None, kind):
         ids = dataclasses.replace(ids, tmdb_id=None, tmdb_kind=None)
     hits = {key: entry for key, entry in western_id_map().items() if fits(entry, ids, kind)}
-    if kind != "movie":
-        hits = season_hits(hits, ids, season) if season is not None or len(hits) == 1 else {}
+    if kind != "movie" and season is not None:
+        hits = season_hits(hits, ids, season)
     return int(next(iter(hits))) if len(hits) == 1 else None
 
 
