@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import zipfile
 from pathlib import Path
@@ -134,6 +135,19 @@ def test_a_second_plugin_with_the_same_id_is_skipped(tmp_path: Path, caplog) -> 
 
     assert list(found) == ["example"]
     assert caplog.messages == ["DRM plugin second.zip repeats the id 'example', skipped"]
+
+
+def test_a_zip_with_the_name_of_a_loaded_plugin_folder_is_skipped_before_it_imports(tmp_path: Path, caplog) -> None:
+    folder = plugin_folder(tmp_path, "same_stem")
+    plugin_zip(tmp_path, "same_stem", plugin_id="other")
+
+    with caplog.at_level(logging.WARNING):
+        found = load_folder(tmp_path)
+
+    assert list(found) == ["example"]
+    assert caplog.messages == ["DRM plugin same_stem.zip repeats the name 'same_stem', skipped"]
+    assert sys.modules[f"{plugins.PACKAGE}.same_stem"].__file__ == str(folder / "__init__.py")
+    assert sys.modules[f"{plugins.PACKAGE}.same_stem.helper"].__file__ == str(folder / "helper.py")
 
 
 def test_a_missing_plugin_folder_loads_nothing(tmp_path: Path) -> None:

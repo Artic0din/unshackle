@@ -116,18 +116,24 @@ def get(plugin_id: Any) -> DrmPlugin | None:
 
 
 def load_folder(folder: Path) -> dict[str, DrmPlugin]:
-    """The plugins in ``folder`` by id. A plugin that fails to load, or repeats an id, logs one warning."""
+    """The plugins in ``folder`` by id. A plugin that fails to load, or repeats an id or a name, logs one warning."""
     found: dict[str, DrmPlugin] = {}
     if not folder.is_dir():
         return found
+    imported: set[str] = set()
     for path in sorted(folder.iterdir()):
         if not (path.suffix == ".zip" or (path / "__init__.py").is_file()):
+            continue
+        # a folder and a zip of one name share a module namespace: importing the second would mix their modules
+        if path.stem in imported:
+            log.warning(f"DRM plugin {path.name} repeats the name {path.stem!r}, skipped")
             continue
         try:
             plugin = load_plugin(path)
         except (Exception, SystemExit) as e:
             log.warning(f"DRM plugin {path.name} failed to load: {e!r}")
             continue
+        imported.add(path.stem)
         if plugin.id in found:
             log.warning(f"DRM plugin {path.name} repeats the id {plugin.id!r}, skipped")
             continue
