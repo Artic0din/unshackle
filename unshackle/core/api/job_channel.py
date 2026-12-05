@@ -38,6 +38,8 @@ ProgressSink = Callable[[dict[str, Any]], None]
 JOB_DIR_PREFIX = "unshackle_api_job_"
 EXIT_POLL = 0.005
 """How often ``WorkerProcess.reap`` looks for the worker's exit: the longest a tool can outlive the worker's slot."""
+WORKER_STDERR_LIMIT = 64 * 1024
+"""The bytes of each output stream of a worker that the server keeps: the end, where the error is."""
 
 
 @dataclass(kw_only=True)
@@ -334,9 +336,9 @@ class WorkerProcess:
         return worker
 
     async def _collect(self) -> tuple[bytes, bytes]:
-        """Collect the worker's output; unlike communicate(), leave stdin open for prompt answers."""
+        """Collect the tail of the worker's output; unlike communicate(), leave stdin open for prompt answers."""
         assert self.process.stdout is not None and self.process.stderr is not None
-        out, err, _ = await asyncio.gather(self.process.stdout.read(), self.process.stderr.read(), self.process.wait())
+        out, err, _ = await asyncio.gather(tail(self.process.stdout), tail(self.process.stderr), self.process.wait())
         return out, err
 
     async def wait(self, timeout: float) -> bool:
@@ -448,6 +450,15 @@ class WorkerProcess:
         if self.directory is not None:
             remove_job_dir(self.directory, self.lock_fd)
             self.directory, self.lock_fd = None, -1
+
+
+async def tail(stream: asyncio.StreamReader, limit: int = WORKER_STDERR_LIMIT) -> bytes:
+    """Read *stream* to its end as it comes, and keep only its last *limit* bytes, however much the worker writes."""
+    kept = bytearray()
+    while chunk := await stream.read(limit):
+        kept += chunk
+        del kept[:-limit]
+    return bytes(kept)
 
 
 def worker_env(directory: Path, paths: dict[str, str]) -> dict[str, str] | None:
