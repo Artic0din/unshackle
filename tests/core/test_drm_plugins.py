@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,6 +104,25 @@ def test_a_plugin_that_reads_the_registry_while_it_loads_does_not_deadlock(
     monkeypatch.setattr(config.directories, "plugins", tmp_path)
 
     assert plugins.get("example") is not None
+
+
+def test_a_thread_that_asks_while_another_loads_the_registry_gets_the_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
+    others: list[threading.Thread] = []
+    seen: list[DrmPlugin | None] = []
+
+    def load_while_another_thread_asks(folder: Path) -> dict[str, DrmPlugin]:
+        other = threading.Thread(target=lambda: seen.append(plugins.get("example")))
+        others.append(other)
+        other.start()
+        other.join(timeout=0.5)  # long enough for an unblocked lookup to finish before the load does
+        return {"example": EXAMPLE}
+
+    monkeypatch.setattr(plugins, "PLUGINS", None)
+    monkeypatch.setattr(plugins, "load_folder", load_while_another_thread_asks)
+
+    assert plugins.get("example") is EXAMPLE
+    others[0].join()
+    assert seen == [EXAMPLE]
 
 
 def test_a_second_plugin_with_the_same_id_is_skipped(tmp_path: Path, caplog) -> None:

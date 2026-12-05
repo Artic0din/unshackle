@@ -87,19 +87,26 @@ class DrmPlugin:
 
 PLUGINS: dict[str, DrmPlugin] | None = None
 LOCK = threading.RLock()
+LOADING = False
 
 
 def plugins() -> dict[str, DrmPlugin]:
-    """Every loaded plugin by id; the first call loads the plugin folder."""
-    global PLUGINS
+    """Every loaded plugin by id; the first call loads the plugin folder, and other threads wait for it."""
+    global PLUGINS, LOADING
     if PLUGINS is not None:
         return PLUGINS
     with LOCK:
-        if PLUGINS is None:
-            from unshackle.core.config import config
+        if PLUGINS is not None:
+            return PLUGINS
+        if LOADING:
+            return {}  # only the loading thread re-enters the lock: a plugin that reads the registry finds it empty
+        from unshackle.core.config import config
 
-            PLUGINS = {}  # a plugin that looks up the registry while it loads finds it empty, not a deadlock
+        LOADING = True
+        try:
             PLUGINS = load_folder(config.directories.plugins)
+        finally:
+            LOADING = False
         return PLUGINS
 
 
