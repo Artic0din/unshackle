@@ -108,6 +108,55 @@ def test_a_clear_track_still_downloads(server: Any, tmp_path: Path, segments: st
     assert licences == []
 
 
+def download_two_periods(srv: Any, tmp_path: Path, later_init: bytes, later_protections: str) -> DownloadContext:
+    srv.routes = {f"/p{i}/{name}": body for i in (0, 1) for name, body in (("init.mp4", CLEAR), ("1.m4s", SEGMENT))}
+    srv.routes["/p1/init.mp4"] = later_init
+    periods = "\n".join(
+        f"""  <Period id="{i}" duration="PT1S">
+    <AdaptationSet contentType="video" mimeType="video/mp4" lang="en">
+      {later_protections if i else ""}
+      <Representation id="v0" codecs="avc1.640028" bandwidth="1000000" width="1920" height="1080">
+        <SegmentTemplate timescale="1" duration="1" startNumber="1" initialization="p{i}/init.mp4" media="p{i}/$Number$.m4s"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>"""
+        for i in (0, 1)
+    )
+    mpd = f"""<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S">
+  <BaseURL>http://127.0.0.1:{srv.server_address[1]}/</BaseURL>
+{periods}
+</MPD>"""
+    track = DASH.from_text(mpd, url="http://x/manifest.mpd").to_tracks(language="en").videos[0]
+    ctx = DownloadContext(
+        save_path=tmp_path / "out.mp4",
+        save_dir=tmp_path / "v0_segments",
+        progress=partial(lambda **_: None),
+        cdm=None,
+    )
+    DASH.download_track(track, ctx)
+    return ctx
+
+
+def test_an_encrypted_later_period_with_no_drm_is_refused(server: Any, tmp_path: Path) -> None:
+    with pytest.raises(NotImplementedError) as refused:
+        download_two_periods(server, tmp_path, ENCRYPTED, FAIRPLAY)
+
+    assert str(refused.value) == "None of the key systems are supported: urn:uuid:94ce86fb-07ff-4f43-adb8-93d2fa968ca2"
+    assert categorize_exception(refused.value).error_code is APIErrorCode.DRM_ERROR
+    assert not (tmp_path / "out.mp4").exists()
+    assert not any(path.endswith(".m4s") for path, _ in server.requests)
+
+
+def test_a_clear_multi_period_track_still_downloads(server: Any, tmp_path: Path) -> None:
+    ctx = download_two_periods(server, tmp_path, CLEAR, "")
+
+    output = ctx.save_path.read_bytes()
+    # the second segment's tfdt is rebased onto period 1, so only its length is fixed
+    assert output.startswith(CLEAR + SEGMENT)
+    assert len(output) == len(CLEAR) + 2 * len(SEGMENT)
+
+
 def test_a_service_sample_decrypter_takes_the_encrypted_track(server: Any, tmp_path: Path) -> None:
     entries: list[int] = []
 

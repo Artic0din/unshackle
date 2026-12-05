@@ -462,9 +462,9 @@ class RnetCookieAdapter(MutableMapping):
     def absorb(self, response: Any) -> None:
         """Take a value the server set for a stored cookie, so a client rebuild or a cookie save keeps it.
 
-        A server cookie replaces each stored cookie of the same name and path that covers the
-        response host, and an expired one drops it. Each server cookie is also kept for a sign-in
-        save, see :meth:`keep_server_cookie`.
+        A server cookie replaces only its own slot, the stored cookie of the same name and path on
+        its Domain, or on exactly the response host when it is host-only; an expired one drops
+        that slot. Each server cookie is also kept for a sign-in save, see :meth:`keep_server_cookie`.
         """
         server_cookies = response.cookies
         if not server_cookies:
@@ -481,11 +481,16 @@ class RnetCookieAdapter(MutableMapping):
             # Max-Age wins over Expires (RFC 6265 5.3)
             expired = max_age.total_seconds() <= 0 if max_age is not None else expires is not None and expires <= now
             self.keep_server_cookie(parsed, server_cookie, path, expired)
+            server_domain = (server_cookie.domain or "").lstrip(".").lower()
+            if server_domain and host != server_domain and not host.endswith(f".{server_domain}"):
+                continue  # the client refuses a Domain the response host may not set
             for cookie in self.snapshot():
                 domain = cookie.domain or ""
                 if cookie.name != server_cookie.name or cookie.path != path or not domain:
                     continue
-                if host != domain.lstrip(".") and not (domain.startswith(".") and host.endswith(domain)):
+                # a leading dot marks a stored Domain cookie, none a host-only one, as in to_rnet
+                own_slot = domain.lower() == (f".{server_domain}" if server_domain else host)
+                if not own_slot:
                     continue
                 if expired:
                     self.clear(domain=domain, path=path, name=cookie.name)

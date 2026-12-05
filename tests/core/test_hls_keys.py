@@ -348,9 +348,16 @@ def test_only_the_keys_of_the_wanted_segments_are_licensed_and_applied(
     assert decrypted == ([] if licence_only else kids)
 
 
-@pytest.mark.parametrize("drop", [(), (3,)], ids=["no-filter", "filter-drops-the-second-tag"])
+@pytest.mark.parametrize(
+    "discontinuity, drop",
+    [
+        pytest.param(["#EXT-X-DISCONTINUITY"], (), id="no-filter"),
+        pytest.param(["#EXT-X-DISCONTINUITY"], (3,), id="filter-drops-the-second-tag"),
+        pytest.param([], (), id="no-discontinuity"),
+    ],
+)
 def test_each_key_decrypts_behind_its_own_init_segment(
-    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop: tuple[int, ...]
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discontinuity: list[str], drop: tuple[int, ...]
 ) -> None:
     """A dropped EXT-X-DISCONTINUITY starts no new block, so the key change alone separates the two init segments."""
     monkeypatch.setattr(Audio, "get_key_id", lambda self, data: None)
@@ -366,13 +373,62 @@ def test_each_key_decrypts_behind_its_own_init_segment(
         server,
         tmp_path,
         monkeypatch,
-        {0: [first, WV_A], 3: ["#EXT-X-DISCONTINUITY", later, WV_B]},
+        {0: [first, WV_A], 3: [*discontinuity, later, WV_B]},
         cdm=cdm_type_stub("widevine"),
         drop=drop,
         licence=lambda drm, track_kid=None: None,
     )
 
     assert heads == [b"first", b"later"]
+
+
+@pytest.mark.parametrize("discontinuity", [[], ["#EXT-X-DISCONTINUITY"]], ids=["no-discontinuity", "discontinuity"])
+@pytest.mark.parametrize(
+    "later_kid, licensed_kids, later_keys",
+    [
+        pytest.param(KID_B, [KID_A, KID_B], {KID_A, KID_B}, id="another-key-id"),
+        pytest.param(KID_A, [KID_A], {KID_A}, id="the-same-key-id"),
+    ],
+)
+def test_each_init_segment_under_one_key_tag_decrypts_with_the_key_of_its_own_key_id(
+    server: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    discontinuity: list[str],
+    later_kid: UUID,
+    licensed_kids: list[UUID],
+    later_keys: set[UUID],
+) -> None:
+    """A tag and an init Key ID make one licence: a new init segment under the same tag can name another Key ID."""
+    monkeypatch.setattr(Audio, "get_key_id", lambda self, data: {b"first": KID_A, b"later": later_kid}[data])
+    server.routes |= {"/first.mp4": b"first", "/later.mp4": b"later"}
+    first, later = (MAP.replace("init", name) for name in ("first", "later"))
+    licensed: list[UUID | None] = []
+    decrypted: list[tuple[bytes, set[UUID]]] = []
+
+    def licence(drm: Widevine, track_kid: UUID | None = None) -> None:
+        licensed.append(track_kid)
+        assert track_kid is not None
+        drm.content_keys[track_kid] = track_kid.hex
+
+    monkeypatch.setattr(
+        hls_module,
+        "decrypt_track",
+        lambda drm, path, *args, **kwargs: decrypted.append((path.read_bytes()[:5], set(drm.content_keys))),
+    )
+    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress: save_path.touch())
+
+    download(
+        server,
+        tmp_path,
+        monkeypatch,
+        {0: [first, WV_A], 3: [*discontinuity, later]},
+        cdm=cdm_type_stub("widevine"),
+        licence=licence,
+    )
+
+    assert licensed == licensed_kids
+    assert decrypted == [(b"first", {KID_A}), (b"later", later_keys)]
 
 
 @pytest.mark.parametrize("mapped", [True, False], ids=["two-keys-one-init", "one-key-no-init"])

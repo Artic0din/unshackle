@@ -60,7 +60,7 @@ def test_api_defaults_cast_to_the_dl_defaults():
     assert cast_dl_params(dl.cli, {}) == {**expected, "wanted": []}
 
 
-@pytest.mark.parametrize("template", [None, "{title} - {year?}"])
+@pytest.mark.parametrize("template", [None, "{title} - {year?}", "{title}.{edition?}", "Show.{edition?}"])
 def test_job_filename_template_reaches_worker(template: str | None) -> None:
     data = {"output_template": template}
     assert refusal(data) is None
@@ -71,6 +71,16 @@ def test_job_filename_template_reaches_worker(template: str | None) -> None:
 def test_invalid_job_filename_template_is_rejected_at_admission(template: object) -> None:
     error = refusal({"output_template": template})
     assert error is not None and "output_template" in error
+
+
+@pytest.mark.parametrize("template", ["{edition?}.{repack?}", "{title?}"])
+def test_an_all_optional_job_filename_template_is_refused_as_empty(template: str) -> None:
+    """Every optional field can render empty, which names the file ``untitled``."""
+    assert refusal({"output_template": template}) == "Invalid output_template: Template 'filename' is empty"
+
+
+def test_an_empty_list_job_filename_template_is_refused() -> None:
+    assert refusal({"output_template": []}) == "Invalid output_template: Template 'filename' must be a string, got list"
 
 
 def test_cli_only_options_never_reach_dl():

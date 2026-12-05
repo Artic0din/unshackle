@@ -779,6 +779,50 @@ def test_the_next_request_answers_a_cdm_call_while_the_previous_poll_is_still_ru
     assert server.answers[0] == {"response": json.dumps({"error": "unknown CDM call 'unknown'"})}
 
 
+def test_a_cdm_call_that_arrives_after_the_last_request_ends_is_refused(monkeypatch):
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    opened: list[bytes] = []
+    cdm = SimpleNamespace(is_playready=False, open=lambda: opened.append(b"sid") or b"sid", close=lambda sid: None)
+    call = {"status": "pending_input", "cdm_call": {"op": "challenge", "drm": "widevine", "init_data": "AAAA"}}
+    server = _PromptServer(lambda number: call, held=1)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=cdm)
+
+    request, done = _request(channel)
+    assert server.holding.wait(5)
+    done.set()
+    request.join(5)  # the request's cleanup has stopped the poller and closed its CDM sessions
+    server.release.set()
+    _wait_for(lambda: _pollers() == 0)
+
+    assert server.answers == [{"response": json.dumps({"error": "the CDM poller has stopped"})}]
+    assert opened == []
+    assert channel.messages.cdm_sessions == {}
+
+
+def test_a_stopped_poller_still_answers_a_cdm_call_while_the_next_request_runs(monkeypatch):
+    """The next request's cleanup closes the session the call opens, so the call is answered, not refused."""
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    call = {"status": "pending_input", "cdm_call": {"op": "unknown"}}
+    server = _PromptServer(lambda number: call if number == 1 else {"status": "authenticated"}, held=1)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
+
+    first, first_done = _request(channel)
+    assert server.holding.wait(5)
+    first_done.set()
+    first.join(5)
+    second, second_done = _request(channel)
+    server.release.set()
+    _wait_for(lambda: server.answers)
+    second_done.set()
+    second.join(5)
+
+    assert server.answers == [{"response": json.dumps({"error": "unknown CDM call 'unknown'"})}]
+
+
 class _FakeLive:
     def __init__(self, renderable, **kwargs):
         self.running = False

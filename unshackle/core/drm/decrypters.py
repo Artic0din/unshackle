@@ -113,8 +113,9 @@ def mp4decrypt(path: Path, key_args_for: Callable[[dict[int, UUID]], list[str]])
 def shaka_decrypt(path: Path, keys: str) -> None:
     """Decrypt ``path`` in place with shaka-packager and its ``--keys`` value ``keys``.
 
-    Only a non-zero exit is a failure; its error names the last non-noise log lines.
+    A non-zero exit is a failure whose error names the last non-noise log lines; so is a missing or empty output.
     A track that shaka-packager skips because it has no samples leaves ``path`` as it is.
+    A failure keeps ``path`` as it is and removes the output, which is also removed before the run.
     """
     if not binaries.ShakaPackager:
         raise coded(OSError("Shaka Packager executable not found but is required."), APIErrorCode.DRM_ERROR)
@@ -132,38 +133,47 @@ def shaka_decrypt(path: Path, keys: str) -> None:
     ]
 
     cmd = [binaries.ShakaPackager, *arguments]
-    with processing_slot("decrypt", config.decryption_concurrency):
-        p = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+    output_path.unlink(missing_ok=True)
+    try:
+        with processing_slot("decrypt", config.decryption_concurrency):
+            p = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
 
-        stream_skipped = False
-        shaka_log_buffer = ""
-        assert p.stderr is not None
-        for line in iter(p.stderr.readline, ""):
-            line = line.strip()
-            if not line:
-                continue
-            if "Skip stream" in line:
-                stream_skipped = True
-            if shaka_noise(line):
-                continue
-            shaka_log_buffer += f"{line}\n"
+            stream_skipped = False
+            shaka_log_buffer = ""
+            assert p.stderr is not None
+            for line in iter(p.stderr.readline, ""):
+                line = line.strip()
+                if not line:
+                    continue
+                if "Skip stream" in line:
+                    stream_skipped = True
+                if shaka_noise(line):
+                    continue
+                shaka_log_buffer += f"{line}\n"
 
-        p.wait()
+            p.wait()
 
-    if p.returncode == 0xC000013A:  # STATUS_CONTROL_C_EXIT
-        raise KeyboardInterrupt()
-    if p.returncode != 0:
-        raise coded(ToolFailed("shaka-packager", p.returncode, cmd, stderr=shaka_log_buffer), APIErrorCode.DRM_ERROR)
+        if p.returncode == 0xC000013A:  # STATUS_CONTROL_C_EXIT
+            raise KeyboardInterrupt()
+        if p.returncode != 0:
+            raise coded(
+                ToolFailed("shaka-packager", p.returncode, cmd, stderr=shaka_log_buffer), APIErrorCode.DRM_ERROR
+            )
 
-    if stream_skipped:
-        log.warning(f"shaka-packager found no samples in {path.name}, kept the file as it is")
-        output_path.unlink(missing_ok=True)
-    else:
+        if stream_skipped:
+            log.warning(f"shaka-packager found no samples in {path.name}, kept the file as it is")
+            return
+        if not output_path.is_file() or not output_path.stat().st_size:
+            error = f"shaka-packager failed: output file {output_path} is missing or empty"
+            raise coded(RuntimeError(error), APIErrorCode.DRM_ERROR)
         output_path.replace(path)
+    finally:
+        with contextlib.suppress(OSError):
+            output_path.unlink(missing_ok=True)
