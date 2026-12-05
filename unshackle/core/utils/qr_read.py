@@ -10,6 +10,25 @@ MAX_RAW_BYTES = 1 << 24
 MAX_PIXELS = 1 << 22
 MIN_SIDE = 21  # the modules per side of the smallest QR code, version 1
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+ECI_CODECS = {
+    # ISO/IEC 18004:2015 7.3.2; segno writes cp437 as 1, but 1 is the ISO 8859-1 GLI table there
+    0: "cp437",
+    1: "latin-1",
+    2: "cp437",
+    3: "latin-1",
+    **{n: f"iso8859-{n - 2}" for n in (*range(4, 14), *range(15, 19))},
+    20: "shift_jis",
+    21: "cp1250",
+    22: "cp1251",
+    23: "cp1252",
+    24: "cp1256",
+    25: "utf-16-be",
+    26: "utf-8",
+    27: "ascii",
+    28: "big5",
+    29: "gb18030",
+    30: "euc_kr",
+}
 
 
 def read_qr_image(data: bytes) -> str | None:
@@ -211,7 +230,10 @@ def _decode(matrix: list[bytes]) -> str | None:
 
 
 def _parse(data: bytes, version: int) -> str | None:
-    """The text of the data bit stream: numeric, alphanumeric, byte and kanji segments, ECI skipped."""
+    """The text of the data bit stream: numeric, alphanumeric, byte and kanji segments.
+
+    An ECI designator sets the encoding of the byte segments after it; one outside ECI_CODECS raises KeyError.
+    """
     value, left = int.from_bytes(data, "big"), len(data) * 8
 
     def read(n: int) -> int:
@@ -223,10 +245,17 @@ def _parse(data: bytes, version: int) -> str | None:
 
     chars = consts.ALPHANUMERIC_CHARS.decode()
     text = []
+    encoding: str | None = None
     while left >= 4 and (mode := read(4)):
         if mode == consts.MODE_ECI:
             first = read(8)
-            read(0 if first < 0x80 else 8 if first < 0xC0 else 16)
+            if first < 0x80:
+                designator = first
+            elif first < 0xC0:
+                designator = (first & 0x3F) << 8 | read(8)
+            else:
+                designator = (first & 0x1F) << 16 | read(16)
+            encoding = ECI_CODECS[designator]
             continue
         if mode == consts.MODE_STRUCTURED_APPEND:
             read(16)
@@ -243,10 +272,13 @@ def _parse(data: bytes, version: int) -> str | None:
                 text.append(chars[read(6)])
         elif mode == consts.MODE_BYTE:
             raw = bytes(read(8) for _ in range(count))
-            try:
-                text.append(raw.decode("utf-8"))
-            except UnicodeDecodeError:
-                text.append(raw.decode("latin-1"))
+            if encoding:
+                text.append(raw.decode(encoding))
+            else:
+                try:
+                    text.append(raw.decode("utf-8"))
+                except UnicodeDecodeError:
+                    text.append(raw.decode("latin-1"))
         elif mode == consts.MODE_KANJI:
             pairs = [divmod(read(13), 0xC0) for _ in range(count)]
             words = [(a << 8 | b) + (0x8140 if (a << 8 | b) < 0x1F00 else 0xC140) for a, b in pairs]

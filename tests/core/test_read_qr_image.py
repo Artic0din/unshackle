@@ -15,7 +15,7 @@ INK, PAPER = (20, 40, 120), (250, 240, 200)
 
 
 def segno_png(data: str = URL, **options) -> bytes:
-    make = {k: options.pop(k) for k in ("version", "error", "mask", "eci") if k in options}
+    make = {k: options.pop(k) for k in ("version", "error", "mask", "eci", "encoding") if k in options}
     buf = io.BytesIO()
     segno.make_qr(data, **make).save(buf, kind="png", **options)
     return buf.getvalue()
@@ -157,8 +157,20 @@ def test_each_data_mode_gives_its_text(text: str) -> None:
     assert read_qr_image(segno_png(text)) == text
 
 
-def test_an_eci_header_is_skipped() -> None:
-    assert read_qr_image(segno_png("\u20ac utf-8", eci=True)) == "\u20ac utf-8"
+@pytest.mark.parametrize(
+    ("text", "encoding"),
+    [("\u0141\u00f3d\u017a \u0105\u0119", "iso-8859-2"), ("\u20ac utf-8", "utf-8")],
+    ids=["iso-8859-2", "utf-8"],
+)
+def test_an_eci_header_selects_the_byte_encoding(text: str, encoding: str) -> None:
+    assert read_qr_image(segno_png(text, encoding=encoding, eci=True)) == text
+
+
+def test_an_unsupported_eci_designator_gives_none_not_wrong_text(monkeypatch) -> None:
+    from segno import consts
+
+    monkeypatch.setitem(consts.ECI_ASSIGNMENT_NUM, "iso8859-2", 19)  # 19 is reserved
+    assert read_qr_image(segno_png("\u0141\u00f3d\u017a", encoding="iso-8859-2", eci=True)) is None
 
 
 @pytest.mark.parametrize("name", ["qrcode_pypng.png", "qrcode_pillow_rgba.png"])
