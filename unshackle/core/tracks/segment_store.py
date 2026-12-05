@@ -428,6 +428,7 @@ def _stash_into(save_dir: Path, stash: Path) -> None:
         try:
             moved.parent.mkdir(parents=True, exist_ok=True)
             path.replace(moved)
+            os.utime(building)  # a move into a nested directory, as HLS makes, leaves its mtime alone
         except OSError as e:
             log.debug("Could not stash %s: %s", path, e)
     output = _output(save_dir)

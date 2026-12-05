@@ -299,6 +299,44 @@ def test_a_restore_during_the_stash_claims_nothing(temp_root, monkeypatch):
         assert open_store(restored)
 
 
+def test_a_long_nested_stash_is_not_taken_for_one_that_died(temp_root, monkeypatch):
+    """HLS keeps its segments in a nested directory, and a move there leaves the in-progress directory's mtime alone.
+
+    A second failed run of the same track that stashes after the first has moved files for STALE_GRACE must
+    leave the first stash whole.
+    """
+    monkeypatch.setattr(config, "continue_downloads", True)
+    with task_temp_dir() as task_dir:
+        first, second = (task_dir / run / SEG_NAME for run in ("first", "second"))
+        for save_dir in (first, second):
+            open_store(save_dir)
+            (save_dir / "segments").mkdir()
+            for index in (0, 1):
+                (save_dir / "segments" / f"{index}.mp4").write_bytes(save_dir.parent.name.encode())
+        building = temp_root / RESUME_STASH / f"{SEG_NAME}.tmp"
+        replace = Path.replace
+        moves: list[Path] = []
+
+        def moves_past_the_grace(self: Path, target: Path) -> Path:
+            if first in self.parents:
+                moves.append(self)
+                if len(moves) == 2:
+                    store(second).abandon()
+                stamp = time.time() - STALE_GRACE - 1
+                with contextlib.suppress(OSError):
+                    os.utime(building, (stamp, stamp))
+            return replace(self, target)
+
+        monkeypatch.setattr(Path, "replace", moves_past_the_grace)
+        store(first).abandon()
+        monkeypatch.setattr(Path, "replace", replace)
+
+    stashed = temp_root / RESUME_STASH / SEG_NAME
+    assert len(moves) == 2
+    assert [path.read_bytes() for path in sorted((stashed / "segments").iterdir())] == [b"first", b"first"]
+    assert store(stashed).sidecar.exists()
+
+
 def test_a_stash_that_died_part_way_does_not_block_the_next_one(temp_root, monkeypatch):
     monkeypatch.setattr(config, "continue_downloads", True)
     died = temp_root / RESUME_STASH / f"{SEG_NAME}.tmp"
