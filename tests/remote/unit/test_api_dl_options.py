@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import click
@@ -9,7 +12,7 @@ import pytest
 
 from tests.admission import refusal
 from unshackle.commands.dl import dl
-from unshackle.core.config import config
+from unshackle.core.config import WORKER_CONFIG_ENV, config
 from unshackle.core.dl_options import (
     DEFAULT_DOWNLOAD_PARAMS,
     DL_OPTION_ALIASES,
@@ -101,6 +104,28 @@ def test_a_job_filename_template_that_renders_only_a_wide_space_is_refused_as_em
     """Unicode file names keep the wide space, and a name of only spaces is named ``untitled``."""
     monkeypatch.setattr(config, "unicode_filenames", True)
     assert refusal({"output_template": "!\u3000!"}) == "Invalid output_template: Template 'filename' is empty"
+
+
+def test_a_job_filename_template_with_a_required_field_is_not_refused_when_replacements_erase_sample_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real title is not known at admission, so text a replacement erases says nothing about it."""
+    monkeypatch.setattr(config, "filename_replacements", {"TEST": ""})
+    assert refusal({"output_template": "{title}"}) is None
+
+
+def test_a_config_file_with_a_null_template_kind_loads(tmp_path: Path) -> None:
+    """YAML reads ``~`` as a null key, which must not run the job template check while the config loads."""
+    path = tmp_path / "unshackle.yaml"
+    path.write_text("output_template:\n  movies: '{title}.{year}'\n  ~: '[{edition?}]'\n", encoding="utf8")
+    loaded = subprocess.run(
+        [sys.executable, "-c", "from unshackle.core.config import config"],
+        env={**os.environ, WORKER_CONFIG_ENV: str(path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert loaded.returncode == 0, loaded.stderr
 
 
 def test_an_empty_list_job_filename_template_is_refused() -> None:

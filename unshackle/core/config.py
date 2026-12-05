@@ -80,7 +80,7 @@ def check_filename_replacements(value: Any) -> dict[str, str]:
 
 
 def renders_a_name(template: str) -> bool:
-    """Whether the file-name template gives a name with every optional field empty and every required one filled.
+    """Whether the file-name template gives a name: a required field does, else what is left with every field empty.
 
     The renderer names the file "untitled" when nothing is left after its cleanup.
     """
@@ -88,7 +88,7 @@ def renders_a_name(template: str) -> bool:
     from unshackle.core.utils.template_formatter import TemplateFormatter
 
     formatter = TemplateFormatter(template)
-    return bool(formatter.render({name: "TEST" for name in formatter.variables if not name.endswith("?")}))
+    return any(not name.endswith("?") for name in formatter.variables) or bool(formatter.render({}))
 
 
 def check_positive(key: str, value: Any) -> None:
@@ -358,7 +358,8 @@ class Config:
             all_templates[f"folder.{kind}"] = tmpl
 
         for template_type, template_str in all_templates.items():
-            for problem in self.output_template_problems(template_str, template_type):
+            # YAML can make a kind null, which would read as a job's template and render mid-load
+            for problem in self.output_template_problems(template_str, str(template_type)):
                 warnings.warn(problem, stacklevel=1)
 
     @staticmethod
