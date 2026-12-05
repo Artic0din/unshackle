@@ -15,6 +15,7 @@ from uuid import UUID
 import m3u8
 import pytest
 import requests
+from pywidevine.pssh import PSSH
 
 from tests.core.test_clearkey import encrypt as aes_cbc
 from tests.core.test_hls_licence_only_key_rotation import key_tag
@@ -22,7 +23,7 @@ from tests.core.test_resume_hls_integration import server as server  # noqa: F40
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY
-from unshackle.core.drm import Widevine
+from unshackle.core.drm import ClearKey, Widevine
 from unshackle.core.manifests import hls as hls_module
 from unshackle.core.manifests.hls import HLS
 from unshackle.core.manifests.hls_keys import key_spans
@@ -175,8 +176,9 @@ def download(
     sample: tuple[int, int] | None = None,
     drop: tuple[int, ...] = (),
     licence: Any = None,
+    drm: list[Any] | None = None,
 ) -> bytes:
-    """Run HLS.download_track on segments encrypted with `keys` and return the output."""
+    """Run HLS.download_track on segments encrypted with `keys`, for a track with DRM `drm`; return the output."""
     server.routes |= {"/init.mp4": INIT, **{f"/{name}": key for name, key in KEYS.items()}}
     server.routes["/media.m3u8"] = playlist(tags).encode()
     for i, key in enumerate(keys):
@@ -186,6 +188,7 @@ def download(
         language="en",
         descriptor=Track.Descriptor.HLS,
         codec=Audio.Codec.AAC,
+        drm=drm,
     )
     track.OnSegmentFilter = lambda segment: segment.uri in {f"s{i}.ts" for i in drop}
     monkeypatch.setattr(config, "sample", sample)
@@ -412,6 +415,105 @@ def test_a_clear_lead_keeps_its_init_and_skips_the_decrypt_pass(
 
     assert passes == [INIT + b"".join(PLAIN[2:])]
     assert output == INIT + PLAIN[0] + PLAIN[1] + INIT + b"".join(PLAIN[2:])
+
+
+FIRST, LATER = (MAP.replace("init", name) for name in ("first", "later"))
+INITS = {"I": INIT, "F": b"first", "L": b"later"}
+
+
+def layout(text: str) -> bytes:
+    """The bytes `text` spells: a digit is that plaintext segment, and I, F and L are the init segments."""
+    return b"".join(PLAIN[int(c)] if c.isdigit() else INITS[c] for c in text.replace(" ", ""))
+
+
+@pytest.mark.parametrize(
+    "tags, passes, output",
+    [
+        pytest.param({0: [MAP, WV_A], 4: [NONE]}, ["I0123"], "I0123 45", id="clear-tail"),
+        pytest.param({0: [MAP], 2: [WV_A], 4: [NONE]}, ["I23"], "I01 I23 45", id="clear-lead-and-tail"),
+        pytest.param({0: [MAP, WV_A], 2: [NONE], 4: [WV_B]}, ["I01", "I45"], "I01 23 I45", id="clear-ad"),
+        pytest.param({0: [FIRST], 1: [LATER], 2: [WV_A]}, ["L2345"], "F0 L1 L2345", id="init-change-in-the-clear-lead"),
+        pytest.param({0: [FIRST, WV_A], 2: [NONE, LATER]}, ["F01"], "F01 L2345", id="clear-tail-with-another-init"),
+        pytest.param(
+            {0: [MAP, WV_A], 2: [NONE], 4: ["#EXT-X-DISCONTINUITY", WV_B]},
+            ["I01", "I45"],
+            "I01 23 I45",
+            id="discontinuity-after-a-clear-span",
+        ),
+    ],
+)
+def test_a_clear_span_has_its_own_init_segment_unless_the_span_before_ends_on_the_same_one(
+    server: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tags: dict[int, list[str]],
+    passes: list[str],
+    output: str,
+) -> None:
+    """A decrypted span starts with the init segment the decrypter wrote, which the clear fragments after it can use."""
+    monkeypatch.setattr(Audio, "get_key_id", lambda self, data: None)
+    server.routes |= {"/first.mp4": b"first", "/later.mp4": b"later"}
+    decrypted: list[bytes] = []
+    monkeypatch.setattr(
+        hls_module, "decrypt_track", lambda drm, path, *args, **kwargs: decrypted.append(path.read_bytes())
+    )
+    monkeypatch.setattr(
+        HLS,
+        "merge_segments",
+        lambda segments, save_path, progress: save_path.write_bytes(b"".join(s.read_bytes() for s in segments)),
+    )
+
+    result = download(
+        server, tmp_path, monkeypatch, tags, cdm=cdm_type_stub("widevine"), licence=lambda drm, track_kid=None: None
+    )
+
+    assert decrypted == [layout(text) for text in passes]
+    assert result == layout(output)
+
+
+@pytest.mark.parametrize(
+    "sample, drop", [pytest.param((0, 12), (), id="sample"), pytest.param(None, (2, 3, 4, 5), id="filter")]
+)
+@pytest.mark.parametrize(
+    "tags, system, output",
+    [
+        pytest.param({0: [MAP], 2: [WV_A]}, "widevine", "I01", id="widevine"),
+        pytest.param({2: [K1]}, "aes-128", "01", id="aes-128"),
+    ],
+)
+def test_a_window_of_the_clear_lead_skips_the_drm_of_the_track(
+    server: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tags: dict[int, list[str]],
+    system: str,
+    output: str,
+    sample: tuple[int, int] | None,
+    drop: tuple[int, ...],
+) -> None:
+    """The segments before the first EXT-X-KEY are clear, as they are when the whole track downloads."""
+    drm = (
+        Widevine(pssh=PSSH.new(key_ids=[KID_A], system_id=PSSH.SystemId.Widevine))
+        if system == "widevine"
+        else ClearKey(KEYS["k1"])
+    )
+    monkeypatch.setattr(
+        hls_module, "decrypt_track", lambda drm, path, *args, **kwargs: pytest.fail("a clear segment was decrypted")
+    )
+    handed_on: list[Any] = []
+    complete = hls_module.complete_track
+    monkeypatch.setattr(
+        hls_module,
+        "complete_track",
+        lambda track, *args, **kwargs: handed_on.append(track.drm) or complete(track, *args, **kwargs),
+    )
+
+    result = download(
+        server, tmp_path, monkeypatch, tags, cdm=cdm_type_stub("widevine"), sample=sample, drop=drop, drm=[drm]
+    )
+
+    assert result == layout(output)
+    assert handed_on == [None]
 
 
 @pytest.mark.parametrize("discontinuity", [[], ["#EXT-X-DISCONTINUITY"]], ids=["no-discontinuity", "discontinuity"])

@@ -13,7 +13,7 @@ from m3u8 import M3U8
 from unshackle.core.cdm.choice import drm_system
 from unshackle.core.cdm.detect import cdm_system
 from unshackle.core.constants import DOWNLOAD_ALL_DRM, AnyTrack
-from unshackle.core.drm import DRM_T, PlayReady, Widevine, own_cipher
+from unshackle.core.drm import DRM_T, CustomDRM, PlayReady, Widevine, own_cipher
 from unshackle.core.manifests.hls import HLS
 from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, key_spans
 from unshackle.core.manifests.segment_pipeline import license_drm, licensing
@@ -31,8 +31,8 @@ def segment_key(keys: list[m3u8.model.Key], cdm: object, drm_preference: str | N
 class HlsKeyPlan:
     """Which EXT-X-KEY tag, Key ID and DRM decrypt each keyed span of the wanted segments of an HLS track.
 
-    `keys` maps the start of each keyed span to its EXT-X-KEY tag, and the start of an untagged first span to None
-    when a later span has a tag, so the download keeps that clear lead out of every decrypt pass. `drm` is the DRM
+    `keys` maps the start of each keyed span to its EXT-X-KEY tag, and the start of each untagged span to None when a
+    later span has a tag, so the download keeps each span of that clear lead out of every decrypt pass. `drm` is the DRM
     in force before the first tag: the track's own DRM or a FairPlay bridge stub, until `license` puts the DRM of
     the first tag in its place.
     Each pair of tag and init Key ID gets one DRM and one licence.
@@ -61,7 +61,8 @@ class HlsKeyPlan:
         """The plan of `wanted_segments`, which bridges a track with no DRM when `bridge` is true.
 
         A bridged track, or one whose own DRM stands in, loses the EXT-X-KEY tags of `manifest`, and the bridge stub
-        becomes its DRM. Raises NotImplementedError for a keyed span with no EXT-X-KEY tag that unshackle can use.
+        becomes its DRM. Wanted segments that all come before the first EXT-X-KEY are clear: the track loses a DRM that
+        is not a plugin's. Raises NotImplementedError for a keyed span with no EXT-X-KEY tag that unshackle can use.
         """
         log = logging.getLogger("HLS")
         drm = track.get_drm_for_cdm(cdm) if track.drm else None
@@ -81,9 +82,14 @@ class HlsKeyPlan:
             log.debug(f"{track.id}: its key tags name key systems unshackle cannot license, using the DRM of the track")
 
         spans = key_spans(manifest, wanted_segments)
-        keys = {span.start: segment_key(span.keys, cdm, track.drm_preference) for span in spans if span.keys}
-        if keys and not spans[0].keys:
-            keys = {spans[0].start: None, **keys}
+        keys: dict[int, m3u8.model.Key | None] = {}
+        if any(span.keys for span in spans):
+            keys = {
+                span.start: segment_key(span.keys, cdm, track.drm_preference) if span.keys else None for span in spans
+            }
+        elif any(manifest.keys) and not isinstance(drm, CustomDRM):
+            # every wanted segment comes before the first EXT-X-KEY, so it is clear, as in a download of all of them
+            drm = track.drm = None
         first_init = next((segment.init_section for segment in manifest.segments if segment.init_section), None)
         return cls(track, session, read_init, spans, keys, drm, first_init)
 

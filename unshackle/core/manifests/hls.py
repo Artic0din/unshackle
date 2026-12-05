@@ -944,7 +944,29 @@ class HLS:
 
             return decrypted_path
 
-        def merge_discontinuity(include_this_segment: bool, include_map_data: bool = True) -> None:
+        def merge_clear(last_segment_i: int) -> None:
+            """
+            Merge the segments of the clear span that ends at `last_segment_i` into one file.
+
+            The file starts with the init segment in force, unless an earlier span of this
+            discontinuity ends on the same one: a decrypted span starts with the init segment
+            that the decrypter wrote, and the clear fragments after it read that one.
+            """
+            files = sorted(segment_save_dir.iterdir())
+            clear = [file for file in files if file.stem.isdigit() and int(file.stem) <= last_segment_i]
+            if not clear:
+                return
+            first_segment_i = int(clear[0].stem)
+            # a merged file holds earlier segments of this discontinuity, so first_segment_i is above 0
+            same_init = (
+                map_data is not None
+                and any(not file.stem.isdigit() for file in files)
+                and wanted_segments[first_segment_i - 1].init_section == map_data[0]
+            )
+            clear_path = segment_save_dir / f"{clear[0].stem}-{clear[-1].stem}{clear[-1].suffix}"
+            merge(to=clear_path, via=clear, delete=True, include_map_data=not same_init)
+
+        def merge_discontinuity(include_this_segment: bool) -> None:
             """
             Merge all segments of the discontinuity.
 
@@ -956,10 +978,9 @@ class HLS:
                     list of segments to merge and decrypt. This should be False if
                     decrypting where a new span starts (a new EXT-X-KEY tag or init
                     segment), or True when decrypting on the last segment.
-                include_map_data: Whether to prepend the init map data before the
-                    segment files when merging.
             """
             last_segment_i = max(0, i - int(not include_this_segment))
+            merge_clear(last_segment_i)
 
             files = [
                 file
@@ -969,7 +990,7 @@ class HLS:
             if files:
                 to_dir = segment_save_dir.parent
                 to_path = to_dir / f"{str(discon_i).zfill(name_len)}{files[-1].suffix}"
-                merge(to=to_path, via=files, delete=True, include_map_data=include_map_data)
+                merge(to=to_path, via=files, delete=True)
 
         i = -1
         for real_i, segment in enumerate(master.segments):
@@ -1000,9 +1021,7 @@ class HLS:
                 if segment.discontinuity and i != 0:
                     if encryption_data:
                         decrypt(include_this_segment=False)
-                    merge_discontinuity(
-                        include_this_segment=False, include_map_data=not encryption_data or not encryption_data[1]
-                    )
+                    merge_discontinuity(include_this_segment=False)
 
                     discon_i += 1
                     range_offset = 0  # TODO: Should this be reset or not?
@@ -1010,13 +1029,9 @@ class HLS:
                 elif new_span and i and encryption_data:
                     # the span before decrypts with its own init segment and DRM, before this span replaces them
                     decrypt(include_this_segment=False)
-
-                if new_span and key is not None and not encryption_data:
-                    # a clear span ends: merge it behind its own init, so the key's decrypt pass leaves it out
-                    clear = [f for f in sorted(segment_save_dir.iterdir()) if f.stem.isdigit() and int(f.stem) < i]
-                    if clear:
-                        clear_path = segment_save_dir / f"{clear[0].stem}-{clear[-1].stem}{clear[-1].suffix}"
-                        merge(to=clear_path, via=clear, delete=True, include_map_data=True)
+                elif new_span and i:
+                    # a clear span ends: merge it into a file of its own, so no later decrypt pass takes it in
+                    merge_clear(i - 1)
 
                 if segment.init_section and (not map_data or segment.init_section != map_data[0]):
                     init_content, range_offset = HLS.fetch_init_section(session, segment.init_section, range_offset)
@@ -1034,9 +1049,7 @@ class HLS:
                 # required as it won't end with EXT-X-DISCONTINUITY nor a new key
                 if encryption_data:
                     decrypt(include_this_segment=True)
-                merge_discontinuity(
-                    include_this_segment=True, include_map_data=not encryption_data or not encryption_data[1]
-                )
+                merge_discontinuity(include_this_segment=True)
 
             progress(advance=1)
 
