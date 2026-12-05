@@ -265,3 +265,33 @@ def test_a_null_key_from_the_batch_licence_is_dropped():
     assert track.drm[0].content_keys == {NEW: "k_new"}
     assert vaults.vaults[0].added == {NEW: "k_new"}
     assert NULL not in ContentKeyResolver.LICENSE_KEY_CACHE
+
+
+def with_remote(held=None):
+    """A Vaults over a local MemoryVault that holds ``held`` and an empty remote one."""
+    return vaults_of(MemoryVault(held), MemoryVault(local=False, name="remote"))
+
+
+def test_a_server_cdm_licence_of_a_bridged_track_writes_no_vault():
+    vaults = with_remote()
+    drm = FakeWidevine([NEW])
+    drm.bridged = True
+    keys = make_resolver(vaults, MemoryKeySource({NEW: "k_new"}))
+
+    prepare(keys, drm, NEW)
+    keys.wait_vault_writes()
+
+    assert drm.content_keys == {NEW: "k_new"} and [vault.added for vault in vaults.vaults] == [{}, {}]
+    assert ContentKeyResolver.LICENSE_KEY_CACHE == {NEW: "k_new"}
+
+
+@pytest.mark.parametrize("held", [None, {NEW: "k_vault"}], ids=["no-vault-key", "another-vault-key"])
+def test_a_batch_licence_of_a_bridged_track_writes_no_vault(held):
+    vaults = with_remote(held)
+    entry = HeldKeys({NEW: "k_new"}, kids=(NEW,), bridged=True)
+    keys = make_resolver(vaults, MemoryKeySource(batch=KeyBatch({"vid": entry})))
+
+    batch(keys, SimpleNamespace(tracks=[SimpleNamespace(id="vid", drm=None)]))
+
+    assert [vault.added for vault in vaults.vaults] == [{}, {}]
+    assert ContentKeyResolver.LICENSE_KEY_CACHE == {NEW: "k_new"}

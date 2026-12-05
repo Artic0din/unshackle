@@ -154,6 +154,25 @@ def test_a_failed_plugin_decrypt_keeps_the_ciphertext(example_plugins: None, tmp
     assert path.read_bytes() == b"cipher" and sorted(p.name for p in tmp_path.iterdir()) == ["track.ts"]
 
 
+@pytest.mark.parametrize(
+    "write", [lambda src, dst: None, lambda src, dst: dst.write_bytes(b"")], ids=["no output", "empty output"]
+)
+def test_a_plugin_without_output_keeps_the_ciphertext_over_a_stale_staging_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, write
+) -> None:
+    plugin = DrmPlugin(
+        id="example", label="EXAMPLE", licensing="held", media="own", mode="track", decrypt=lambda d, s, o: write(s, o)
+    )
+    monkeypatch.setattr(plugins, "PLUGINS", {plugin.id: plugin})
+    path = tmp_path / "track.ts"
+    path.write_bytes(b"cipher")
+    (tmp_path / "track.decrypted.ts").write_bytes(b"STALE-FROM-INTERRUPTED-RUN")
+
+    with pytest.raises(ValueError, match="EXAMPLE decrypter wrote no output for track.ts"):
+        CustomDRM("example").decrypt(path)
+    assert path.read_bytes() == b"cipher"
+
+
 def test_a_plugin_device_is_an_entry_of_the_cdm_catalogue(example_plugins: None, tmp_path: Path) -> None:
     app_config = SimpleNamespace(remote_cdm=[], directories=SimpleNamespace(wvds=tmp_path, prds=tmp_path / "prds"))
     (tmp_path / "EXAMPLE_DEVICE.exd").write_bytes(b"device")

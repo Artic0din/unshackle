@@ -146,8 +146,9 @@ def _index(path: Path) -> int | None:
     return int(head) if head.isdigit() else None
 
 
-def _key_digest(key_args: Sequence[str]) -> str | None:
-    return hashlib.sha256("\n".join(sorted(key_args)).encode("utf-8")).hexdigest() if key_args else None
+def _key_digests(key_args: Sequence[str]) -> list[str]:
+    """A digest of each key argument, so the sidecar holds no content key."""
+    return sorted(hashlib.sha256(arg.encode("utf-8")).hexdigest() for arg in key_args)
 
 
 class SegmentStore:
@@ -208,15 +209,15 @@ class SegmentStore:
 
         Call it once the download mode is final. The segments of a prior run stay only when the mode is
         resumable and the sidecar records the same digest; otherwise the directory starts empty. Kept .clear
-        files stay only when this run decrypts segments with the same keys, and a kept rolling-merge output
-        only when this run also merges as it downloads.
+        files stay only when this run decrypts segments with no key the prior run lacked, and a kept rolling-merge
+        output only when this run also merges as it downloads.
         """
         self.mode = mode
         resumable = self.resumable(mode)
         digest = fingerprint(manifest_url, segments, extra)
         record = _sidecar_record(self.save_dir)
         reused = resumable and record.get("digest") == digest
-        keys = _key_digest(mode.segment_keys)
+        keys = _key_digests(mode.segment_keys)
         if reused:
             self._settle(record, keys)
         else:
@@ -327,15 +328,17 @@ class SegmentStore:
             if path.is_file() and not path.name.endswith(".!dev") and (index := _index(path)) is not None
         ]
 
-    def _settle(self, record: dict[str, Any], keys: str | None) -> None:
+    def _settle(self, record: dict[str, Any], keys: list[str]) -> None:
         """Keep the state of a prior run that this run can continue from, and read it into the store.
 
-        A .clear file made with other keys, or kept for a run that does not decrypt segments, goes, and the decrypt
+        A .clear file made without one of this run's keys, or kept for a run that does not decrypt segments, goes, and the decrypt
         runs again on a segment file that its decrypt left behind. merging() removes a segment file beside a kept
         .clear file. A checkpoint counts only when this run merges as it
-        downloads with the same keys, and the output is at least as long as the checkpoint records.
+        downloads with no key the prior run lacked, and the output is at least as long as the checkpoint records.
         """
-        same_keys = record.get("keys") == keys
+        kept = record.get("keys")
+        # fewer keys keep what the prior run decrypted, as a licence gives the keys of other tracks and a vault does not
+        keys_kept = set(keys) <= set(kept) if keys and isinstance(kept, list) else not keys and not kept
         try:
             cursor, length = map(int, record["merge"])
         except (KeyError, TypeError, ValueError):
@@ -343,14 +346,14 @@ class SegmentStore:
         output = _output(self.save_dir)
         if (
             self.mode.rolling_merge
-            and same_keys
+            and keys_kept
             and cursor > 0
             and output.is_file()
             and output.stat().st_size >= length
         ):
             self.cursor, self.length = cursor, length
         for index, path in self._segment_files():
-            if index < self.cursor or (path.suffix == CLEAR and not (same_keys and keys)):
+            if index < self.cursor or (path.suffix == CLEAR and not (keys_kept and keys)):
                 path.unlink(missing_ok=True)
             elif path.suffix == CLEAR:
                 self.clear[index] = path

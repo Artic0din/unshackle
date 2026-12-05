@@ -1230,7 +1230,8 @@ class Tracks:
                 )
 
             a = ids.get("audio")
-            if vt.data.get("own_stream_only") or not embedded_audio:
+            own_only = bool(vt.data.get("own_stream_only"))
+            if own_only or not embedded_audio:
                 video_args.append("--no-audio")
             elif vt.data.get("audio_language") and a is not None:
                 video_args.extend(
@@ -1244,7 +1245,7 @@ class Tracks:
                     ]
                 )
 
-            if skip_subtitles:
+            if skip_subtitles or own_only:
                 video_args.append("--no-subtitles")
 
             cl.extend(video_args + ["(", str(source), ")"])
@@ -1274,7 +1275,7 @@ class Tracks:
                     "--compression",
                     f"{a}:none",
                     *sample_sync(at.sample_start),
-                    *(["--no-video"] if own_only else []),
+                    *(["--no-video", "--no-subtitles"] if own_only else []),
                     "(",
                     str(at.path),
                     ")",

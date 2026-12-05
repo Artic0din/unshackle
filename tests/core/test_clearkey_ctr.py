@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import struct
+import tracemalloc
 from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
@@ -14,12 +17,12 @@ import requests
 from Cryptodome.Cipher import AES
 
 from tests.core.key_resolver import key_table, resolver
-from tests.core.test_paged_aac import FIRST, config_record, file, header
+from tests.core.test_paged_aac import FIRST, adts_stream, config_record, file, header, page
 from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_CANCELLED
 from unshackle.core.drm import PAGED_AAC, ClearKeyCTR
-from unshackle.core.drm.paged_aac import to_adts
+from unshackle.core.drm.clearkey_ctr import rewrite_paged
 from unshackle.core.tracks import Audio, Track
 from unshackle.core.tracks import track as track_module
 from unshackle.core.wire import build_tracks, reconstruct_drm, serialize_audio_track, serialize_drm
@@ -133,26 +136,31 @@ def test_magic_accepts_the_expected_signature(tmp_path: Path) -> None:
 TRIMMABLE = header(FIRST, total=7081, first_record=config_record(true=1000)) + FIRST
 
 
-def test_a_paged_file_that_cannot_be_cut_becomes_one_adts_stream(tmp_path: Path) -> None:
-    paged = file(FIRST)
+@pytest.mark.parametrize(
+    ("tool", "paged"),
+    [(Path("MP4Box"), file(FIRST)), (None, TRIMMABLE), (Path("MP4Box"), TRIMMABLE)],
+    ids=["no-valid-cut", "no-mp4box", "no-space-for-mp4box"],
+)
+def test_adts_fallback_needs_only_one_staging_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: Path | None, paged: bytes
+) -> None:
     path = tmp_path / "track.m4a"
     path.write_bytes(ctr_encrypt(paged))
+    staging = tmp_path / "track.decrypted.m4a"
+    real_open = Path.open
+
+    def open_with_space_for_one_staging_file(target: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if mode == "wb" and target.parent == tmp_path and target != staging:
+            raise OSError(errno.ENOSPC, "No space for another staging file", target)
+        return real_open(target, mode, *args, **kwargs)
+
+    monkeypatch.setattr(binaries, "MP4Box", tool)
+    monkeypatch.setattr(Path, "open", open_with_space_for_one_staging_file)
 
     keyed(PAGED_AAC).decrypt(path)
 
-    assert path.read_bytes() == to_adts(paged)
+    assert path.read_bytes() == adts_stream(paged)
     assert path.read_bytes().startswith(b"\xff\xf1")
-    assert list(tmp_path.iterdir()) == [path]
-
-
-def test_a_paged_file_without_mp4box_becomes_one_adts_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(binaries, "MP4Box", None)
-    path = tmp_path / "track.m4a"
-    path.write_bytes(ctr_encrypt(TRIMMABLE))
-
-    keyed(PAGED_AAC).decrypt(path)
-
-    assert path.read_bytes() == to_adts(TRIMMABLE)
     assert list(tmp_path.iterdir()) == [path]
 
 
@@ -175,7 +183,7 @@ def test_a_paged_file_becomes_an_m4a_file_through_mp4box(tmp_path: Path, monkeyp
 
     adts, output = Path(calls[0][4].removesuffix(":psx")), Path(calls[0][-1])
     assert path.read_bytes() == b"M4A"
-    assert streams == [to_adts(TRIMMABLE)]
+    assert streams == [adts_stream(TRIMMABLE)]
     assert calls == [
         [
             "MP4Box",
@@ -207,7 +215,7 @@ def test_a_failed_mp4box_step_leaves_one_adts_stream(
     with caplog.at_level("WARNING", logger="unshackle.core.drm.clearkey_ctr"):
         keyed(PAGED_AAC).decrypt(path)
 
-    assert path.read_bytes() == to_adts(TRIMMABLE)
+    assert path.read_bytes() == adts_stream(TRIMMABLE)
     assert list(tmp_path.iterdir()) == [path]
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
         "MP4Box failed on track.decrypted.m4a, wrote one ADTS stream"
@@ -227,6 +235,27 @@ def test_any_failure_after_the_decrypt_keeps_only_the_input(tmp_path: Path, monk
         keyed(PAGED_AAC).decrypt(path)
 
     assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == encrypted
+
+
+def test_converting_a_paged_file_holds_no_more_than_one_copy_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(binaries, "MP4Box", None)
+    frame, per_page = b"\x01" + bytes(249), 20
+    pages = b"".join(page(0, [frame] * per_page, number=struct.pack(">H", 1 + n * per_page)) for n in range(800))
+    path = tmp_path / "track.m4a"
+    path.write_bytes(file(pages))
+    size = path.stat().st_size
+
+    tracemalloc.start()
+    try:
+        rewrite_paged(path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert size > 4_000_000 and path.stat().st_size == 16000 * (7 + len(frame))
+    assert peak < 1.25 * size
 
 
 def test_a_broken_paged_file_raises_and_keeps_the_input(tmp_path: Path) -> None:

@@ -1,10 +1,9 @@
-"""A multi-period DASH manifest must fetch and probe the init segment of the first content
-period only.
+"""A multi-period DASH manifest must probe the KID of the first content period's init only.
 
 ``DASH.download_track`` keeps the init data and the KID of period 0 and discards them for
-every later period, so a request and an FFprobe process per extra period gain nothing. The
-``SegmentBase`` form is the exception: its ``media_range`` is built from ``len(init_data)``,
-so the request stays for every period and only the probe is dropped.
+every later period, so an FFprobe process per extra period gains nothing. Later inits are
+still fetched for a track with no DRM, to prove they stay clear, and for the ``SegmentBase``
+form, whose ``media_range`` is built from ``len(init_data)``.
 """
 
 from __future__ import annotations
@@ -16,9 +15,11 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 import requests
+from pywidevine.pssh import PSSH
 
 from tests.core.test_dash_clear_pssh import pssh_without_kid, tenc_without_kid
 from unshackle.core import binaries
@@ -158,15 +159,27 @@ def make_ctx(tmp_path):
     )
 
 
-def test_segment_template_init_is_fetched_once_for_two_periods(server, probes, licence_only, tmp_path):
+def test_segment_template_clear_track_fetches_each_init_but_probes_once(server, probes, licence_only, tmp_path):
     track = make_track(template_mpd(server), server)
 
     DASH.download_track(track, make_ctx(tmp_path))
 
     # both periods contributed a segment, so period 1 was parsed, not skipped
     assert len(track.data["dash"]["segment_durations"]) == 2
-    assert [path for path, _ in server.requests] == ["/p0/init.bin"]
+    # a clear track fetches the later init to prove it stays clear
+    assert [path for path, _ in server.requests] == ["/p0/init.bin", "/p1/init.bin"]
     assert len(probes) == 1
+
+
+def test_segment_template_track_with_drm_fetches_only_the_first_init(server, probes, licence_only, tmp_path):
+    track = make_track(template_mpd(server), server)
+    track.drm = [Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[UUID(int=1)]))]
+    ctx = make_ctx(tmp_path)
+    ctx.license_widevine = lambda *a, **kw: None
+
+    DASH.download_track(track, ctx)
+
+    assert [path for path, _ in server.requests] == ["/p0/init.bin"]
 
 
 def test_segment_base_keeps_each_request_but_probes_once(server, probes, licence_only, tmp_path):
