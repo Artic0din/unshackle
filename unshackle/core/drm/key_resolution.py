@@ -166,7 +166,8 @@ class ContentKeyResolver:
         vault; when the vaults run out the CDM answers, and a CDM key is not checked, except that of a
         bridged FairPlay-only track or a track of a DRM plugin that licenses locally: one that does not decode stops the track. A CDM
         that returns the flagged key clears the flag and stores the content key again, because
-        then the decode check was wrong.
+        then the decode check was wrong; on a track that checks its licence keys, the flag stays until
+        that check passes.
 
         With ``decrypt=False`` the downloader already decrypted the segments in place, so a
         failure can only flag and raise; the next run skips the flagged pair. A locally licensed plugin track also loses its output.
@@ -184,9 +185,14 @@ class ContentKeyResolver:
                 drm.decrypt(path)
             return
 
+        bridged = needs_decode_check(drm)
+        returned: set[tuple[UUID, str]] = set()  # flagged pairs a licence gave again, which the decode check judges
+
         def flagged_kids() -> list[UUID]:
             """The KIDs on this track whose content key another track already proved wrong."""
-            return [kid for kid, key in keys.items() if self.vaults.proved_wrong(kid, key)]
+            return [
+                kid for kid, key in keys.items() if (kid, key) not in returned and self.vaults.proved_wrong(kid, key)
+            ]
 
         def drop(kid: UUID) -> str:
             key = keys.pop(kid)
@@ -209,7 +215,9 @@ class ContentKeyResolver:
                 if kid != track_kid and kid not in getattr(drm, "content_keys", {}):
                     licence(drm, track_kid=kid)
             keys = getattr(drm, "content_keys", keys)
-            self.vaults.relicensed(bad, keys, kids, store=not needs_decode_check(drm))
+            if bridged:
+                returned.update((kid, key) for kid, key in bad.items() if keys.get(kid) == key)
+            self.vaults.relicensed(bad, keys, kids, store=not bridged)
 
         known_bad = flagged_kids()
         if known_bad and licence:
@@ -230,7 +238,6 @@ class ContentKeyResolver:
             return {kid: source for kid, source in found.items() if source is not None}
 
         local = device_licensed(drm)
-        bridged = needs_decode_check(drm)
         backup = path.with_name(path.name + ".enc")
         backup.unlink(missing_ok=True)  # a killed run leaves one behind; its bytes may not match
         checking = bool((vault_kids() or bridged) and decrypt and binaries.FFMPEG)

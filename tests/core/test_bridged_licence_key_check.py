@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -183,3 +184,48 @@ def test_the_flag_of_a_bad_licence_key_waits_for_the_licence_write(tmp_path: Pat
     keys.wait_vault_writes()
 
     assert order == ["store", "flag"]
+
+
+@pytest.mark.parametrize("key", [GOOD, BAD], ids=["decodes", "does-not-decode"])
+def test_a_flagged_pair_a_licence_returns_again_stays_flagged_until_its_decode_check_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    local = SQLite("local", tmp_path / "local.db")
+    vaults = vaults_of(local, service="SVC")
+    vaults.flag_bad_key(KID, key)
+    flagged_at_check: list[bool] = []
+
+    def ffmpeg_decodes(path: Path, start: float | None = None, seconds: float = 3, video: bool | None = None) -> bool:
+        flagged_at_check.append(local.is_bad_key(KID, key))
+        return path.read_bytes() == b"plain:" + GOOD.encode()
+
+    monkeypatch.setattr(key_resolution.binaries, "FFMPEG", "ffmpeg")
+    monkeypatch.setattr(key_resolution, "ffmpeg_decodes", ffmpeg_decodes)
+
+    with nullcontext() if key == GOOD else pytest.raises(click.ClickException, match="does not decrypt track vid"):
+        check(tmp_path, BridgedDRM({KID: key}), vaults, licensed=key)
+
+    assert flagged_at_check == [True]
+    assert local.is_bad_key(KID, key) is (key == BAD)
+
+
+def test_a_flagged_pair_a_licence_returns_again_stays_flagged_without_a_decode_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(key_resolution.binaries, "FFMPEG", None)
+    local = SQLite("local", tmp_path / "local.db")
+    vaults = vaults_of(local, service="SVC")
+    vaults.flag_bad_key(KID, GOOD)
+
+    check(tmp_path, BridgedDRM({KID: GOOD}), vaults)
+
+    assert local.is_bad_key(KID, GOOD) and local.get_key(KID, "SVC") is None
+
+
+def test_a_passed_decode_check_clears_the_flag_of_a_run_without_vaults(tmp_path: Path, decodes: list[Path]) -> None:
+    vaults = vaults_of(service="SVC")
+    vaults.flag_bad_key(KID, GOOD)
+
+    check(tmp_path, BridgedDRM({KID: GOOD}), vaults)
+
+    assert decodes and not vaults.proved_wrong(KID, GOOD)
