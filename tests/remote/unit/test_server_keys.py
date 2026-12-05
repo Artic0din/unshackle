@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from pywidevine.license_protocol_pb2 import WidevinePsshData
 from pywidevine.pssh import PSSH
 
 from tests.core.key_resolver import MemoryVault, StandInCdm, vaults_of
@@ -186,6 +187,27 @@ def test_a_failed_licence_runs_once_when_the_init_segment_has_the_same_pssh(serv
 
     assert result.keys == {} and result.refusal is None
     assert attempts == ["vid"]
+
+
+def test_an_init_segment_widevine_header_with_the_same_kid_gets_its_own_licence(server, monkeypatch):
+    manifest, init = (
+        PSSH.new(system_id=PSSH.SystemId.Widevine, init_data=WidevinePsshData(key_ids=[KID.bytes], content_id=name))
+        for name in (b"manifest", b"init")
+    )
+    licence = server.service.get_widevine_license
+
+    def only_the_init_header_has_the_key(*, challenge, title, track):
+        if track.drm[0].pssh.dumps() != init.dumps():
+            return b"stand-in"
+        return licence(challenge=challenge, title=title, track=track)
+
+    monkeypatch.setattr(server.service, "get_widevine_license", only_the_init_header_has_the_key)
+    track = media(Video, "vid", [Widevine(pssh=manifest)], height=1080, width=1920)
+
+    result = server.keys(LicensingMode(Licensor.SERVER_CDM)).resolve_track(track, None, ["widevine"], KID, init.dump())
+
+    assert result.keys == {KID.hex: KID.hex[::-1]}
+    assert result.pssh == init.dumps()
 
 
 def test_tracks_that_share_a_pssh_each_run_the_licence_of_their_own_drm_system(server, monkeypatch):

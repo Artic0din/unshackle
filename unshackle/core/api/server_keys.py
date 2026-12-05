@@ -17,7 +17,15 @@ from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.cdm.choice import SYSTEMS, choose_cdm
 from unshackle.core.cdm.detect import cdm_system, plugin_device
 from unshackle.core.cdm.loader import device_system
-from unshackle.core.drm import CustomDRM, custom_drm, device_licensed, held_key, is_null_key, whole_file_cipher
+from unshackle.core.drm import (
+    CustomDRM,
+    Widevine,
+    custom_drm,
+    device_licensed,
+    held_key,
+    is_null_key,
+    whole_file_cipher,
+)
 from unshackle.core.drm.discovery import drm_from_init_segment, ensure_track_drm, fetch_init_segment, track_pssh
 from unshackle.core.remote_protocol import APIErrorCode
 from unshackle.core.title_source import service_licence
@@ -520,7 +528,9 @@ def pssh_set(track: Any) -> tuple:
     """
     drms = getattr(track, "drm", None) or []
     return (
-        tuple(sorted(str(getattr(d, "pssh_b64", "") or "") for d in drms)),
+        tuple(
+            sorted(str(d.pssh.dumps() if isinstance(d, Widevine) else getattr(d, "pssh_b64", "") or "") for d in drms)
+        ),
         tuple(sorted(str(kid) for d in drms for kid in (getattr(d, "kids", None) or []))),
     )
 
