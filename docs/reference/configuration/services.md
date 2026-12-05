@@ -302,7 +302,8 @@ startup or refuses the reload.
 which the server merges over the service's `config.yaml` and the top-level `services` entry. A
 section of the service config that sets one of the same plain (not mapping or list) keys, such as
 a profile section with its own device identity, takes the API key's value too, so a client cannot
-select another identity through its profile name. The values stay on the server: no response sends
+select another identity through its profile name. A setting that the API key's own section of that
+name sets keeps that section's value. The values stay on the server: no response sends
 them to a client. The cache that the service builds from them stays on the server only for a
 service that lists its identity cache keys, and the server logs a warning for a service that lists
 none. The server deletes that cache when a reload removes the API key.

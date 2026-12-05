@@ -221,6 +221,17 @@ def test_a_block_value_reaches_only_plain_values_of_other_sections(server, monke
     assert merged["device_key"] == {"nested": 1}
 
 
+def test_a_profile_section_the_block_names_takes_the_block_values_it_does_not_set(server, monkeypatch):
+    base = {"username": "server", "alice": {"username": "server-alice"}, "bob": {"username": "server-bob"}}
+    monkeypatch.setattr(key_policy, "load_service_config", lambda service: json.loads(json.dumps(base)))
+    block = {"username": "keyuser", "alice": {"locale": "en"}, "bob": {"username": "key-bob"}}
+
+    merged = KeyPolicy({"service_config": {"EXAMPLE": block}}).service_yaml("EXAMPLE")
+
+    assert merged["alice"] == {"username": "keyuser", "locale": "en"}
+    assert merged["bob"] == {"username": "key-bob"}
+
+
 def test_a_removed_key_loses_its_identity_cache(server):
     handlers.keyed_cache("_s", _Service(), "EXAMPLE", "gone", KeyPolicy(), True).get("keys/device1").set("keys")
     handlers.keyed_cache("_s", _Service(), "EXAMPLE", "kept", KeyPolicy(), True).get("keys/device1").set("keys")
