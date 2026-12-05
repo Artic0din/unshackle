@@ -11,6 +11,7 @@ import threading
 from collections.abc import Iterator
 from http.cookiejar import Cookie, CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 import rnet
@@ -31,9 +32,11 @@ class Recorder(BaseHTTPRequestHandler):
         # keeps only the last one and hides a cookie that leaked.
         type(self).cookies_sent.append("; ".join(self.headers.get_all("Cookie") or []))
         body = b"ok"
-        self.send_response(200)
+        self.send_response(302 if self.path == "/redirect" else 200)
         self.send_header("Content-Length", str(len(body)))
-        if self.path == "/login":
+        if self.path == "/redirect":
+            self.send_header("Location", "/landing")
+        elif self.path == "/login":
             self.send_header("Set-Cookie", "sid=abc123; Path=/")
         elif self.path.startswith("/set/"):
             self.send_header("Set-Cookie", f"{self.path[len('/set/') :]}; Path=/")
@@ -167,6 +170,17 @@ def test_header_removal_keeps_cookies_for_a_host_not_yet_visited(server: str) ->
     assert raw is not None and b"sid=abc123" in raw
 
 
+def test_header_removal_keeps_imported_origin_cookies(server: str) -> None:
+    """Cookies another process exported must outlive the rebuild, before the origin is requested."""
+    session = RnetSession()
+    session.headers["X-Auth"] = "secret"
+    session.import_origin_cookies({server: "sid=abc"})
+
+    session.headers.pop("X-Auth", None)
+    session.get(f"{server}/after")
+    assert Recorder.cookies_sent[-1] == "sid=abc"
+
+
 def test_rebuild_survives_an_origin_arriving_mid_rebuild(server: str, monkeypatch) -> None:
     """``request`` records origins from the download threads while the rebuild reads them.
 
@@ -189,6 +203,14 @@ def test_rebuild_survives_an_origin_arriving_mid_rebuild(server: str, monkeypatc
 
     session.get(f"{server}/two")
     assert "x-auth" not in Recorder.received[-1]
+
+
+def test_a_session_without_redirects_returns_the_redirect(server: str) -> None:
+    """``allow_redirects`` set on the session, as ``network.allow_redirects`` does, is each request's default."""
+    session = RnetSession(allow_redirects=False)
+
+    assert session.get(f"{server}/redirect").status_code == 302
+    assert session.get(f"{server}/redirect", allow_redirects=True).status_code == 200
 
 
 def test_clear_drops_a_server_set_cookie(server: str) -> None:
@@ -445,3 +467,53 @@ def test_the_latest_write_answers_a_lookup_by_name() -> None:
     assert session.cookies.get("tok") == "set"
     assert session.cookies.get("tok", domain="") == "dict"
     assert [c.value for c in session.cookies.jar] == ["set"]
+
+
+class RecordingClient:
+    """A fake rnet client that records each cookie pushed to it and holds no server cookies."""
+
+    def __init__(self) -> None:
+        self.pushed: list[tuple[str, str, str]] = []
+
+    def set_cookie(self, url: str, cookie: rnet.Cookie) -> None:
+        self.pushed.append((url, cookie.name, cookie.value))
+
+    def get_cookies(self, url: str) -> bytes:
+        return b""
+
+
+def absorb_from_subdomain(domain: str | None) -> tuple[RnetCookieAdapter, RecordingClient]:
+    """Store a parent-domain ``sid``, then absorb ``sid=child`` that api.example.com set with *domain*."""
+    client = RecordingClient()
+    adapter = RnetCookieAdapter(client)
+    adapter.add(make_cookie("sid", "parent", ".example.com"))
+    client.pushed.clear()
+    set_cookie = rnet.Cookie("sid", "child", domain=domain, path="/")
+    adapter.absorb(SimpleNamespace(url="https://api.example.com/login", cookies=[set_cookie]))
+    return adapter, client
+
+
+def test_a_host_only_server_cookie_leaves_the_parent_domain_cookie_alone() -> None:
+    adapter, client = absorb_from_subdomain(None)
+
+    assert [(c.domain, c.path, c.name, c.value) for c in adapter.snapshot()] == [(".example.com", "/", "sid", "parent")]
+    assert client.pushed == []
+
+
+def test_a_domain_server_cookie_replaces_its_own_slot() -> None:
+    adapter, client = absorb_from_subdomain("example.com")
+
+    assert [(c.domain, c.path, c.name, c.value) for c in adapter.snapshot()] == [(".example.com", "/", "sid", "child")]
+    assert client.pushed == [("https://example.com", "sid", "child")]
+
+
+def test_a_domain_server_cookie_leaves_the_parent_host_only_cookie_alone() -> None:
+    client = RecordingClient()
+    adapter = RnetCookieAdapter(client)
+    adapter.add(make_cookie("sid", "host", "example.com"))
+    client.pushed.clear()
+    set_cookie = rnet.Cookie("sid", "child", domain="example.com", path="/")
+    adapter.absorb(SimpleNamespace(url="https://api.example.com/login", cookies=[set_cookie]))
+
+    assert [(c.domain, c.path, c.name, c.value) for c in adapter.snapshot()] == [("example.com", "/", "sid", "host")]
+    assert client.pushed == []

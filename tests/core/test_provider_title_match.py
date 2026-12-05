@@ -101,6 +101,51 @@ def test_a_result_with_no_names_matches_on_its_title_only() -> None:
     assert not result_matches(MetadataResult(), "Shingeki no Kyojin")
 
 
+@pytest.mark.parametrize(
+    ("title", "year", "expected"),
+    [
+        ("Lost (2010)", 2010, True),
+        ("Lost 2010", 2010, True),
+        ("Lost (2010)", None, False),
+        ("Lost (2010)", 2011, False),
+        ("Lost 2049", 2017, False),
+    ],
+    ids=["year-in-brackets", "bare-year", "year-unknown", "another-year", "number-that-is-not-the-year"],
+)
+def test_a_title_matches_without_the_trailing_year_it_was_released_in(
+    title: str, year: int | None, expected: bool
+) -> None:
+    assert result_matches(MetadataResult(title="Lost"), title, year) is expected
+
+
+def test_a_trailing_year_in_the_name_itself_still_matches() -> None:
+    assert result_matches(MetadataResult(title="EXAMPLE 2024"), "EXAMPLE 2024", 2024)
+
+
+@pytest.mark.parametrize(("result_year", "expected"), [(2010, True), (2004, False)], ids=["same-year", "other-year"])
+def test_a_title_without_its_year_matches_only_a_release_of_that_year(result_year: int, expected: bool) -> None:
+    assert result_matches(MetadataResult(title="Lost", year=result_year), "Lost (2010)", 2010) is expected
+
+
+class StubProvider:
+    NAME = "stub"
+
+    def is_available(self) -> bool:
+        return True
+
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult:
+        return MetadataResult(title="Lost", year=2010, kind=kind, source=self.NAME)
+
+
+def test_search_metadata_accepts_a_title_with_its_year_in_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "disable_metadata", False)
+    monkeypatch.setattr(providers, "provider_order", lambda *args: [StubProvider])
+    monkeypatch.setattr(providers, "enrich_ids", lambda result: None)
+
+    result = providers.search_metadata("Lost (2010)", 2010, "tv")
+    assert result is not None and (result.title, result.source) == ("Lost", "stub")
+
+
 def test_imdb_search_accepts_a_result_that_matches_on_its_original_title(monkeypatch: pytest.MonkeyPatch) -> None:
     p = IMDBProvider()
     edges = {"advancedTitleSearch": {"edges": [{"node": {"title": IMDB_NODE}}]}}
@@ -123,6 +168,41 @@ def test_search_metadata_uses_a_cached_imdb_result_that_matches_on_its_original_
 
     result = providers.search_metadata("Shingeki no Kyojin", None, "tv", FakeCacher(), "show-1")  # type: ignore[arg-type]
     assert result is not None and result.external_ids.imdb_id == "tt2560140"
+
+
+class FallbackCacher:
+    """Holds a cached IMDb result and nothing for any other provider."""
+
+    def get_cached_provider(self, provider_name: str, *args: object) -> dict | None:
+        return IMDB_NODE if provider_name == "imdb" else None
+
+
+class PreferredHit:
+    NAME = "preferred"
+
+    def is_available(self) -> bool:
+        return True
+
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
+        return MetadataResult(title="Attack on Titan", kind=kind, source=self.NAME)
+
+
+class PreferredMiss(PreferredHit):
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
+        return None
+
+
+@pytest.mark.parametrize(("preferred", "source"), [(PreferredHit, "preferred"), (PreferredMiss, "imdb")])
+def test_search_metadata_tries_each_provider_live_before_the_cache_of_the_next(
+    monkeypatch: pytest.MonkeyPatch, preferred: type, source: str
+) -> None:
+    monkeypatch.setattr(config, "disable_metadata", False)
+    monkeypatch.setattr(providers, "provider_order", lambda *args: [preferred, IMDBProvider])
+    monkeypatch.setattr(providers, "enrich_ids", lambda result: None)
+    monkeypatch.setattr(IMDBProvider, "search", lambda *args: pytest.fail("a cache hit must not search again"))
+
+    result = providers.search_metadata("Attack on Titan", None, "tv", FallbackCacher(), "show-1")  # type: ignore[arg-type]
+    assert result is not None and result.source == source
 
 
 def test_search_metadata_accepts_an_anilist_result_found_by_another_title_variant(

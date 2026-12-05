@@ -256,6 +256,39 @@ class TestAdmit:
             admit(SERVER_PROXY, "EXAMPLE", {"proxy_download": 1})
         assert exc_info.value.error_code == APIErrorCode.INVALID_INPUT
 
+    def test_a_disabled_download_proxy_is_not_checked(self):
+        """dl drops proxy_download under no_proxy_download, so neither admission nor the start check reads it."""
+        params = {"no_proxy_download": True, "proxy_download": "http://127.0.0.1:8080"}
+        admit(PLAIN, "EXAMPLE", params, answer("127.0.0.1"), server_account=lambda: True)
+        recheck("EXAMPLE", params, answer("127.0.0.1"))
+
+    @pytest.mark.parametrize("flag", ["no_proxy", "no_proxy_download"])
+    def test_an_opt_out_that_dl_reads_as_false_still_checks_the_download_proxy(self, flag):
+        """A config default can take the CLI form of a flag, and dl casts "false" to False and uses the proxy."""
+        params = {flag: "false", "proxy_download": "http://127.0.0.1:8080"}
+        for check in (lambda: admit(PLAIN, "EXAMPLE", params), lambda: recheck("EXAMPLE", params)):
+            with pytest.raises(APIError) as exc_info:
+                check()
+            assert exc_info.value.message == "Proxy host 127.0.0.1 is not a public address"
+
+    @pytest.mark.parametrize("key", ["proxy", "proxy_download"])
+    @pytest.mark.parametrize("grant", [PLAIN, SERVER_PROXY])
+    def test_a_server_account_service_admits_a_proxy_uri_that_no_proxy_drops(self, grant, key):
+        """dl drops both proxies under no_proxy, so the server-account refusal does not read them either."""
+        admit(grant, "EXAMPLE", {"no_proxy": True, key: "http://203.0.113.9:8080"}, answer("203.0.113.9"), lambda: True)
+
+    @pytest.mark.parametrize("uri", ["http://203.0.113.9:8080", "HTTP://203.0.113.9:8080"])
+    @pytest.mark.parametrize("key", ["proxy", "proxy_download"])
+    @pytest.mark.parametrize("grant", [PLAIN, SERVER_PROXY])
+    def test_a_server_account_service_refuses_a_proxy_uri(self, grant, key, uri):
+        """A job gets the same server-account refusal as a session, whatever the key's server_proxy grant."""
+        with pytest.raises(APIError) as exc_info:
+            admit(grant, "EXAMPLE", {key: uri}, answer("203.0.113.9"), lambda: True)
+        assert exc_info.value.error_code == APIErrorCode.FORBIDDEN
+
+    def test_a_server_account_service_takes_a_country_code_with_server_proxy(self, no_providers):
+        admit(SERVER_PROXY, "EXAMPLE", {"proxy": "us", "proxy_download": "gb"}, server_account=lambda: True)
+
 
 @pytest.mark.parametrize(("stamp", "refused"), [(False, True), (True, False), (None, True)])
 @pytest.mark.parametrize("field", ["proxy", "proxy_download"])

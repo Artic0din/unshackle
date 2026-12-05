@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from json import loads
@@ -345,3 +346,106 @@ def test_approval_serializer_checks_bridge_payloads() -> None:
     assert handlers.serialize_approval({"message": "Pair", "code": " AB "}) == {"message": "Pair", "code": "AB"}
     with pytest.raises(handlers.APIError, match="Invalid approval payload"):
         handlers.serialize_approval({})
+
+
+def polled_session(monkeypatch: pytest.MonkeyPatch, bridge: InputBridge) -> None:
+    """Serve *bridge* as the remote session that the prompt routes find."""
+    from unshackle.core.api import handlers
+
+    session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATING, auth_error=None)
+
+    async def get_session(session_id: str, request=None):
+        return session
+
+    monkeypatch.setattr(handlers, "get_validated_session", get_session)
+
+
+async def poll_until(condition) -> dict:
+    """The first prompt route reply that *condition* accepts."""
+    from unshackle.core.api import handlers
+
+    for _ in range(250):
+        reply = loads((await handlers.session_prompt_get_handler("session-a")).text)
+        if condition(reply):
+            return reply
+        await asyncio.sleep(0.02)
+    raise AssertionError("the prompt route never gave the reply")
+
+
+def in_thread(call) -> tuple[threading.Thread, list]:
+    out: list = []
+
+    def run() -> None:
+        try:
+            out.append(call())
+        except Exception as e:
+            out.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, out
+
+
+async def test_a_cdm_answer_with_its_ask_id_wakes_the_cdm_caller_and_not_an_older_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unshackle.core.api import handlers
+
+    bridge = InputBridge()
+    polled_session(monkeypatch, bridge)
+    prompt_thread, prompt_out = in_thread(lambda: bridge.request_input("Code?", timeout=5))
+    prompt = await poll_until(lambda r: r.get("prompt") == "Code?")
+    cdm_thread, cdm_out = in_thread(lambda: bridge.request_cdm({"op": "close"}, timeout=5, pickup=5))
+    call = await poll_until(lambda r: "cdm_call" in r)
+    assert call["ask_id"] != prompt["ask_id"]
+
+    await handlers.session_prompt_post_handler({"response": '{"ok": 1}', "ask_id": call["ask_id"]}, "session-a")
+    cdm_thread.join(5)
+    assert cdm_out == [{"ok": 1}]
+    assert bridge.status is AuthStatus.PENDING_INPUT
+    assert (await poll_until(lambda r: True)) == {
+        "status": "pending_input",
+        "prompt": "Code?",
+        "ask_id": prompt["ask_id"],
+    }
+
+    await handlers.session_prompt_post_handler({"response": "1234", "ask_id": prompt["ask_id"]}, "session-a")
+    prompt_thread.join(5)
+    assert prompt_out == ["1234"]
+
+
+async def test_an_answer_without_an_ask_id_goes_to_the_oldest_served_ask(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An older client sends no ask id, and answers the prompt a CDM reply showed it."""
+    from unshackle.core.api import handlers
+
+    bridge = InputBridge()
+    polled_session(monkeypatch, bridge)
+    prompt_thread, prompt_out = in_thread(lambda: bridge.request_input("Code?", timeout=5))
+    await poll_until(lambda r: r.get("prompt") == "Code?")
+    cdm_thread, cdm_out = in_thread(lambda: bridge.request_cdm({"op": "close"}, timeout=0.5, pickup=5))
+    assert (await poll_until(lambda r: "cdm_call" in r))["prompt"] == "Code?"
+
+    await handlers.session_prompt_post_handler({"response": "1234"}, "session-a")
+    prompt_thread.join(5)
+    assert prompt_out == ["1234"]
+    cdm_thread.join(5)
+    assert isinstance(cdm_out[0], TimeoutError)
+
+
+@pytest.mark.parametrize("ask_id", ["0" * 32, 7])
+async def test_an_answer_for_no_waiting_ask_is_refused(monkeypatch: pytest.MonkeyPatch, ask_id: object) -> None:
+    from unshackle.core.api import handlers
+    from unshackle.core.api.errors import APIError
+    from unshackle.core.remote_protocol import APIErrorCode
+
+    bridge = InputBridge()
+    polled_session(monkeypatch, bridge)
+    prompt_thread, prompt_out = in_thread(lambda: bridge.request_input("Code?", timeout=5))
+    await poll_until(lambda r: r.get("prompt") == "Code?")
+
+    with pytest.raises(APIError) as caught:
+        await handlers.session_prompt_post_handler({"response": "1234", "ask_id": ask_id}, "session-a")  # type: ignore[typeddict-item]
+    assert caught.value.error_code == APIErrorCode.INVALID_INPUT
+    assert bridge.status is AuthStatus.PENDING_INPUT
+    bridge.cancel()
+    prompt_thread.join(5)

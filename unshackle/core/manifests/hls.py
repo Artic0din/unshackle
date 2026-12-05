@@ -981,18 +981,18 @@ class HLS:
                 new_span = i in plan.keys
                 key = plan.keys.get(i)
 
-                if isinstance(track, Subtitle):
+                # binary fVTT/fTTML segments stay as sent, or as the segment decrypter wrote them
+                if isinstance(track, Subtitle) and track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML):
                     segment_file_ext = get_extension(segment.uri) or ""
                     segment_file_path = segment_save_dir / f"{str(i).zfill(name_len)}{segment_file_ext}"
                     original_data = segment_file_path.read_bytes()
-                    segment_data = try_ensure_utf8(original_data)
-                    if track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML):
-                        segment_data = (
-                            segment_data.decode("utf8")
-                            .replace("&lrm;", html.unescape("&lrm;"))
-                            .replace("&rlm;", html.unescape("&rlm;"))
-                            .encode("utf8")
-                        )
+                    segment_data = (
+                        try_ensure_utf8(original_data)
+                        .decode("utf8")
+                        .replace("&lrm;", html.unescape("&lrm;"))
+                        .replace("&rlm;", html.unescape("&rlm;"))
+                        .encode("utf8")
+                    )
                     if segment_data != original_data:
                         store.rewriting()
                         segment_file_path.write_bytes(segment_data)
@@ -1010,6 +1010,13 @@ class HLS:
                 elif new_span and i and encryption_data:
                     # the span before decrypts with its own init segment and DRM, before this span replaces them
                     decrypt(include_this_segment=False)
+
+                if new_span and key is not None and not encryption_data:
+                    # a clear span ends: merge it behind its own init, so the key's decrypt pass leaves it out
+                    clear = [f for f in sorted(segment_save_dir.iterdir()) if f.stem.isdigit() and int(f.stem) < i]
+                    if clear:
+                        clear_path = segment_save_dir / f"{clear[0].stem}-{clear[-1].stem}{clear[-1].suffix}"
+                        merge(to=clear_path, via=clear, delete=True, include_map_data=True)
 
                 if segment.init_section and (not map_data or segment.init_section != map_data[0]):
                     init_content, range_offset = HLS.fetch_init_section(session, segment.init_section, range_offset)

@@ -40,6 +40,7 @@ ROWS: dict[str, tuple[dict, str | None, dict | None]] = {
     ),
     # drift, not changed: a playready client gets a widevine stub here, but a playready stub for a widevine string
     "widevine only": ({"EXAMPLE": {"widevine": "wv_dev"}}, None, None),
+    "widevine only, cdm.default": ({"EXAMPLE": {"widevine": "wv_dev"}, "default": "wv_def"}, None, None),
     "playready only": ({"EXAMPLE": {"playready": "pr_dev"}}, None, None),
     "dual, widevine first": ({"EXAMPLE": DUAL}, None, None),
     "dual, playready first": ({"EXAMPLE": {"playready": "pr_dev", "widevine": "wv_dev"}}, None, None),
@@ -183,6 +184,17 @@ EXPECTED: dict[str, dict[str, Any]] = {
         "reply": (["widevine"], ["widevine"], ["widevine"]),
     },
     "widevine only": {
+        "dl": ("wv_dev", "wv_dev", None, None),
+        "load": ("wv_dev", "wv_dev", "stub:wv", "stub:wv"),
+        "stub": ("stub:wv", "stub:wv", "stub:wv", "stub:wv"),
+        "device": ("wv_dev", "pr_tier", "wv_tier"),
+        "settled": "widevine",
+        "both": False,
+        "candidates": (["widevine", "playready"], ["widevine", "playready"], ["widevine", "playready"]),
+        "carried": (["widevine", "playready"], ["widevine", "playready"], ["widevine", "playready"]),
+        "reply": (["widevine", "playready"], ["widevine", "playready"], ["widevine", "playready"]),
+    },
+    "widevine only, cdm.default": {
         "dl": ("wv_dev", "wv_dev", None, None),
         "load": ("wv_dev", "wv_dev", "stub:wv", "stub:wv"),
         "stub": ("stub:wv", "stub:wv", "stub:wv", "stub:wv"),

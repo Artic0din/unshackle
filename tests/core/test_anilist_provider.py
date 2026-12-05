@@ -388,6 +388,7 @@ REVERSE_MAP = {
     "99147": {"tmdb_tv": 1429, "tvdb": 267440, "tmdb_season": 3, "tvdb_season": 3},
     "104578": {"tmdb_tv": 1429, "tvdb": 267440, "tmdb_season": 3, "tvdb_season": 3},
     "199": {"imdb": "tt0245429", "tmdb_movie": 129},
+    "800": {"tmdb_tv": 80, "tvdb": 81, "tmdb_season": 1, "tvdb_season": 1},
 }
 
 
@@ -416,6 +417,7 @@ REVERSE_MAP = {
         (anilist.ExternalIds(tmdb_id=7), "tv", 1, None),
         (anilist.ExternalIds(tmdb_id=9, tvdb_id=10), "tv", 1, None),
         (anilist.ExternalIds(tmdb_id=9), "tv", 1, 901),
+        (anilist.ExternalIds(tmdb_id=80), "tv", None, 800),
     ],
     ids=[
         "series-entry",
@@ -440,6 +442,7 @@ REVERSE_MAP = {
         "tmdb-numbering-alone-is-ambiguous",
         "tmdb-and-tvdb-numbering-disagree",
         "tmdb-numbering-picks",
+        "one-season-entry-without-a-season",
     ],
 )
 def test_a_western_match_takes_the_one_anilist_entry_that_fits(

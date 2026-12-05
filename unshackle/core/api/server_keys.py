@@ -19,6 +19,7 @@ from unshackle.core.cdm.detect import cdm_system, plugin_device
 from unshackle.core.cdm.loader import device_system
 from unshackle.core.drm import (
     CustomDRM,
+    Widevine,
     custom_drm,
     device_licensed,
     held_key,
@@ -531,7 +532,9 @@ def pssh_set(track: Any) -> tuple:
     """
     drms = getattr(track, "drm", None) or []
     return (
-        tuple(sorted(str(getattr(d, "pssh_b64", "") or "") for d in drms)),
+        tuple(
+            sorted(str(d.pssh.dumps() if isinstance(d, Widevine) else getattr(d, "pssh_b64", "") or "") for d in drms)
+        ),
         tuple(sorted(str(kid) for d in drms for kid in (getattr(d, "kids", None) or []))),
     )
 
@@ -548,14 +551,16 @@ class ResolvedTrack(NamedTuple):
 
 @dataclass
 class ServerKeys:
-    """The server keys of one call of the licence route: one vault load, one CDM per device, one licence per PSSH."""
+    """The server keys of one call of the licence route.
+
+    One vault load, one CDM per device, and one licence per PSSH and DRM system.
+    """
 
     session: Any
     policy: KeyPolicy
     shared: dict[Any, Any] = field(default_factory=dict)
     keys_by_pssh: dict[tuple, dict[str, str]] = field(default_factory=dict)
     sources_by_pssh: dict[tuple, dict[str, str]] = field(default_factory=dict)
-    drm_type_by_pssh: dict[tuple, str] = field(default_factory=dict)
 
     def warn(self, message: str) -> None:
         """Log on the server and copy into the remote session buffer the client drains.
@@ -568,11 +573,11 @@ class ServerKeys:
             self.session.log_buffer.append(logging.WARNING, message)
 
     def license_pssh(self, track: Any, title: Any, candidates: list[str], track_kid: uuid.UUID | None) -> ResolvedTrack:
-        """The keys of the track's current DRM, licensing once per unique PSSH.
+        """The keys of the track's current DRM, licensing once per unique PSSH and DRM system.
 
-        A cached vault answer that lacks ``track_kid`` is asked again for that KID. A track the server
-        must not license live gets no keys and the refusal details, and its PSSH stays uncached,
-        as a track under the cap can share it.
+        A cached vault answer that lacks ``track_kid`` is asked again for that KID. Only a licence that
+        returned keys is cached, so a track that shares a PSSH with a failed one gets its own attempt.
+        A track the server must not license live gets no keys and the refusal details.
         """
         picked = pick_server_pssh(track, candidates)
         if not picked:
@@ -580,12 +585,12 @@ class ServerKeys:
             return ResolvedTrack({}, None, None, {})
         candidate, pssh_str = picked
 
-        cache_key = (pssh_str, pssh_set(track))
+        # the system is in the key: a PlayReady-only header licenses under either device
+        cache_key = (candidate, pssh_str, pssh_set(track))
         cached = self.keys_by_pssh.get(cache_key)
         from_vault = bool(cached) and set(cached or {}) <= set(self.sources_by_pssh.get(cache_key, {}))
         if cached is None or (track_kid and track_kid.hex not in cached and from_vault):
-            self.keys_by_pssh.setdefault(cache_key, {})
-            self.sources_by_pssh.setdefault(cache_key, {})
+            sources = dict(self.sources_by_pssh.get(cache_key, {}))
             try:
                 keys = handle_single_server_cdm(
                     self.session.service_instance,
@@ -594,25 +599,24 @@ class ServerKeys:
                     pssh_str,
                     candidate,
                     self.policy,
-                    self.sources_by_pssh[cache_key],
+                    sources,
                     live_licence_refusal(self.session, track),
                     vault_only=self.session.licensing.vault_only,
                     shared=self.shared,
                     track_kid=track_kid,
                 )
                 if keys:
-                    self.keys_by_pssh[cache_key] = {**self.keys_by_pssh[cache_key], **keys}
-                    self.drm_type_by_pssh[cache_key] = candidate
+                    self.keys_by_pssh[cache_key] = {**(cached or {}), **keys}
+                    self.sources_by_pssh[cache_key] = sources
             except SystemExit:
                 self.warn(f"Service exited while resolving keys for track {track_log_label(track)}, skipping")
             except Exception as e:
                 if isinstance(e, APIError) and e.error_code is APIErrorCode.SERVER_CDM_CAPPED:
-                    del self.keys_by_pssh[cache_key], self.sources_by_pssh[cache_key]
                     return ResolvedTrack({}, None, pssh_str, {}, e.details)
                 self.warn(f"Failed to resolve keys for track {track_log_label(track)}: {redact_all(str(e))}")
         return ResolvedTrack(
-            self.keys_by_pssh[cache_key],
-            self.drm_type_by_pssh.get(cache_key),
+            self.keys_by_pssh.get(cache_key, {}),
+            candidate if cache_key in self.keys_by_pssh else None,
             pssh_str,
             self.sources_by_pssh.get(cache_key, {}),
         )
@@ -634,9 +638,11 @@ class ServerKeys:
         if not probed_kid or probed_kid.hex in result.keys:
             return result
 
-        manifest_drm = track.drm
+        manifest_drm, manifest_headers = track.drm, pssh_set(track)
         track.drm = drm_from_init_segment(track, init_data=init_data) or manifest_drm
-        init = self.license_pssh(track, title, candidates, probed_kid)
+        # the same headers would only repeat the licence that just gave no key for the KID
+        same = pssh_set(track) == manifest_headers
+        init = result if same else self.license_pssh(track, title, candidates, probed_kid)
         if init.pssh != result.pssh:
             log.info(
                 f"The manifest PSSH gave no content key for KID {probed_kid.hex} of track "

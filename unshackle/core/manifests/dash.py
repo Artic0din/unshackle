@@ -583,6 +583,7 @@ class DASH:
         check_later_encryption = False
         first_period_encrypted = False
         later_period_encrypted = False
+        encrypted_later_protections: list[Element] | None = None
         period_starts: dict[int, tuple[float, float, float]] = {}
         timed = True
 
@@ -635,12 +636,14 @@ class DASH:
                 track_kid = p_kid
                 segment_timescale = p_timescale
                 first_period_encrypted = init_is_encrypted(p_init)
-                # a clear first period with a PSSH: fetch later inits to prove they stay clear
-                check_later_encryption = bool(
-                    not track.drm and not first_period_encrypted and p_init and next(get_boxes(p_init, b"pssh"), None)
-                )
+                # a clear first period with no DRM: fetch later inits to prove they stay clear
+                check_later_encryption = not track.drm and not first_period_encrypted
             elif p_init:
                 later_period_encrypted |= init_is_encrypted(p_init)
+                if encrypted_later_protections is None and has_encrypted_entry(p_init):
+                    encrypted_later_protections = matched_rep.findall("ContentProtection") + matched_as.findall(
+                        "ContentProtection"
+                    )
 
             first_segment = len(segments)
             for seg in p_segments:
@@ -689,6 +692,8 @@ class DASH:
         unlicensable = not drm and not ctx.sample_decrypter
         if unlicensable and init_data and has_encrypted_entry(init_data):
             raise DASH.unsupported_systems(protections)
+        if unlicensable and encrypted_later_protections is not None:
+            raise DASH.unsupported_systems(encrypted_later_protections)
         license_drm(track, drm, ctx, track_kid, probe=lambda: track.get_key_id(url=segments[0][0], session=session))
 
         if DOWNLOAD_LICENCE_ONLY.is_set():
@@ -1629,13 +1634,14 @@ class DASH:
     def get_clearkey(protection: Element, protections: list[Element]) -> ClearKeyCENC | None:
         """The ClearKeyCENC of a ClearKey or W3C common PSSH ContentProtection, or None when it names no real KID.
 
-        The KID is the default_KID of the element, else of a sibling (DASH-IF puts it on mp4protection), else each KID
-        of its common PSSH box.
+        The KID is the first real default_KID of the element, else of a sibling (DASH-IF puts it on mp4protection), else
+        each KID of its common PSSH box.
         """
-        kid = next(filter(None, map(DASH.default_kid, [protection, *protections])), None)
+        default_kids = map(DASH.default_kid, [protection, *protections])
+        kid = next((k for k in default_kids if k and k not in PLACEHOLDER_KIDS), None)
         kids = (
             [kid]
-            if kid and kid not in PLACEHOLDER_KIDS
+            if kid
             else common_pssh_kids(protection.findtext("{urn:mpeg:cenc:2013}pssh") or protection.findtext("pssh"))
         )
         if not kids:

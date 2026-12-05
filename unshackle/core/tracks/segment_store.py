@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import shutil
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +34,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from unshackle.core.config import config
 from unshackle.core.drm import DRM_T, PlayReady, Widevine
-from unshackle.core.temp import resume_stash
+from unshackle.core.temp import STALE_GRACE, resume_stash
 
 if TYPE_CHECKING:
     from unshackle.core.tracks.track import Track
@@ -406,19 +407,31 @@ def _stash_into(save_dir: Path, stash: Path) -> None:
     File by file, skipping a segment on an OS error: on Windows a worker that still writes a partial file after the
     failure blocks the rename of its directory (WinError 5), and the task directory removal then loses it all. A
     partial file, the segment it would replace and a symlinked output stay where they are.
+
+    The segments gather under an in-progress name that a restore never looks up, and the directory takes its
+    own name last, so a restore claims the entry only once its output and sidecar are in place. Each move
+    refreshes the in-progress directory, so one left past STALE_GRACE is from a stash that died part way.
     """
     target = stash / save_dir.name
     if target.exists():
         return
     merged = "merge" in _sidecar_record(save_dir)
-    target.mkdir(parents=True)
+    building = target.with_name(target.name + ".tmp")
+    with contextlib.suppress(OSError):
+        if time.time() - building.stat().st_mtime > STALE_GRACE:
+            shutil.rmtree(building)
+    building.mkdir(parents=True)
+    if target.exists():  # another stash of this directory finished before this one took the in-progress name
+        building.rmdir()
+        return
     for path in save_dir.rglob("*"):
         if not path.is_file() or path.name.endswith(".!dev") or path.with_name(path.name + ".!dev").exists():
             continue
-        moved = target / path.relative_to(save_dir)
+        moved = building / path.relative_to(save_dir)
         try:
             moved.parent.mkdir(parents=True, exist_ok=True)
             path.replace(moved)
+            os.utime(building)  # a move into a nested directory, as HLS makes, leaves its mtime alone
         except OSError as e:
             log.debug("Could not stash %s: %s", path, e)
     output = _output(save_dir)
@@ -430,9 +443,10 @@ def _stash_into(save_dir: Path, stash: Path) -> None:
     sidecar = _sidecar(target)
     _sidecar(save_dir).replace(sidecar)
     # replace keeps the old mtime, and the stash sweep ages entries by it
-    for path in (target, sidecar, _output(target)):
+    for path in (building, sidecar, _output(target)):
         with contextlib.suppress(OSError):
             os.utime(path)
+    building.rename(target)
 
 
 def stash_kept(task_dir: Path, stash: Path) -> None:

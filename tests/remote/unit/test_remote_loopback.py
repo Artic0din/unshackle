@@ -296,7 +296,10 @@ def test_a_remote_session_runs_end_to_end_over_http(
     assert service.channel is None
     assert ("DELETE", SESSION_ROUTE.format(session_id=second), 200) in server.seen
     assert not session_store.get_session_store()._sessions
-    prompts = {body for path, body in server.bodies if path.endswith("/prompt")}
+    replies = [json.loads(body) for path, body in server.bodies if path.endswith("/prompt")]
+    # each waiting prompt names its random ask id, which the client sends back with its answer
+    assert all(isinstance(r.pop("ask_id"), str) for r in replies if r["status"] == "pending_input")
+    prompts = {json.dumps(r).encode() for r in replies}
     assert prompts <= {
         b'{"status": "authenticating"}',
         b'{"status": "pending_input", "prompt": "Enter the EXAMPLE code"}',

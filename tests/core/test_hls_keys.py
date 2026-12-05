@@ -212,6 +212,16 @@ TWO_KEYS: list[str | None] = ["k1"] * 3 + ["k2"] * 3
     "tags, keys, sample, drop, wanted, requested",
     [
         pytest.param({0: [K1]}, ONE_KEY, None, (), range(6), ["k1"], id="whole-track"),
+        pytest.param({2: [K1]}, [None, None, "k1", "k1", "k1", "k1"], None, (), range(6), ["k1"], id="clear-lead"),
+        pytest.param(
+            {0: [K1], 2: [NONE], 4: [K2]},
+            ["k1", "k1", None, None, "k2", "k2"],
+            None,
+            (),
+            range(6),
+            ["k1", "k2"],
+            id="clear-ad-then-a-new-key",
+        ),
         pytest.param({0: [K1]}, ONE_KEY, (12, 24), (), [2, 3], ["k1"], id="sample-past-the-tag"),
         pytest.param({0: [K1]}, ONE_KEY, None, (0,), range(1, 6), ["k1"], id="filter-drops-the-tagged-segment"),
         pytest.param({0: [K1]}, ONE_KEY, (6, 12), (0,), [2], ["k1"], id="filter-and-sample"),
@@ -380,6 +390,28 @@ def test_each_key_decrypts_behind_its_own_init_segment(
     )
 
     assert heads == [b"first", b"later"]
+
+
+def test_a_clear_lead_keeps_its_init_and_skips_the_decrypt_pass(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Audio, "get_key_id", lambda self, data: None)
+    passes: list[bytes] = []
+    monkeypatch.setattr(
+        hls_module, "decrypt_track", lambda drm, path, *args, **kwargs: passes.append(path.read_bytes())
+    )
+
+    output = download(
+        server,
+        tmp_path,
+        monkeypatch,
+        {0: [MAP], 2: [WV_A]},
+        cdm=cdm_type_stub("widevine"),
+        licence=lambda drm, track_kid=None: None,
+    )
+
+    assert passes == [INIT + b"".join(PLAIN[2:])]
+    assert output == INIT + PLAIN[0] + PLAIN[1] + INIT + b"".join(PLAIN[2:])
 
 
 @pytest.mark.parametrize("discontinuity", [[], ["#EXT-X-DISCONTINUITY"]], ids=["no-discontinuity", "discontinuity"])

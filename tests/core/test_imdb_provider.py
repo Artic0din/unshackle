@@ -209,6 +209,13 @@ def test_search_term_drops_a_year_suffix(monkeypatch: pytest.MonkeyPatch) -> Non
     assert 'searchTerm: "The Last of Us"' in session.posts[0]["query"]
 
 
+def test_a_short_title_with_its_year_in_the_name_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    lost = edges(node(imdb_id="tt1", text="Lost", year=2010))
+    p, _ = _provider(monkeypatch, [lost, lost])
+    result = p.search("Lost (2010)", 2010, "tv")
+    assert result is not None and result.external_ids.imdb_id == "tt1"
+
+
 def test_escape_graphql_closes_the_string_injection() -> None:
     assert escape_graphql('a"b\\c') == 'a\\"b\\\\c'
 

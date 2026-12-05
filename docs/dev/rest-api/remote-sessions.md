@@ -268,7 +268,8 @@ login signs in the server's own profile: its credentials, cookies and service ca
 cache when the session ends, and saves the login's cookies to the profile's cookie file before it reports
 `authenticated`. With no cookie file it makes `<cookies>/<service>/<profile or default>.txt`. It writes only the
 cookies the login changed, so two logins of one service that overlap each keep the other's refresh, and it replaces the
-file atomically under a per-service lock. An `RnetSession` saves the cookies it loaded from a jar, the ones set by name
+file atomically under a lock file beside it, which `dl` and `search` also take when they save cookies to that file, from
+any process. An `RnetSession` saves the cookies it loaded from a jar, the ones set by name
 on a real domain, and the ones a server set over the wire that its HTTP client took.
 
 A row leaves the file only when a server expired its cookie during the login (`Max-Age` of zero or less, or a past
@@ -399,6 +400,9 @@ path only: the remote session channel, or the prompt route.
 The server closes the remote session channel with code `4404` when the remote session ends. The client then
 stops reconnecting, and its next request finds the remote session gone. The server sends a ping after
 20 seconds without data.
+A client that reads slower than the service logs gets at most 1000 queued log records.
+The server then closes the channel with code `1000`, and the client reconnects with `since`.
+It gets the records it missed that the session log buffer still holds, the last 500.
 
 The client uses the polling fallback (the prompt and logs routes, and a keep-alive request to the info
 route at a third of `expires_in`) in these cases:
@@ -425,9 +429,9 @@ CDM call within the 10 seconds of the pickup.
 { "status": "authenticating" }
 { "status": "authenticating", "approval": { "message": "Open the link and enter the code", "url": "https://tv.example/pair", "code": "ABCD", "expires_at": "2030-01-01T00:00:00Z" } }
 { "status": "authenticating", "authentication": { "state": "waiting", "method": "pairing" } }
-{ "status": "pending_input", "prompt": "Enter code: " }
-{ "status": "pending_input", "prompt": "Scan the code, then press Enter", "qr": "https://login.example/scan" }
-{ "status": "pending_input", "prompt": "...", "cdm_call": { "op": "challenge", "drm": "widevine", "init_data": "...", "license_type": "OFFLINE", "privacy_mode": true, "service_certificate": "..." } }
+{ "status": "pending_input", "prompt": "Enter code: ", "ask_id": "4f1c..." }
+{ "status": "pending_input", "prompt": "Scan the code, then press Enter", "qr": "https://login.example/scan", "ask_id": "4f1c..." }
+{ "status": "pending_input", "prompt": "...", "cdm_call": { "op": "challenge", "drm": "widevine", "init_data": "...", "license_type": "OFFLINE", "privacy_mode": true, "service_certificate": "..." }, "ask_id": "9b2e..." }
 { "status": "authenticated" }
 { "status": "authenticated", "approval": { "message": "Open the provider and enter ABCD" } }
 { "status": "failed", "error": "Invalid credentials" }
@@ -456,7 +460,10 @@ stops waiting at once, so a client that polls again at once does not get it two 
 
 ### `POST /api/session/{session_id}/prompt`
 
-Answer the waiting prompt or CDM call. Body: `{ "response": "..." }` (`PromptAnswer`).
+Answer the waiting prompt or CDM call. Body: `{ "response": "...", "ask_id": "..." }` (`PromptAnswer`).
+`ask_id` is the one the poll reply gave, and the answer goes to that prompt or CDM call.
+A reply with a `cdm_call` names the call, and its `prompt` is for an older client that cannot run one.
+Without `ask_id`, as from an older client, the answer goes to the oldest prompt or CDM call a poll served.
 
 === "Response `200`"
 
@@ -467,7 +474,7 @@ Answer the waiting prompt or CDM call. Body: `{ "response": "..." }` (`PromptAns
 | Status | Error code | Meaning |
 | --- | --- | --- |
 | `200` | - | Answer accepted. |
-| `400` | `INVALID_INPUT` | No `response`, or no prompt waits. |
+| `400` | `INVALID_INPUT` | No `response`, an `ask_id` that is no string, or no prompt waits (with that `ask_id`). |
 | `404` | `SESSION_NOT_FOUND` | No such remote session. |
 
 ### `GET /api/session/{session_id}/logs`

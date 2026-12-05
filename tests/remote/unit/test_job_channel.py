@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+import tracemalloc
 from dataclasses import asdict, fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +16,8 @@ import pytest
 from unshackle.core.api.download_manager import HISTORY_FIELDS, DownloadQueueManager, JobStatus, record_job_history
 from unshackle.core.api.job_channel import (
     PROGRESS_FIELDS,
+    WORKER_STDERR_LIMIT,
+    JobPayload,
     JobProgress,
     ProgressFile,
     WorkerProcess,
@@ -23,6 +27,7 @@ from unshackle.core.api.job_channel import (
     encode_answer,
     write_result,
 )
+from unshackle.core.config import config
 
 pytestmark = pytest.mark.unit
 
@@ -141,6 +146,37 @@ def test_the_parent_reads_the_worker_result(
     worker = WorkerProcess("j", SimpleNamespace(), {"result": str(path)})  # type: ignore[arg-type]
     assert asyncio.run(worker.result()) == expected
     assert "Failed to parse" not in caplog.text
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the worker stand-in is a shebang script")
+async def test_a_worker_that_writes_50_mb_leaves_the_server_only_the_tail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The server reads the worker's output as it comes and keeps only the last WORKER_STDERR_LIMIT bytes of each."""
+    script = tmp_path / "worker"
+    script.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.write('o' * 1000)\n"
+        "for _ in range(50):\n    sys.stderr.write('e' * 1_000_000)\nsys.stderr.write('END')\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(config.directories, "temp", tmp_path)
+    tracemalloc.start()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "executable", str(script))
+            worker = await WorkerProcess.spawn(JobPayload("job", "EXAMPLE", "example-1", {}))
+        try:
+            assert await worker.wait(60)
+            peak = tracemalloc.get_traced_memory()[1]
+            out, err = worker.output()
+        finally:
+            await worker.close()
+    finally:
+        tracemalloc.stop()
+    assert out == "o" * 1000
+    assert len(err) == WORKER_STDERR_LIMIT and err.endswith("eEND")
+    assert peak < 2 * 1024 * 1024  # the 50 MB went through a few chunk-sized buffers
 
 
 def test_write_result_round_trips(tmp_path: Path) -> None:

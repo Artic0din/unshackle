@@ -600,9 +600,10 @@ unshackle dl --skip-dl --all-drm --export EXAMPLE 81234567
 A DRM system that is not built in comes from a plugin. A plugin is a zip file or a folder that holds
 one Python package. Put it in [`directories.plugins`](../reference/configuration/directories.md).
 unshackle loads the plugins once per process, at the first DRM lookup, and never from a peer or a URL.
-Restart `unshackle serve` after you add or replace a plugin. A plugin that
-does not load gives one warning that names its file. A track that needs a plugin that is not loaded
-stops with `No DRM plugin '<id>' is installed`.
+Restart `unshackle serve` after you add or replace a plugin.
+A plugin that does not load gives one warning that names its file.
+When a folder and a zip file have the same name, the zip file gives a warning and is skipped, unless the folder failed to load.
+A track that needs a plugin that is not loaded stops with `No DRM plugin '<id>' is installed`.
 
 A plugin sets the facts of its system: its id, its label, how it gets the content key, and how it
 decrypts. The service gives the content key of a plugin that holds its key. A plugin device licenses

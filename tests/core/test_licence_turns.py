@@ -16,7 +16,7 @@ from rich.tree import Tree
 
 from tests.core.key_resolver import MemoryVault, key_table, resolver, vaults_of
 from tests.core.test_all_drm import playready
-from unshackle.core.cdm.detect import cdm_type_stub
+from unshackle.core.cdm.detect import cdm_system, cdm_type_stub
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
 from unshackle.core.drm import ClearKeyCENC, PlayReady, Widevine
 from unshackle.core.drm.key_resolution import ContentKeyResolver
@@ -251,3 +251,38 @@ def test_a_refused_licence_keeps_the_known_keys_when_the_track_kid_is_unknown(
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
         "Licence failed, using the 1 known key(s): Licence request failed"
     ]
+
+
+class SharedCdms:
+    """The CDMs of a run, whose shared CDM a parallel track switches to ``then`` right after this track reads it."""
+
+    def __init__(self, cdm: Any, then: Any) -> None:
+        self.current, self.then = cdm, then
+
+    @property
+    def cdm(self) -> Any:
+        cdm, self.current = self.current, self.then
+        return cdm
+
+    @cdm.setter
+    def cdm(self, cdm: Any) -> None:
+        self.current = cdm
+
+    def cdm_for(self, system: str, quality: int | None = None) -> Any:
+        return cdm_type_stub(system)
+
+
+def test_a_track_checks_the_system_of_the_cdm_it_licenses_with(monkeypatch: pytest.MonkeyPatch) -> None:
+    used: list[Any] = []
+
+    def get_content_keys(self: Widevine, cdm: Any, **_: Any) -> None:
+        used.append(cdm)
+        self.content_keys = dict(KEYS)
+
+    monkeypatch.setattr(Widevine, "get_content_keys", get_content_keys)
+    keys = resolver()
+    keys.cdms = SharedCdms(cdm_type_stub("playready"), then=cdm_type_stub("widevine"))
+
+    prepare(keys, widevine(KID_A), KID_A, key_table())
+
+    assert [cdm_system(cdm) for cdm in used] == ["widevine"]
