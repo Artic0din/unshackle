@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import os
 import tempfile
 import threading
@@ -67,7 +66,7 @@ def load_cookie_file(cookie_file: Path) -> MozillaCookieJar:
 def parse_cookie_text(text: str, source: str) -> MozillaCookieJar:
     """Parse Netscape cookie text the way :func:`load_cookie_file` does; ``source`` names it in errors."""
     cookie_jar = MozillaCookieJar()
-    cookie_data = html.unescape(text).splitlines(keepends=False)
+    cookie_data = text.splitlines(keepends=False)
     head = next((line.lstrip() for line in cookie_data if line.strip()), "")
     if head[:1] in ("[", "{"):
         raise ValueError(f"{source} is a JSON export; export it again in Netscape format")

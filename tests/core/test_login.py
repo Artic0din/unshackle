@@ -4,6 +4,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 
 import pytest
+import requests
 
 from unshackle.core import login
 
@@ -143,3 +144,13 @@ def test_round_trip_keeps_httponly_and_blank_expiry(tmp_path: Path) -> None:
 
     assert _names(login.load_cookie_file(file)) == {"sid": "abc123"}
     assert "#HttpOnly_" in file.read_text("utf8")
+
+
+def test_an_html_entity_in_a_value_survives_save_and_reload(tmp_path: Path) -> None:
+    file = tmp_path / "cookies.txt"
+    saved = CookieJar()
+    saved.set_cookie(requests.cookies.create_cookie("sid", "a&amp;b&#39;c", domain=".example.com"))
+
+    login.save_cookies(file, saved)
+
+    assert _names(login.load_cookie_file(file)) == {"sid": "a&amp;b&#39;c"}
