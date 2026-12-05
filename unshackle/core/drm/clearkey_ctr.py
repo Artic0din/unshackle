@@ -106,20 +106,12 @@ def rewrite_paged(path: Path) -> None:
     data = path.read_bytes()
     tool = binaries.MP4Box
     timing = cut(data) if tool else None
-    if not tool or not timing:
-        # The paged bytes are in memory and the caller still holds the ciphertext.
-        with path.open("wb") as stream:
-            stream.writelines(to_adts(data))
-        if not tool:
-            log.debug(f"MP4Box not found, {path.name} stays one ADTS stream")
-        return
-
-    delay, true, rate = timing
-    adts, output = path.with_suffix(".paged.aac"), path.with_suffix(".paged.m4a")
-    try:
-        with adts.open("wb") as stream:
-            stream.writelines(to_adts(data))
+    if tool and timing:
+        delay, true, rate = timing
+        adts, output = path.with_suffix(".paged.aac"), path.with_suffix(".paged.m4a")
         try:
+            with adts.open("wb") as stream:
+                stream.writelines(to_adts(data))
             run_step(
                 [
                     tool,
@@ -136,13 +128,18 @@ def rewrite_paged(path: Path) -> None:
                 label="paged AAC to M4A",
             )
             output.replace(path)
+            return
         except (OSError, RuntimeError) as error:
             log.warning(f"MP4Box failed on {path.name}, wrote one ADTS stream")
             log.debug(error)
-            adts.replace(path)
-    finally:
-        adts.unlink(missing_ok=True)
-        output.unlink(missing_ok=True)
+        finally:
+            adts.unlink(missing_ok=True)
+            output.unlink(missing_ok=True)
+    elif not tool:
+        log.debug(f"MP4Box not found, {path.name} stays one ADTS stream")
+    # The paged bytes are in memory and the caller still holds the ciphertext, so the staging file is rewritten.
+    with path.open("wb") as stream:
+        stream.writelines(to_adts(data))
 
 
 def whole_file_cipher(track: Any) -> ClearKeyCTR | None:

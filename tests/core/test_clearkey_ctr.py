@@ -138,8 +138,8 @@ TRIMMABLE = header(FIRST, total=7081, first_record=config_record(true=1000)) + F
 
 @pytest.mark.parametrize(
     ("tool", "paged"),
-    [(Path("MP4Box"), file(FIRST)), (None, TRIMMABLE)],
-    ids=["no-valid-cut", "no-mp4box"],
+    [(Path("MP4Box"), file(FIRST)), (None, TRIMMABLE), (Path("MP4Box"), TRIMMABLE)],
+    ids=["no-valid-cut", "no-mp4box", "no-space-for-mp4box"],
 )
 def test_adts_fallback_needs_only_one_staging_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: Path | None, paged: bytes
