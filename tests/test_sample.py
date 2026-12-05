@@ -377,7 +377,9 @@ def test_a_single_file_dash_track_is_cut_by_its_segment_index(monkeypatch: pytes
         byte_range = (headers or {}).get("Range", "")
         requested.append(byte_range)
         content = box if byte_range == f"bytes=800-{800 + len(box) - 1}" else b"\x00" * 800
-        return MagicMock(content=content, status_code=206, headers={"Content-Range": "bytes 0-799/900000"})
+        response = MagicMock(content=content, status_code=206, headers={"Content-Range": "bytes 0-799/900000"})
+        response.__enter__.return_value = response
+        return response
 
     tree = load_xml(SIDX_MPD.format(last=800 + len(box) - 1).encode())
     period = tree.find("Period")
