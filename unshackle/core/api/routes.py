@@ -3057,6 +3057,9 @@ async def session_prompt_get(request: web.Request) -> web.Response:
                     (with `drm`, `init_data`, `license_type`, `privacy_mode` and `service_certificate`),
                     `keys` (with `session` and `license`) or `close` (with `session`). The client answers
                     with a JSON object in the POST `response`, or `{"error": ...}` for an op it does not know.
+                ask_id:
+                  type: string
+                  description: The id of the CDM call, or else of the prompt, that the client sends back with its answer
                 error:
                   type: string
                   description: Error message (only for the failed status)
@@ -3148,6 +3151,9 @@ async def session_prompt_submit(request: web.Request) -> web.Response:
               response:
                 type: string
                 description: User's response to the prompt
+              ask_id:
+                type: string
+                description: The ask_id of the poll reply this answers; without it the oldest served ask gets the answer
     responses:
       '200':
         description: Response accepted

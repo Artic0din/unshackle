@@ -364,19 +364,24 @@ class PromptReply(TypedDict, total=False):
 
     ``approval`` is the device approval the login shows (``ApprovalNotice.to_dict()``): transient, never logged.
     ``authentication`` is the redacted login lifecycle state (``AuthenticationObservation.to_dict()``).
+    ``ask_id`` names the prompt, or the CDM call when there is one, that the client answers.
     """
 
     status: str
     prompt: str | None
     qr: str
     cdm_call: dict[str, Any]
+    ask_id: str
     error: str
     approval: dict[str, str]
     authentication: dict[str, Any]
 
 
 class PromptAnswer(TypedDict):
+    """The client's answer; ``ask_id`` is the one its prompt reply gave, and an older client sends none."""
+
     response: str
+    ask_id: NotRequired[str]
 
 
 class LogRecord(TypedDict):

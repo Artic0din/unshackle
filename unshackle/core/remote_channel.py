@@ -297,15 +297,21 @@ class PollingChannel:
                 f"Remote auth failed: {resp.get('error', 'Authentication failed on server')}", ClientErrorKind.AUTH
             )
         if status == AuthStatus.PENDING_INPUT and isinstance(resp.get("cdm_call"), dict):
-            self.answer(json.dumps(self.messages.answer_cdm(resp["cdm_call"])))
+            self.answer(json.dumps(self.messages.answer_cdm(resp["cdm_call"])), resp.get("ask_id"))
         elif status == AuthStatus.PENDING_INPUT:
-            self.answer(self.messages.ask_user(resp.get("prompt") or "Enter input: ", resp.get("qr")))
+            self.answer(
+                self.messages.ask_user(resp.get("prompt") or "Enter input: ", resp.get("qr")), resp.get("ask_id")
+            )
         else:
             pause(AUTH_POLL_INTERVAL)
         return False
 
-    def answer(self, response: str) -> None:
-        self.service.client.post(self.messages.route(PROMPT_ROUTE), PromptAnswer(response=response))
+    def answer(self, response: str, ask_id: object = None) -> None:
+        """Answer the ask that a prompt reply named; an older server names none, and routes the answer itself."""
+        answer = PromptAnswer(response=response)
+        if isinstance(ask_id, str):
+            answer["ask_id"] = ask_id
+        self.service.client.post(self.messages.route(PROMPT_ROUTE), answer)
 
     def keep_alive(self) -> None:
         """Send keep-alive requests so that a long download or mux operation does not outlive the server's idle TTL.
@@ -379,7 +385,7 @@ class PollingChannel:
                 call = reply.get("cdm_call")
                 if isinstance(call, dict):
                     with quiet():
-                        self.answer(json.dumps(self.messages.answer_cdm(call)))
+                        self.answer(json.dumps(self.messages.answer_cdm(call)), reply.get("ask_id"))
                 with quiet():  # a service can ask for a device approval after login too
                     self.messages.relay_approval(reply.get("approval"), stop)
             # RuntimeError: a bridge with no user refuses the approval, and the poller must keep answering CDM calls

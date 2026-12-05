@@ -657,6 +657,30 @@ def _pollers() -> int:
     return len([t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"])
 
 
+@pytest.mark.parametrize(("reply", "sent"), [({"ask_id": "a1"}, {"ask_id": "a1"}), ({}, {})])
+def test_the_poller_answers_a_cdm_call_with_the_ask_id_it_came_with(monkeypatch, reply, sent):
+    """The server routes the answer by its ask id; an older server sends none, and the answer carries none."""
+    call = {"status": "authenticated", "cdm_call": {"op": "close", "session": "s1"}, **reply}
+    server = _PromptServer(_replies(call))
+    channel = _post_login_channel(monkeypatch, server)
+
+    _run_polls(channel, 1)
+
+    assert server.answers == [{"response": json.dumps({"error": "no local CDM is loaded"}), **sent}]
+
+
+def test_the_login_poller_answers_a_prompt_with_its_ask_id(monkeypatch):
+    server = _PromptServer(_replies({"status": "pending_input", "prompt": "Code?", "ask_id": "a2"}))
+    server.get = server.probe  # type: ignore[attr-defined]
+    channel = _post_login_channel(monkeypatch, server)
+    monkeypatch.setattr(channel, "drain_logs", lambda: None)
+    monkeypatch.setattr(channel.messages, "ask_user", lambda prompt, qr=None: "1234")
+
+    assert channel.auth_step() is False
+
+    assert server.answers == [{"response": "1234", "ask_id": "a2"}]
+
+
 def test_a_post_login_approval_is_shown_and_cleared_while_requests_run(monkeypatch):
     from unshackle.core import remote_channel
 

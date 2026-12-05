@@ -83,7 +83,7 @@ class Faulty:
         raise_fault(self.kind)
 
     get_titles = get_tracks = get_chapters = get_widevine_license = decrypts_samples = fail
-    get_pending_cdm_call = submit_response = since = fail
+    get_pending_cdm_ask = submit_response = since = fail
     last_seq = 0
 
     def cancel(self) -> None:

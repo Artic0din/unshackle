@@ -414,7 +414,7 @@ def test_prompt_post_rejects_response_the_bridge_refused(monkeypatch):
     from unshackle.core.api import handlers
     from unshackle.core.remote_protocol import AuthStatus
 
-    bridge = SimpleNamespace(status=AuthStatus.PENDING_INPUT, submit_response=lambda text: False)
+    bridge = SimpleNamespace(status=AuthStatus.PENDING_INPUT, submit_response=lambda text, ask_id=None: False)
 
     async def fake_get_session(session_id, request):
         return SimpleNamespace(input_bridge=bridge)
