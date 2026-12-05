@@ -478,7 +478,8 @@ class RnetCookieAdapter(MutableMapping):
             expires, max_age = server_cookie.expires, server_cookie.max_age
             if expires is not None and expires.tzinfo is None:
                 expires = expires.replace(tzinfo=UTC)
-            expired = (max_age is not None and max_age.total_seconds() <= 0) or (expires is not None and expires <= now)
+            # Max-Age wins over Expires (RFC 6265 5.3)
+            expired = max_age.total_seconds() <= 0 if max_age is not None else expires is not None and expires <= now
             self.keep_server_cookie(parsed, server_cookie, path, expired)
             for cookie in self.snapshot():
                 domain = cookie.domain or ""

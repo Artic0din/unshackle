@@ -1222,3 +1222,13 @@ def test_a_sign_in_ignores_an_expiry_for_a_domain_its_server_may_not_set(local_c
     local_cookie_file.write_text(".other.test\tTRUE\t/\tFALSE\t0\ta\t1\n")
     server_sign_in(backend, cookie_server, False, "a=; Max-Age=0; Domain=other.test; Path=/")
     assert saved_cookies() == {(".other.test", "a", "1")}
+
+
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_a_sign_in_keeps_a_cookie_renewed_with_a_past_expires_and_a_positive_max_age(
+    local_cookie_file, cookie_server, backend
+):
+    """Max-Age wins over Expires, so the cookie is renewed, not expired."""
+    local_cookie_file.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\ta\t1\n")
+    server_sign_in(backend, cookie_server, True, "a=2; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+    assert saved_cookies() == {("127.0.0.1", "a", "2")}
