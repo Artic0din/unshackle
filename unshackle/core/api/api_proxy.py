@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
+import click
+
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.proxies.resolve import REGION_QUERY, initialize_proxy_providers, is_loopback, resolve_proxy
@@ -220,9 +222,11 @@ def admit(
 
     A tunnel belongs to one --remote client run, so a job refuses it, and a server-account service refuses a proxy URI
     under any grant. Without ``server_proxy`` the proxy and the download proxy get the checks of :func:`decide`; with
-    it, dl resolves them when the job runs. dl drops the download proxy under ``no_proxy_download``, so it goes unread.
+    it, dl resolves them when the job runs. A proxy that dl drops, under ``no_proxy`` or ``no_proxy_download``, goes
+    unread.
     """
-    proxy, download = params.get("proxy"), download_proxy(params)
+    no_proxy = dl_flag(params, "no_proxy")
+    proxy, download = None if no_proxy else params.get("proxy"), download_proxy(params)
     if download is not None and not isinstance(download, str):
         raise APIError(APIErrorCode.INVALID_INPUT, "proxy_download must be a string.")
     if any(str(value or "").startswith("tunnel:") for value in (proxy, download)):
@@ -234,7 +238,6 @@ def admit(
         refuse_server_account_uri(service, value, server_account)
     if grant.server_proxy:
         return
-    no_proxy = params.get("no_proxy", False)
     decide(grant, service, proxy, params.get("client_region"), no_proxy, resolver, server_account)
     if download:
         decide(grant, service, download, None, no_proxy, resolver, server_account)
@@ -246,7 +249,7 @@ def recheck(service: str, params: dict[str, Any], resolver: Resolver = system_re
     DNS can change between admission and start, so a job runs the host check again when it starts, under the
     ``local_proxy`` stamp of its admission.
     """
-    if params.get("no_proxy") or params.get("local_proxy"):
+    if dl_flag(params, "no_proxy") or params.get("local_proxy"):
         return
     for value in (params.get("proxy"), download_proxy(params)):
         if isinstance(value, str) and (refusal := host_refusal(value, resolver)):
@@ -254,8 +257,14 @@ def recheck(service: str, params: dict[str, Any], resolver: Resolver = system_re
 
 
 def download_proxy(params: dict[str, Any]) -> Any:
-    """The download proxy a job's dl uses: none under ``no_proxy_download``, which makes dl drop it."""
-    return None if params.get("no_proxy_download") else params.get("proxy_download")
+    """The download proxy a job's dl uses: none under ``no_proxy`` or ``no_proxy_download``, which make dl drop it."""
+    return None if dl_flag(params, "no_proxy") or dl_flag(params, "no_proxy_download") else params.get("proxy_download")
+
+
+def dl_flag(params: dict[str, Any], key: str) -> bool:
+    """A job's dl flag as dl casts it: a config default can take the CLI form, where "false" is a true string."""
+    value = params.get(key)
+    return bool(value) and click.BOOL.convert(value, None, None)
 
 
 def job_providers(params: dict[str, Any]) -> list:

@@ -262,6 +262,21 @@ class TestAdmit:
         admit(PLAIN, "EXAMPLE", params, answer("127.0.0.1"), server_account=lambda: True)
         recheck("EXAMPLE", params, answer("127.0.0.1"))
 
+    @pytest.mark.parametrize("flag", ["no_proxy", "no_proxy_download"])
+    def test_an_opt_out_that_dl_reads_as_false_still_checks_the_download_proxy(self, flag):
+        """A config default can take the CLI form of a flag, and dl casts "false" to False and uses the proxy."""
+        params = {flag: "false", "proxy_download": "http://127.0.0.1:8080"}
+        for check in (lambda: admit(PLAIN, "EXAMPLE", params), lambda: recheck("EXAMPLE", params)):
+            with pytest.raises(APIError) as exc_info:
+                check()
+            assert exc_info.value.message == "Proxy host 127.0.0.1 is not a public address"
+
+    @pytest.mark.parametrize("key", ["proxy", "proxy_download"])
+    @pytest.mark.parametrize("grant", [PLAIN, SERVER_PROXY])
+    def test_a_server_account_service_admits_a_proxy_uri_that_no_proxy_drops(self, grant, key):
+        """dl drops both proxies under no_proxy, so the server-account refusal does not read them either."""
+        admit(grant, "EXAMPLE", {"no_proxy": True, key: "http://203.0.113.9:8080"}, answer("203.0.113.9"), lambda: True)
+
     @pytest.mark.parametrize("key", ["proxy", "proxy_download"])
     @pytest.mark.parametrize("grant", [PLAIN, SERVER_PROXY])
     def test_a_server_account_service_refuses_a_proxy_uri(self, grant, key):
