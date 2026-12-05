@@ -169,10 +169,8 @@ def _jar(**values: str) -> CookieJar:
     return jar
 
 
-def test_a_sign_in_saved_while_dl_merges_keeps_its_cookie(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(config.directories, "cookies", tmp_path)
-    file = tmp_path / "EXAMPLE.txt"
-    file.write_text(HEADER + _row("a", "1"), "utf8")
+def _sign_in_while_dl_merges(monkeypatch: pytest.MonkeyPatch, dl_file: Path, profile: str | None) -> None:
+    """Hold dl's save of ``a=2`` to ``dl_file`` between its read and write while a sign-in saves ``session=NEW``."""
     merging, release = threading.Event(), threading.Event()
     original_load = login.load_cookie_file
 
@@ -185,15 +183,37 @@ def test_a_sign_in_saved_while_dl_merges_keeps_its_cookie(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(login, "load_cookie_file", load_then_hold)
     with ThreadPoolExecutor(2) as pool:
-        dl = pool.submit(login.save_cookies, file, _jar(a="2"))
+        dl = pool.submit(login.save_cookies, dl_file, _jar(a="2"))
         assert merging.wait(5)
-        sign_in = pool.submit(login.save_login_cookies, "EXAMPLE", None, _jar(session="NEW"))
+        sign_in = pool.submit(login.save_login_cookies, "EXAMPLE", profile, _jar(session="NEW"))
         wait([sign_in], timeout=0.5)  # time for a sign-in that does not wait its turn to finish mid-merge
         release.set()
         dl.result(timeout=5)
         sign_in.result(timeout=5)
 
-    assert _names(original_load(file)) == {"a": "2", "session": "NEW"}
+
+def test_a_sign_in_saved_while_dl_merges_keeps_its_cookie(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("a", "1"), "utf8")
+
+    _sign_in_while_dl_merges(monkeypatch, file, None)
+
+    assert _names(login.load_cookie_file(file)) == {"a": "2", "session": "NEW"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+def test_profiles_linked_to_one_cookie_file_save_it_in_turn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    shared = tmp_path / "shared.txt"
+    shared.write_text(HEADER + _row("a", "1"), "utf8")
+    (tmp_path / "EXAMPLE").mkdir()
+    for profile in ("home", "work"):
+        (tmp_path / "EXAMPLE" / f"{profile}.txt").symlink_to(shared)
+
+    _sign_in_while_dl_merges(monkeypatch, tmp_path / "EXAMPLE" / "home.txt", "work")
+
+    assert _names(login.load_cookie_file(shared)) == {"a": "2", "session": "NEW"}
 
 
 def test_a_failed_save_cookies_leaves_the_old_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -225,6 +245,19 @@ def test_save_cookies_writes_through_a_symlink_and_keeps_the_mode(tmp_path: Path
     assert link.is_symlink()
     assert _names(login.load_cookie_file(target)) == {"a": "1", "b": "2"}
     assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a read-only file")
+def test_a_sign_in_replaces_a_read_only_cookie_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("a", "1"), "utf8")
+    file.chmod(0o444)
+
+    login.save_login_cookies("EXAMPLE", None, _jar(session="NEW"))
+
+    assert _names(login.load_cookie_file(file)) == {"a": "1", "session": "NEW"}
+    assert stat.S_IMODE(file.stat().st_mode) == 0o444
 
 
 def _save_new_cookies(path: str, prefix: str, start: Barrier) -> None:

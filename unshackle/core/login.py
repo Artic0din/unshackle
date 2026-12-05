@@ -95,7 +95,10 @@ def parse_cookie_text(text: str, source: str) -> MozillaCookieJar:
 
 
 def cookie_file_lock(path: Path) -> FileLock:
-    """The lock file beside a cookie file that every read-merge-write of it holds, across threads and processes."""
+    """The lock file beside a cookie file that every read-merge-write of it holds, across threads and processes.
+    It sits beside a symlinked file's target, so every link to one file shares its lock.
+    """
+    path = path.resolve()
     return FileLock(path.with_name(f".{path.name}.lock"))
 
 
@@ -107,9 +110,9 @@ def write_cookie_file(cookie_jar: MozillaCookieJar, path: Path) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as tmp:
         tmp_path = Path(tmp.name)
     try:
+        cookie_jar.save(filename=str(tmp_path), ignore_discard=True, ignore_expires=True)
         if path.exists():
             shutil.copymode(path, tmp_path)
-        cookie_jar.save(filename=str(tmp_path), ignore_discard=True, ignore_expires=True)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
