@@ -29,6 +29,14 @@ def needs_decode_check(drm: Any) -> bool:
     return bool(getattr(drm, "bridged", False)) or device_licensed(drm)
 
 
+def track_needs_decode_check(track: Any) -> bool:
+    """True for a track with a ``needs_decode_check`` DRM: the server caches none of its licence keys.
+
+    Only the client's decode check proves them.
+    """
+    return any(needs_decode_check(drm) for drm in getattr(track, "drm", None) or [])
+
+
 def held_key(drm: Any) -> bool:
     """True for a plugin DRM that holds its content key from the start, so no licence step and no server key apply."""
     return isinstance(drm, CustomDRM) and drm.plugin.licensing == "held"
@@ -68,6 +76,7 @@ __all__ = (
     "held_key",
     "device_licensed",
     "needs_decode_check",
+    "track_needs_decode_check",
     "whole_file_cipher",
     "drop_null_keys",
     "is_null_key",

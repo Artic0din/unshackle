@@ -2863,9 +2863,10 @@ async def session_keys(request: web.Request) -> web.Response:
     summary: Store proven content keys
     description: >-
       The client decrypted a track and the output decoded. It sends the content keys that the server
-      did not serve to this remote session. The server stores a content key only for a KID that a
-      track of the remote session names and that no server vault holds a content key for, and never
-      a pair flagged bad. The reply is always empty.
+      did not serve to this remote session, and the served licence keys of a track whose licence keys
+      only a decode check proves, which the server does not cache. The server stores a content key
+      only for a KID that a track of the remote session names and that no server vault holds a content
+      key for, and never a pair flagged bad. The reply is always empty.
     parameters:
       - name: session_id
         in: path

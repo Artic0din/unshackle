@@ -223,12 +223,17 @@ class Vaults:
 
         Each proven vault key goes to the other vaults, unless a decode proved it wrong since, and each remote
         vault whose flagged pair ``content_keys`` replaced with another key hears of it. With a ``track``, the
-        ``server_vault`` gets every proven key that is not null.
+        ``server_vault`` gets every proven key that is not null and that it did not supply.
         """
         vault_keys = {kid: source for kid, source in checked.items() if source is not None}
         self._write(partial(self._proven, cast(dict[UUID | str, str], dict(content_keys)), vault_keys))
         if track is not None and server_vault is not None:
-            if sent := {kid: key for kid, key in content_keys.items() if kid in checked and not is_null_key(key)}:
+            sent = {
+                kid: key
+                for kid, key in content_keys.items()
+                if kid in checked and checked[kid] is not server_vault and not is_null_key(key)
+            }
+            if sent:
                 self._send(sent, track, server_vault)
 
     def _proven(self, content_keys: dict[UUID | str, str], checked: dict[UUID, KeySource]) -> None:

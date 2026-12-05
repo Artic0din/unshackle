@@ -46,7 +46,7 @@ from unshackle.core.config import config
 from unshackle.core.console import SyncLive, console, publish_authentication
 from unshackle.core.constants import AnyTrack, DownloadCancelled, RunCancel
 from unshackle.core.credential import Credential
-from unshackle.core.drm import CustomDRM, cbcs, custom_drm, real_kids
+from unshackle.core.drm import CustomDRM, cbcs, custom_drm, real_kids, track_needs_decode_check
 from unshackle.core.drm.cenc import PLACEHOLDER_KIDS
 from unshackle.core.drm.discovery import track_pssh
 from unshackle.core.launch import launch_keys
@@ -919,19 +919,24 @@ class ServerVault:
 
     def __init__(self, service: RemoteService) -> None:
         self.service = service
+        self.accepted: set[tuple[UUID, str]] = set()
 
     def __str__(self) -> str:
         return f"{self.name} {type(self).__name__}"
 
     def add_keys(self, service: str, kid_keys: dict[UUID | str, str], track: AnyTrack | None = None) -> int:
-        """Post the pairs of ``track`` the server neither served nor accepted; always 0, as it does not say what it stored.
+        """Post the pairs of ``track`` the server did not accept before; always 0, as it does not say what it stored.
 
+        A pair the server served is posted only for a ``track_needs_decode_check`` track, as the server cached
+        none of its licence keys; such a track gets here only with the pairs its decode check passed.
         It runs on the vault writer thread and is silent: it drops a failed post and logs nothing. The wait is
         short, as the server writes its local vaults before it answers and its other vaults after.
         """
         remote = self.service
+        served = set() if track_needs_decode_check(track) else remote.served_keys
         pairs = ((UUID(str(kid)), key) for kid, key in kid_keys.items())
-        keys = {kid.hex: key for kid, key in pairs if (kid, key) not in remote.served_keys}
+        skip = self.accepted | served
+        keys = {kid.hex: key for kid, key in pairs if (kid, key) not in skip}
         session_id = remote._session_id
         if keys and track is not None and session_id:
             body = TrackKeys(track_id=remote.server_track_id(track.id), keys=keys)
@@ -939,7 +944,7 @@ class ServerVault:
                 if remote.client.send(
                     "post", KEYS_ROUTE.format(session_id=session_id), KEYS_TIMEOUT, background=True, json=body
                 ).ok:
-                    remote.served_keys.update((UUID(hex=kid), key) for kid, key in keys.items())
+                    self.accepted.update((UUID(hex=kid), key) for kid, key in keys.items())
         return 0
 
     def flag_bad_key(self, service: str, kid: UUID | str, key: str, source: str) -> None:

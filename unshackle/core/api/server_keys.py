@@ -23,7 +23,7 @@ from unshackle.core.drm import (
     device_licensed,
     held_key,
     is_null_key,
-    needs_decode_check,
+    track_needs_decode_check,
     whole_file_cipher,
 )
 from unshackle.core.drm.discovery import drm_from_init_segment, ensure_track_drm, fetch_init_segment, track_pssh
@@ -475,7 +475,7 @@ def handle_single_server_cdm(
     if not keys:
         raise APIError(APIErrorCode.NO_CONTENT, "Server CDM returned no content keys")
 
-    if not any(needs_decode_check(drm) for drm in getattr(track, "drm", None) or []):
+    if not track_needs_decode_check(track):
         cache_to_vaults(keys, service_name, shared=shared)
     return keys
 

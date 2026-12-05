@@ -55,7 +55,14 @@ from unshackle.core.cdm.detect import cdm_system, cdm_type_stub
 from unshackle.core.cdm.loader import default_device, device_system
 from unshackle.core.config import SERVICE_LOCALE_KEYS, config
 from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
-from unshackle.core.drm import cbcs, custom_drm, device_licensed, real_kids, whole_file_cipher
+from unshackle.core.drm import (
+    cbcs,
+    custom_drm,
+    device_licensed,
+    real_kids,
+    track_needs_decode_check,
+    whole_file_cipher,
+)
 from unshackle.core.drm.discovery import ensure_track_drm
 from unshackle.core.launch import LaunchKeys, served_context
 from unshackle.core.manifests.snapshot import capture
@@ -4123,8 +4130,9 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
 
     The server takes a KID only when a track of the remote session names it and no local server vault holds a
     content key for it, and never a pair flagged bad or one it served, so a client can add a missing content key but
-    never replace or unflag one. It answers once the local vaults hold the pairs and pushes them to the other vaults
-    after, so the client never waits on a remote vault. The reply is always empty, so the client learns nothing.
+    never replace or unflag one. The only served pairs it takes are the licence keys of a posted track that
+    ``track_needs_decode_check``, which it did not cache. It answers once the local vaults hold the pairs and pushes
+    them to the other vaults after, so the client never waits on a remote vault. The reply is always empty, so the client learns nothing.
     """
     session = await get_validated_session(session_id, request)
     require_authenticated(session)
@@ -4138,18 +4146,21 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
     if not pairs:
         return web.json_response({})
     service = session.service_instance
+    track = session.tracks.get(track_id) if isinstance(track_id, str) else None
 
     def named_kids() -> set[str]:
-        track = session.tracks.get(track_id) if isinstance(track_id, str) else None
         if track is not None:
             ensure_track_drm(track, getattr(service, "session", None), bridge=service.fairplay_bridge() is not None)
         return {kid.hex for t in list(session.tracks.values()) for drm in t.drm or [] for kid in real_kids(drm)}
 
     def store(named: set[str]) -> tuple[Any, dict[Any, str]]:
         vaults = server_keys.load_server_vaults(service.__class__.__name__)
+        uncached_licence = track_needs_decode_check(track)
         new: dict[Any, str] = {}
         for kid_hex, key in pairs.items():
-            if kid_hex not in named or session.served_keys.get(kid_hex, ("",))[0].lower() == key:
+            served, source = session.served_keys.get(kid_hex, ("", ""))
+            uncached = uncached_licence and source == "cdm"
+            if kid_hex not in named or (served.lower() == key and not uncached):
                 continue
             kid = uuid.UUID(hex=kid_hex)
             if not vaults.is_flagged(kid, key) and not vaults.holds(kid):
