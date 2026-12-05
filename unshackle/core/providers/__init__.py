@@ -118,7 +118,7 @@ def search_metadata(
             cached = title_cacher.get_cached_provider(p.NAME, cache_title_id, kind, cache_region, cache_account_hash)
             if cached:
                 result = cached_to_result(cached, p.NAME, kind)
-                if result and result_matches(result, title):
+                if result and result_matches(result, title, year):
                     log.debug("Using cached %s data for %r", p.NAME, title)
                     return result
 
@@ -131,7 +131,7 @@ def search_metadata(
         except (requests.RequestException, ValueError, KeyError) as exc:
             log.debug("%s search failed: %s", p.NAME, exc)
             continue
-        if result and result_matches(result, title):
+        if result and result_matches(result, title, year):
             fill_anime_ids(result, kind)
             enrich_ids(result)
             if title_cacher and cache_title_id and result.raw:

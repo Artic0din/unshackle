@@ -101,6 +101,46 @@ def test_a_result_with_no_names_matches_on_its_title_only() -> None:
     assert not result_matches(MetadataResult(), "Shingeki no Kyojin")
 
 
+@pytest.mark.parametrize(
+    ("title", "year", "expected"),
+    [
+        ("Lost (2010)", 2010, True),
+        ("Lost 2010", 2010, True),
+        ("Lost (2010)", None, False),
+        ("Lost (2010)", 2011, False),
+        ("Lost 2049", 2017, False),
+    ],
+    ids=["year-in-brackets", "bare-year", "year-unknown", "another-year", "number-that-is-not-the-year"],
+)
+def test_a_title_matches_without_the_trailing_year_it_was_released_in(
+    title: str, year: int | None, expected: bool
+) -> None:
+    assert result_matches(MetadataResult(title="Lost"), title, year) is expected
+
+
+def test_a_trailing_year_in_the_name_itself_still_matches() -> None:
+    assert result_matches(MetadataResult(title="EXAMPLE 2024"), "EXAMPLE 2024", 2024)
+
+
+class StubProvider:
+    NAME = "stub"
+
+    def is_available(self) -> bool:
+        return True
+
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult:
+        return MetadataResult(title="Lost", year=2010, kind=kind, source=self.NAME)
+
+
+def test_search_metadata_accepts_a_title_with_its_year_in_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "disable_metadata", False)
+    monkeypatch.setattr(providers, "provider_order", lambda *args: [StubProvider])
+    monkeypatch.setattr(providers, "enrich_ids", lambda result: None)
+
+    result = providers.search_metadata("Lost (2010)", 2010, "tv")
+    assert result is not None and (result.title, result.source) == ("Lost", "stub")
+
+
 def test_imdb_search_accepts_a_result_that_matches_on_its_original_title(monkeypatch: pytest.MonkeyPatch) -> None:
     p = IMDBProvider()
     edges = {"advancedTitleSearch": {"edges": [{"node": {"title": IMDB_NODE}}]}}
