@@ -1151,6 +1151,28 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#prd-export-prd_path" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prd export PRD_PATH
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#prd-inspect" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prd inspect
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2858,6 +2880,28 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#prd-export-prd_path" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prd export PRD_PATH
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#prd-inspect" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prd inspect
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3062,7 +3106,7 @@
 <tr>
 <td><code>-q</code>, <code>--quality</code></td>
 <td>best</td>
-<td>Resolution(s), comma-separated, e.g. <code>1080,720</code>. <code>-q 1080</code> also matches anamorphic tracks by 16:9 canvas.</td>
+<td>Resolution(s), comma-separated, e.g. <code>1080,720</code>. <code>-q 1080</code> also matches anamorphic tracks by 16:9 canvas, and padded encodes by standard resolution.</td>
 </tr>
 <tr>
 <td><code>-v</code>, <code>--vcodec</code></td>
@@ -3158,7 +3202,7 @@
 </table>
 <div class="admonition note">
 <p class="admonition-title"><code>HYBRID</code> range</p>
-<p><code>-r HYBRID</code> fetches both HDR10/HDR10+ and Dolby Vision and merges them with <code>dovi_tool</code>. It requires the <code>dovi_tool</code> binary on your <code>PATH</code>.</p>
+<p><code>-r HYBRID</code> fetches both an HDR10/HDR10+/HDR Vivid base and Dolby Vision and merges them with <code>dovi_tool</code>. It requires the <code>dovi_tool</code> binary on your <code>PATH</code>.</p>
 </div>
 <h3 id="language-subtitles">Language &amp; subtitles<a class="headerlink" href="#language-subtitles" title="Permanent link">&para;</a></h3>
 <table>
@@ -3219,6 +3263,16 @@
 <td><code>--skip-missing</code></td>
 <td>off</td>
 <td>Skip a title that misses a required language or track, and continue with the next title. A run with one title, or a run that skips every title, still fails.</td>
+</tr>
+<tr>
+<td><code>--skip-existing</code></td>
+<td>off</td>
+<td>Skip a resolved video variant recorded in the completion archive. Does not verify that files still exist.</td>
+</tr>
+<tr>
+<td><code>--force</code></td>
+<td>off</td>
+<td>Bypass the completion archive check for this run; does not change overwrite behaviour.</td>
 </tr>
 <tr>
 <td><code>-fs</code>, <code>--forced-subs</code></td>
@@ -3286,7 +3340,7 @@ configuration file.</p>
 <tbody>
 <tr>
 <td><code>-w</code>, <code>--wanted</code></td>
-<td>Wanted episodes, e.g. <code>S01-S05,S07</code>, <code>S01E01-S02E03</code>. Supports exclusions with a leading <code>-</code> (e.g. <code>-S03</code>). For a <a href="../downloading/#split-episodes">split episode</a>, <code>.N</code> picks one part (<code>S01E01.2</code>), a range must stay inside the episode (<code>S01E01.1-S01E01.3</code>), and <code>S01E01</code> on its own takes every part. For a <a href="../downloading/#daily-and-date-based-content">dated episode</a>, a token can also be an ISO air date (<code>2026-08-11</code>) or a date range with a colon (<code>2026-08-01:2026-08-31</code>). For a <a href="../downloading/#music-tracks">music release</a>, a token is a track number (<code>1-5</code>, <code>1,3,7</code>), or <code>{disc}x{track}</code> (<code>2x3</code>) when the release has more than one disc.</td>
+<td>Wanted episodes, e.g. <code>S01-S05,S07</code>, <code>S01E01-S02E03</code>. Supports exclusions with a leading <code>-</code> (e.g. <code>-S03</code>). For a <a href="../downloading/#split-episodes">split episode</a>, <code>.N</code> picks one part (<code>S01E01.2</code>), a range must stay inside the episode (<code>S01E01.1-S01E01.3</code>), and <code>S01E01</code> on its own takes every part. For a <a href="../downloading/#daily-and-date-based-content">dated episode</a>, a token can also be an ISO air date (<code>2026-08-11</code>) or a date range with a colon (<code>2026-08-01:2026-08-31</code>). For a <a href="../downloading/#music-tracks">music release</a>, a token is a number of the track list (<code>1-5</code>, <code>1,3,7</code>), or <code>{disc}x{track}</code> (<code>2x3</code>) when the release has more than one disc.</td>
 </tr>
 <tr>
 <td><code>--select-titles</code></td>
@@ -3299,6 +3353,10 @@ configuration file.</p>
 <tr>
 <td><code>--latest-episodes N</code></td>
 <td>Download only the N most recent episodes.</td>
+</tr>
+<tr>
+<td><code>--max-downloads N</code></td>
+<td>Stop after N titles have downloaded. A skipped title, or a title already in the completion archive, does not count.</td>
 </tr>
 <tr>
 <td><code>--list-titles</code></td>
@@ -3486,7 +3544,7 @@ configuration file.</p>
 <p class="admonition-title">One ID at a time</p>
 <p>You cannot combine <code>--tmdb</code>, <code>--imdb</code> and <code>--tvdb</code>. Give one and unshackle finds the
 others from it, and writes all three to the tags. <code>--anilist</code> is outside that rule and pairs
-with one of them, which is how you attach a western ID to an anime title.
+with one of them, which is how you set the western ID of an anime title yourself.
 An ID with no metadata provider that can find it, such as <code>--tmdb</code> with no <code>tmdb_api_key</code>,
 fails before the download starts. <code>--anilist</code> needs no API key, so it never fails this check.</p>
 </div>
@@ -3641,6 +3699,10 @@ and keeps the service's numbering unchanged. Pick an order that covers the whole
 <p class="admonition-title">Some flags cannot be combined</p>
 <p><code>--select-titles</code> and <code>--wanted</code> are mutually exclusive. <code>--vbitrate</code> and <code>--vbitrate-range</code> (and the audio equivalents) are mutually exclusive.</p>
 </div>
+<div class="admonition info">
+<p class="admonition-title">Exit codes</p>
+<p><code>dl</code> exits with code 1 when a track download or a mux fails, or when a missing track or language stops the run. A signal gives code 128 plus the signal number: 143 for SIGTERM. A run that ends without a failure, a <code>--list</code> run included, exits with code 0.</p>
+</div>
 <hr />
 <h2 id="search"><code>search</code><a class="headerlink" href="#search" title="Permanent link">&para;</a></h2>
 <p>Find titles on a service. Like <code>dl</code>, <code>search</code> is a group whose subcommands are the installed services, and it reuses <code>dl</code>'s authentication, cookie, and proxy machinery.</p>
@@ -3707,7 +3769,7 @@ and keeps the service's numbering unchanged. Pick an order that covers the whole
 <p>Reconstruct a download (download → decrypt → mux) from an <code>--export</code> JSON file without re-contacting the service. It uses the DASH or ISM manifest that the export saved, or fetches the manifest again when the export has none. It injects the stored keys and then runs the normal <code>dl</code> pipeline. The service tag is read from the export file, not passed by you.</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>unshackle import EXPORT_FILE [DL_ARGS...]
 </span></code></pre></div>
-<p>unshackle forwards any <code>dl</code> options after the file verbatim, so you can override quality, range, proxy, and so on.</p>
+<p>unshackle forwards any <code>dl</code> options after the file verbatim, so you can override quality, range, proxy, and so on. The import selects tracks with the <code>dl</code> defaults, not with the selection of the export. Give the selection options of the export again, for example <code>-r HYBRID</code> for an export of HDR tracks.</p>
 <div class="admonition example">
 <p class="admonition-title">Example</p>
 <div class="language-shell highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>unshackle<span class="w"> </span>import<span class="w"> </span>export.json
@@ -3865,7 +3927,8 @@ through the tunnel. It stops at the first step that fails.</p>
 </span></code></pre></div>
 <p>Prints a sample of every available CLI theme. Each sample has colour swatches, help text with option rows, and a track listing with video, audio and subtitle entries. It also has log lines, a progress bar, and the gradient pulse bar. unshackle marks the active theme and shows each theme's aliases. Set your choice with the <a href="../../reference/configuration/misc/#appearance"><code>theme</code></a> config key.</p>
 <h3 id="env-clear"><code>env clear</code><a class="headerlink" href="#env-clear" title="Permanent link">&para;</a></h3>
-<p>Clear an environment directory. unshackle empties the directory, makes it again, and reports the number of files and bytes it freed.</p>
+<p>Clear an environment directory. unshackle empties the directory, makes it again, and reports the number of files and bytes it freed.
+It keeps what running downloads still use: their task directories and the processing slots.</p>
 <table>
 <thead>
 <tr>
@@ -3988,7 +4051,7 @@ through the tunnel. It stops at the first step that fails.</p>
 </tr>
 <tr>
 <td><code>wvd dump WVD_PATHS... OUT_DIR</code></td>
-<td>Extract a device's contents (metadata, private key, client ID, VMP) into <code>OUT_DIR/&lt;name&gt;/</code>. With no paths, dumps every WVD in the WVDs directory.</td>
+<td>Extract a device's contents (metadata, private key, client ID, VMP) into <code>OUT_DIR/&lt;name&gt;/</code>. With no paths, dumps every WVD in the WVDs directory. <code>dump</code> skips a device whose <code>OUT_DIR/&lt;name&gt;/</code> folder is not empty.</td>
 </tr>
 <tr>
 <td><code>wvd new NAME PRIVATE_KEY CLIENT_ID [FILE_HASHES]</code></td>
@@ -4033,11 +4096,11 @@ through the tunnel. It stops at the first step that fails.</p>
 </div>
 <hr />
 <h2 id="prd"><code>prd</code><a class="headerlink" href="#prd" title="Permanent link">&para;</a></h2>
-<p>Manage PlayReady Device (<code>.prd</code>) files. Devices live in the configured PRDs directory. Built on <code>pyplayready</code>.</p>
+<p>Manage PlayReady Device (<code>.prd</code>) files. Devices live in the configured PRDs directory. Each command runs the matching <code>pyplayready</code> command.</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>unshackle prd COMMAND [ARGS]...
 </span></code></pre></div>
 <h3 id="prd-new-paths"><code>prd new PATHS...</code><a class="headerlink" href="#prd-new-paths" title="Permanent link">&para;</a></h3>
-<p>Make a new <code>.prd</code>. Give either a single folder that contains <code>zgpriv.dat</code> (group key) and <code>bgroupcert.dat</code> (group certificate), or two file paths (group key, then group certificate).</p>
+<p>Make a new <code>.prd</code>. Give either a single folder that contains <code>zgpriv.dat</code> (group key) and <code>bgroupcert.dat</code> (group certificate), or two file paths (group key, then group certificate). <code>prd new</code> refuses a certificate chain that has a device certificate already or that has expired.</p>
 <table>
 <thead>
 <tr>
@@ -4056,13 +4119,13 @@ through the tunnel. It stops at the first step that fails.</p>
 </tr>
 <tr>
 <td><code>-o</code>, <code>--output</code></td>
-<td>Output directory or <code>.prd</code> file path.</td>
+<td>Output directory or <code>.prd</code> file path. The default is the folder that you give, else the PRDs directory.</td>
 </tr>
 </tbody>
 </table>
-<p><code>prd new</code> will not overwrite an existing file.</p>
+<p><code>prd new</code> does not overwrite an existing file.</p>
 <h3 id="prd-reprovision-prd_path"><code>prd reprovision PRD_PATH</code><a class="headerlink" href="#prd-reprovision-prd_path" title="Permanent link">&para;</a></h3>
-<p>Reprovision an existing device by replacing its leaf certificate and keys. Only a device of version 3 or higher can do reprovisioning. Accepts the same <code>-e</code> / <code>-s</code> / <code>-o</code> options. By default it overwrites the device in place.</p>
+<p>Reprovision an existing device by replacing its leaf certificate and keys. Only a provisioned device of version 3 or higher can do reprovisioning. Accepts the same <code>-e</code> / <code>-s</code> / <code>-o</code> options. By default it overwrites the device in place.</p>
 <h3 id="prd-test-device"><code>prd test DEVICE</code><a class="headerlink" href="#prd-test-device" title="Permanent link">&para;</a></h3>
 <p>Do a test of a device against the Microsoft PlayReady demo server and print the returned content keys.</p>
 <table>
@@ -4086,12 +4149,19 @@ through the tunnel. It stops at the first step that fails.</p>
 </tr>
 </tbody>
 </table>
+<p>If the server refuses the licence, <code>prd test</code> logs the server reply and exits with code 0.</p>
+<h3 id="prd-export-prd_path"><code>prd export PRD_PATH</code><a class="headerlink" href="#prd-export-prd_path" title="Permanent link">&para;</a></h3>
+<p>Write the group key (<code>zgpriv.dat</code>) and the group certificate (<code>bgroupcert.dat</code>) of a device into <code>OUT_DIR/&lt;name&gt;/</code>. <code>-o</code> sets <code>OUT_DIR</code>; the default is the current directory. A version 2 device has no group key, so <code>export</code> writes only the certificate. If the folder is not empty, <code>export</code> writes nothing.</p>
+<h3 id="prd-inspect"><code>prd inspect</code><a class="headerlink" href="#prd-inspect" title="Permanent link">&para;</a></h3>
+<p>Show each certificate of a certificate chain: type, security level, expiry date, name, features and keys. Give <code>-d</code> with a <code>.prd</code> file, or <code>-c</code> with a chain file such as <code>bgroupcert.dat</code>.</p>
 <div class="admonition example">
 <p class="admonition-title">Example</p>
 <div class="language-shell highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a>unshackle<span class="w"> </span>prd<span class="w"> </span>new<span class="w"> </span>./device_folder/
 </span><span id="__span-22-2"><a id="__codelineno-22-2" name="__codelineno-22-2" href="#__codelineno-22-2"></a>unshackle<span class="w"> </span>prd<span class="w"> </span>new<span class="w"> </span>zgpriv.dat<span class="w"> </span>bgroupcert.dat<span class="w"> </span>-o<span class="w"> </span>/out/dir
 </span><span id="__span-22-3"><a id="__codelineno-22-3" name="__codelineno-22-3" href="#__codelineno-22-3"></a>unshackle<span class="w"> </span>prd<span class="w"> </span>reprovision<span class="w"> </span>mydevice.prd
 </span><span id="__span-22-4"><a id="__codelineno-22-4" name="__codelineno-22-4" href="#__codelineno-22-4"></a>unshackle<span class="w"> </span>prd<span class="w"> </span><span class="nb">test</span><span class="w"> </span>mydevice.prd<span class="w"> </span>-sl<span class="w"> </span><span class="m">3000</span><span class="w"> </span>-c<span class="w"> </span>aescbc
+</span><span id="__span-22-5"><a id="__codelineno-22-5" name="__codelineno-22-5" href="#__codelineno-22-5"></a>unshackle<span class="w"> </span>prd<span class="w"> </span><span class="nb">export</span><span class="w"> </span>mydevice.prd<span class="w"> </span>-o<span class="w"> </span>./out_dir
+</span><span id="__span-22-6"><a id="__codelineno-22-6" name="__codelineno-22-6" href="#__codelineno-22-6"></a>unshackle<span class="w"> </span>prd<span class="w"> </span>inspect<span class="w"> </span>-d<span class="w"> </span>mydevice.prd
 </span></code></pre></div>
 </div>
 <hr />

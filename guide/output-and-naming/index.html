@@ -2859,7 +2859,7 @@ For an episode with no on-screen name, <code>{episode_name?}</code> and its adja
 <tr>
 <td><code>hdr</code></td>
 <td>Dynamic-range label</td>
-<td><code>HDR</code>, <code>HDR10P</code>, <code>DV</code>, <code>DV.HDR</code>, <code>DV.HDR10P</code>, <code>HDRVivid</code>, <code>HLG</code></td>
+<td><code>HDR</code>, <code>HDR10P</code>, <code>DV</code>, <code>DV.HDR</code>, <code>DV.HDR10P</code>, <code>DV.HDRVivid</code>, <code>HDRVivid</code>, <code>HLG</code></td>
 </tr>
 <tr>
 <td><code>hfr</code></td>
@@ -3017,11 +3017,11 @@ standard height near it, such as 1600x900, keeps its own height. <code>dl -q</co
 <tr>
 <td><code>audio_full</code></td>
 <td>Codec + channels combined; a name that ends in a digit gets a separator</td>
-<td><code>DDP5.1</code>, <code>DTS-X.5.1.4</code>, <code>AC-4.2.0</code></td>
+<td><code>DDP5.1</code>, <code>DTS-X.5.1.4</code>, <code>AC4.2.0</code></td>
 </tr>
 <tr>
 <td><code>atmos</code></td>
-<td><code>Atmos</code> when any track carries JOC</td>
+<td><code>Atmos</code> when an audio track in the file carries JOC or is marked Atmos, as in the <code>--list</code> row (MediaInfo shows no JOC for AC-4)</td>
 <td><code>Atmos</code></td>
 </tr>
 <tr>
@@ -3506,13 +3506,14 @@ wrong colours.</p>
 <li>unshackle writes the chapters from the title's chapter list (see <a href="#chapters-naming">Chapters</a> below).</li>
 </ul>
 <p>The <code>--no-mux</code> flag skips muxing entirely and writes the individual track files, each with a track-type suffix, into the same output/folder structure. An audio track in an MP4 container gets the <code>.m4a</code> extension. A track that shaka-packager decrypts has its date set to 1970-01-01; other tracks keep the date of the source file.</p>
+<p>Two output files of one title never get the same name. When a name is already in use, the second file gets the separator of the output template and a number, starting at 2. For example, an audio-description track in the same language and codec as the main audio is saved as <code>&lt;name&gt;.en.AAC.2.m4a</code>. With <code>--split-audio</code>, a muxed file whose name is already on disk first gets the name of its audio codec.</p>
 <p>The <code>--no-mux-video</code>, <code>--no-mux-audio</code> and <code>--no-mux-subtitles</code> flags, and the <code>muxing.mux_video</code>, <code>mux_audio</code> and <code>mux_subtitles</code> config keys, leave one track type out of the mux.
 unshackle muxes the other types into the container and saves each left-out track beside it, named like a <code>--no-mux</code> track file.
-When two left-out tracks would share a name, the second gets <code>.2</code> before its extension, the third <code>.3</code>, and so on.
 With audio left out, the container also drops any audio stream inside the video file.
-Subtitles left out become sidecar files in the <code>subtitle.sidecar_format</code>.
+Subtitles left out become sidecar files in the <code>subtitle.sidecar_format</code>; two sidecars of one language and type get <code>.2</code> before the extension of the second.
 When no track of a muxed type was downloaded, unshackle makes no container and saves every track as with <code>--no-mux</code>.
-Leaving out all three types is the same as <code>--no-mux</code>.</p>
+Leaving out all three types is the same as <code>--no-mux</code>.
+A value other than <code>true</code>, <code>false</code> or empty for a <code>mux_*</code> key stops <code>dl</code>.</p>
 <h2 id="sample-files">Sample files<a class="headerlink" href="#sample-files" title="Permanent link">&para;</a></h2>
 <p><a href="../cli-reference/#output-muxing-files"><code>--sample</code></a> and <code>--include-sample</code> write a sample into a
 <code>Sample</code> folder inside the output folder of the title. The sample keeps the filename of the
@@ -3601,7 +3602,7 @@ requires: <code>series/73871</code> for a show, <code>movies/113</code> for a fi
 </tbody>
 </table>
 <p>With each value, unshackle first normalises the name to Unicode NFC. A title that a service sends in composed form and in decomposed form gives the same name.</p>
-<p>Regardless of this setting, unshackle always removes or replaces a set of filesystem-unsafe and structural characters during sanitisation. For example, <code>/</code> and <code>;</code> become <code>&amp;</code>, and unshackle removes characters like <code>\ * ! ? , ' " &lt; &gt; | $ # ~</code>. This is why you must never put path-unsafe characters directly in a template.</p>
+<p>Regardless of this setting, unshackle always removes or replaces a set of filesystem-unsafe and structural characters during sanitisation. For example, <code>/</code> and <code>;</code> become <code>&amp;</code>, and unshackle removes characters like <code>\ * ! ? , ' " &lt; &gt; | $ # ~</code>. This is why you must never put path-unsafe characters directly in a template. To change other text in a name, such as <code>&amp;</code> to <code>and</code>, use <a href="../../reference/configuration/output/#filename_replacements"><code>filename_replacements</code></a>.</p>
 <p>unshackle warns at startup about a template that contains <code>&lt; &gt; : " / \ | ? *</code>. It examines a folder template per path segment, so you can use <code>/</code> there as a directory separator.</p>
 <h2 id="directory-filename-configuration">Directory &amp; filename configuration<a class="headerlink" href="#directory-filename-configuration" title="Permanent link">&para;</a></h2>
 <p>The <code>directories</code> config key relocates unshackle's working folders. You can move only the folders in the table below. unshackle protects the core package paths and silently ignores them if you try to override them.</p>

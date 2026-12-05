@@ -2706,8 +2706,8 @@ full detail:</p>
 </tr>
 <tr>
 <td><code>speed</code></td>
-<td>string</td>
-<td>Transfer speed of the track in progress, e.g. <code>4.20 MB/s</code>.</td>
+<td>string or <code>null</code></td>
+<td>Transfer speed of the track in progress, e.g. <code>4.20 MB/s</code>. <code>null</code> when no track downloads.</td>
 </tr>
 <tr>
 <td><code>skipped_subtitles</code></td>
@@ -2725,14 +2725,24 @@ full detail:</p>
 <td>The prompt the service waits on. Answer it with <code>POST /api/download/jobs/{job_id}/input</code>.</td>
 </tr>
 <tr>
-<td><code>approval</code></td>
-<td>object or <code>null</code></td>
-<td>Transient device approval for the job owner. Contains <code>message</code> and may include <code>url</code>, <code>code</code>, and <code>expires_at</code>. It needs no input response.</td>
-</tr>
-<tr>
 <td><code>notice</code></td>
 <td>string or <code>null</code></td>
-<td>Legacy message field retained for compatibility. Pairing uses <code>approval</code>.</td>
+<td>A message the service shows while it waits on the user without a prompt. It needs no answer.</td>
+</tr>
+<tr>
+<td><code>qr</code></td>
+<td>string or <code>null</code></td>
+<td>The text of a QR code that goes with <code>input_prompt</code> or <code>notice</code>, such as a login URL to scan with a phone. Draw it as a QR code.</td>
+</tr>
+<tr>
+<td><code>approval</code></td>
+<td>object or <code>null</code></td>
+<td>The device approval the service waits on, such as a pair code: <code>message</code>, and when given <code>url</code>, <code>code</code>, <code>expires_at</code> and <code>qr</code>. It needs no answer, only the job's owner sees it, and it is never kept.</td>
+</tr>
+<tr>
+<td><code>authentication</code></td>
+<td>object or <code>null</code></td>
+<td>Where the service's login stands: <code>state</code>, and when given <code>method</code>, <code>available_methods</code>, <code>next_method</code> and <code>failure</code>, each from a fixed list with no free text. Only the job's owner sees it. When the job ends, an unfinished state becomes the job's end (<code>authenticated</code>, <code>cancelled</code> or <code>error</code>), and the job history keeps that final state.</td>
 </tr>
 </tbody>
 </table>
@@ -2844,9 +2854,13 @@ ID with <code>202</code>.</p>
 <li>You can retry only terminal jobs. A retry of a <code>queued</code> or <code>downloading</code> job returns
   <code>409</code> with error code <code>CONFLICT</code>.</li>
 <li>A missing job returns <code>404</code> (<code>JOB_NOT_FOUND</code>).</li>
-<li>The server examines the service allowlist and any download gates again for the new
-  job, exactly as for the original submission. Thus the server can reject a retry with
-  <code>INVALID_SERVICE</code> or <code>FORBIDDEN</code> if permissions changed.</li>
+<li>The server sends the original request through the same checks as a new submission:
+  the service allowlist, the parameter checks and the download gates. A retry that no
+  longer passes gets the same error as a new submission, for example
+  <code>INVALID_SERVICE</code>, <code>INVALID_PARAMETERS</code> or <code>FORBIDDEN</code> after a config change.</li>
+<li>Each parameter that the original request did not send takes the server default of
+  the time of the retry, from <code>serve:</code> and <code>services.&lt;TAG&gt;.dl</code>. A job for a
+  <code>remote</code> server takes no local service defaults.</li>
 </ul>
 <div class="language-json highlight"><span class="filename">202 Accepted, a fresh job</span><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="p">{</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="w">  </span><span class="nt">"job_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"c2f7d8ef-7e1b-5a3a-ae2f-4b3c5d6e7f80"</span><span class="p">,</span>
@@ -2929,7 +2943,8 @@ download, and on finish stamps <code>completed_time</code> and records history.<
 server process. For each job it spawns a separate Python subprocess:</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>python -m unshackle.core.api.download_worker &lt;payload.json&gt; &lt;result.json&gt; &lt;progress.json&gt;
 </span></code></pre></div>
-<p>Three temporary files bridge the parent and the job worker:</p>
+<p>Three temporary files bridge the parent and the job worker. <code>unshackle/core/api/job_channel.py</code> defines each file
+and the stdin answer line:</p>
 <ul>
 <li><strong><code>payload.json</code></strong>: the manager writes it before launch. It contains the job ID,
   service, title ID, and merged parameters.</li>
@@ -2939,20 +2954,25 @@ server process. For each job it spawns a separate Python subprocess:</p>
 <p>The job worker has no terminal. When a service asks the user for input, the job worker writes
 the prompt to <code>progress.json</code> as <code>input_prompt</code> and waits. The answer from
 <code>POST /api/download/jobs/{job_id}/input</code> goes to the job worker on its stdin.
-When a service waits for an approval on another device, the job worker reports the structured <code>approval</code> value and clears it when the wait ends.
-The approval is omitted from dashboard snapshots and job history.</p>
+When a service waits for an approval on another device, the job worker writes it as
+<code>approval</code> and sets it back to <code>null</code> when the wait ends. A QR code to scan goes out as <code>qr</code>, and
+the end of its prompt or notice sets it back to <code>null</code>. The job's files sit in an owner-only
+directory that both the server and the job worker hold a lock on. A worker whose server is gone
+removes it and exits, and a server that starts removes the directories that no process holds.</p>
 <p>Running each download out-of-process isolates the server from crashes, memory growth,
 and blocking work inside the download engine, and makes hard cancellation (killing the
 process) reliable.</p>
 <p>The job worker's exit codes are <code>0</code> for success, <code>1</code> for a download error, and <code>2</code> for bad
-arguments. Its <code>result.json</code> is either <code>{"status": "success", "output_files": [...]}</code>
-or <code>{"status": "error", "message", "error_details", "error_code", "traceback"}</code>. If the
+arguments. Its <code>result.json</code> holds <code>status</code>, <code>output_files</code>, <code>message</code>, <code>error_details</code>, <code>error_code</code> and
+<code>traceback</code>. The <code>status</code> is <code>success</code> or <code>error</code>, and a success leaves the error fields <code>null</code>. If the
 process exits non-zero, or the result is missing or not a success, the parent marks the
 job <code>failed</code> and adopts the job worker's <code>error_code</code> (or derives one by categorising the
 exception).</p>
 <h3 id="how-progress-reaches-the-api">How progress reaches the API<a class="headerlink" href="#how-progress-reaches-the-api" title="Permanent link">&para;</a></h3>
 <p>While the job worker operates, the manager polls <code>progress.json</code> every <strong>0.5 s</strong> and copies the
-fields it finds onto the live <code>DownloadJob</code>. That is what the <code>GET</code> endpoints return.</p>
+fields it finds onto the live <code>DownloadJob</code>. That is what the <code>GET</code> endpoints return. The file
+holds the whole progress record each time, so each field in it replaces the job's value, <code>0</code> and
+<code>null</code> too.</p>
 <p>The job worker aggregates progress across all selected tracks. It weights each track's
 completion fraction by its bitrate, so video and audio dominate the bar and subtitles
 barely move it (subtitles get a small fixed weight). Track fractions are kept
@@ -2970,7 +2990,9 @@ it repackages and muxes. A track counts as done when it reaches a terminal state
   to <code>cancelled</code>. The polling loop notices the event, <code>terminate()</code>s the job worker
   subprocess (escalating to <code>kill()</code> if it does not exit within 5 seconds), and raises
   a cancellation so the task unwinds. The subprocess model is what makes this a clean,
-  immediate stop rather than a cooperative one.</li>
+  immediate stop rather than a cooperative one. A job with the <code>remote</code> parameter first ends its
+  <a href="../remote-sessions/#when-the-client-ends-a-remote-session">remote session</a>, in at most 4
+  seconds, and runs no post-script after the cancel.</li>
 </ul>
 <h3 id="secret-handling-in-serialized-jobs">Secret handling in serialized jobs<a class="headerlink" href="#secret-handling-in-serialized-jobs" title="Permanent link">&para;</a></h3>
 <p>Job parameters may carry secrets: a raw <code>user:pass</code> credential, or a proxy URL with

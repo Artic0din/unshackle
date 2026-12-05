@@ -3121,7 +3121,7 @@ Unset, unshackle keeps the names above.</p>
 </span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="w">  </span><span class="nt">track_name_template</span><span class="p">:</span><span class="w"> </span><span class="s">"{name}</span><span class="nv"> </span><span class="s">[{variant}]"</span><span class="w">   </span><span class="c1"># English [Full], English [SDH], English [Forced]</span>
 </span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="w">  </span><span class="nt">file_name_template</span><span class="p">:</span><span class="w"> </span><span class="s">"{base}.{tag}{flag}"</span><span class="w">    </span><span class="c1"># Show.S01E01.1080p.WEB.EN.sdh.srt</span>
 </span></code></pre></div>
-<p><code>track_name_template</code> names muxed subtitle tracks.
+<p><code>track_name_template</code> names muxed subtitle tracks, in place of the <code>muxing.track_names</code> name.
 <code>file_name_template</code> names sidecar files and <code>--no-mux</code> subtitle files, without the extension, which unshackle adds.
 <code>--sub-track-name-template</code> and <code>--sub-file-name-template</code> override them for one download, and an empty value turns one off.</p>
 <table>
@@ -3190,10 +3190,10 @@ Unset, unshackle keeps the names above.</p>
 </tr>
 </tbody>
 </table>
-<p>unshackle refuses a template with any other variable, a format spec or conversion such as <code>{name:&gt;5}</code> or <code>{name!r}</code>, or attribute or index access such as <code>{name.upper}</code>.
+<p>unshackle refuses a template with any other variable, a format spec or conversion such as <code>{name:&gt;5}</code> or <code>{name!r}</code>, or attribute or index access such as <code>{name.upper}</code>, and <code>dl</code> stops before it downloads.
 A template cannot contain a control character such as a tab, newline or NUL byte.
-A file name template also cannot contain <code>/</code>, <code>\</code>, <code>:</code> or <code>..</code>, or give an empty name, and unshackle drops <code>/</code>, <code>\</code>, <code>:</code> and control characters from the values it fills in.
-When two subtitles of one download get the same file name, the later ones get <code>.2</code>, <code>.3</code> and so on before the extension.</p>
+A file name template also cannot contain <code>/</code>, <code>\</code>, <code>:</code>, <code>*</code>, <code>?</code>, <code>"</code>, <code>&lt;</code>, <code>&gt;</code>, <code>|</code> or <code>..</code>, be a reserved Windows device name such as <code>CON</code>, or give an empty name, and unshackle drops those characters and control characters from the values it fills in.
+When two sidecars of one download get the same file name, ignoring case, the later ones get <code>.2</code>, <code>.3</code> and so on before the extension, even when they belong to different titles; two <code>--no-mux</code> files of one title get the counter after the output template separator, and a later title's file gets <code>.2</code>, <code>.3</code> before the extension.</p>
 <h2 id="custom-font-and-style">Custom font and style<a class="headerlink" href="#custom-font-and-style" title="Permanent link">&para;</a></h2>
 <p>Services mostly deliver WebVTT, which players draw in their own plain font. To use a font
 of your choice, unshackle converts the subtitles to ASS and gives them one style:</p>

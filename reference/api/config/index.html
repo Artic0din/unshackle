@@ -1892,6 +1892,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#unshackle.core.config.Config.mux_concurrency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;mux_concurrency
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unshackle.core.config.Config.validate_output_templates" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1952,6 +1963,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unshackle.core.config.check_filename_replacements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;check_filename_replacements
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#unshackle.core.config.check_positive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;check_positive
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#unshackle.core.config.service_language" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1989,17 +2022,6 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;resolve_decryption
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#unshackle.core.config.check_positive" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;check_positive
       
     </span>
   </a>
@@ -2211,6 +2233,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#unshackle.core.config.Config.mux_concurrency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;mux_concurrency
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unshackle.core.config.Config.validate_output_templates" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2271,6 +2304,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unshackle.core.config.check_filename_replacements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;check_filename_replacements
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#unshackle.core.config.check_positive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;check_positive
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#unshackle.core.config.service_language" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2308,17 +2363,6 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;resolve_decryption
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#unshackle.core.config.check_positive" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;check_positive
       
     </span>
   </a>
@@ -2465,6 +2509,31 @@
 
 
 
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="unshackle.core.config.Config.mux_concurrency" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <span class="doc doc-object-name doc-attribute-name">mux_concurrency</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#unshackle.core.config.Config.mux_concurrency" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">mux_concurrency</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Muxes at once, across every unshackle process that shares the temp root.</p>
+<p>Read from <code>muxing</code> on each use, so a <code>services.&lt;TAG&gt;.muxing</code> override that dl merges in applies.</p>
+
+    </div>
+
+</div>
 
 
 
@@ -2620,6 +2689,46 @@ between variables. Falls back to dot separator (scene-style) by default.</p>
 <div class="doc doc-object doc-function">
 
 
+<h2 id="unshackle.core.config.check_filename_replacements" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">check_filename_replacements</span>
+
+
+<a href="#unshackle.core.config.check_filename_replacements" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">check_filename_replacements</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>The <code>filename_replacements</code> map with NFC keys; exits with one line when it does not map text to text.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h2 id="unshackle.core.config.check_positive" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">check_positive</span>
+
+
+<a href="#unshackle.core.config.check_positive" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">check_positive</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Exit naming <code>key</code> unless <code>value</code> is a positive whole number that fits a C int.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
 <h2 id="unshackle.core.config.service_language" class="doc doc-heading">
 <code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">service_language</span>
 
@@ -2691,27 +2800,6 @@ between variables. Falls back to dot separator (scene-style) by default.</p>
     <div class="doc doc-contents ">
 
         <p>Pick the decryption backend for a service (case-insensitive), falling back to default.</p>
-
-
-    </div>
-
-</div>
-
-<div class="doc doc-object doc-function">
-
-
-<h2 id="unshackle.core.config.check_positive" class="doc doc-heading">
-<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">check_positive</span>
-
-
-<a href="#unshackle.core.config.check_positive" class="headerlink" title="Permanent link">&para;</a></h2>
-<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">check_positive</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">value</span><span class="p">,</span> <span class="n">whole</span><span class="p">)</span>
-</span></code></pre></div>
-
-    <div class="doc doc-contents ">
-
-        <p>Raise ValueError naming <code>key</code> unless <code>value</code> is a finite positive number (an int when <code>whole</code>).</p>
-<p>ValueError, not SystemExit, so a serve config reload rejects the file and keeps running.</p>
 
 
     </div>

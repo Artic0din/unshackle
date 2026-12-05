@@ -1724,10 +1724,32 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#the-fairplay-bridge-hook" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The FairPlay bridge hook
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#decrypting-a-cbcs-file-yourself" class="md-nav__link">
     <span class="md-ellipsis">
       
         Decrypting a cbcs file yourself
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a-playlist-whose-key-tag-unshackle-cannot-license" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A playlist whose key tag unshackle cannot license
       
     </span>
   </a>
@@ -2592,10 +2614,32 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#the-fairplay-bridge-hook" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The FairPlay bridge hook
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#decrypting-a-cbcs-file-yourself" class="md-nav__link">
     <span class="md-ellipsis">
       
         Decrypting a cbcs file yourself
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a-playlist-whose-key-tag-unshackle-cannot-license" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A playlist whose key tag unshackle cannot license
       
     </span>
   </a>
@@ -2768,6 +2812,11 @@ Two kinds of members matter: <strong>class variables</strong> that give the deta
 <td>The catalogue is anime, so metadata lookups prefer AniList. A title's own <code>anime</code> flag overrides it.</td>
 </tr>
 <tr>
+<td><code>METADATA_PROVIDER</code></td>
+<td><code>Optional[str]</code></td>
+<td>The metadata provider the catalogue resolves through, such as <code>"tmdb"</code>. Lookups try it first. It only reorders <code>metadata_providers</code> and never adds a provider the user left out. A title's own <code>metadata_provider</code> overrides it.</td>
+</tr>
+<tr>
 <td><code>DAILY</code></td>
 <td><code>bool</code></td>
 <td>The catalogue is daily/date-based, so unshackle names episodes by air date. A title's own <code>daily</code> flag overrides it.</td>
@@ -2792,12 +2841,20 @@ Two kinds of members matter: <strong>class variables</strong> that give the deta
 <li><strong>DRM license hooks</strong>: <code>get_widevine_service_certificate</code>, <code>get_widevine_license</code>,
   <code>get_playready_license</code> (delegates to Widevine by default), and
   <code>get_clearkey_license</code> (returns <code>None</code> by default). See <a href="#drm-hooks">DRM hooks</a> below.</li>
-<li><strong><code>request_input(prompt)</code></strong>: prompts the user. It goes through the remote-dl input
+<li><strong><code>request_input(prompt, qr=None)</code></strong>: prompts the user. It goes through the remote-dl input
   bridge, the REST download job relay, or the rich console.</li>
-<li><strong><code>wait_for_approval(message, check, timeout, interval=3.0)</code></strong> shows a device approval and calls <code>check</code> until it returns a value.
-  Pass pairing details with the optional <code>url</code>, <code>code</code>, and <code>expires_at</code> keyword arguments.
-  Remote session prompts and REST download jobs expose the details through <code>approval</code> while the wait is active.
-  The approval contents stay out of logs.</li>
+<li><strong><code>wait_for_approval(message, check, timeout, interval=3.0, qr=None, *, url=None, code=None, expires_at=None)</code></strong>:
+  shows a device approval, then calls <code>check</code> until it returns a value. Use it for a login that
+  the user approves on another device, such as a pair code, and pass the pairing URL, code and
+  expiry as <code>url</code>, <code>code</code> and <code>expires_at</code>. A remote session and a REST download job expose the
+  approval as a transient <code>approval</code> object while the wait runs; it never enters a log. Both methods take <code>qr</code>, the
+  text of a QR code to scan, and the terminal or UI that shows the user the message draws it.
+  When the login API gives only a PNG, <code>read_qr_image(data)</code> in <code>unshackle.core.console</code>
+  gives the text.</li>
+<li><strong><code>observe_authentication(observation)</code></strong>: reports where the login stands as an
+  <code>AuthenticationObservation</code> from <code>unshackle.core.authentication</code>: a fixed state, the auth methods,
+  and for a failure a fixed class, never free text. A remote session and a REST download job show
+  it to their owner as <code>authentication</code>; <code>wait_for_approval</code> reports a <code>timed_out</code> pairing itself.</li>
 <li><strong>Event callbacks</strong>: <code>on_segment_downloaded</code>, <code>on_track_downloaded</code>,
   <code>on_track_decrypted</code>, <code>on_track_repacked</code>, <code>on_track_multiplex</code> let a service react to
   pipeline events.</li>
@@ -2847,13 +2904,13 @@ up the objects your methods rely on:</p>
 </tr>
 </tbody>
 </table>
-<p>The constructor also resolves proxies: it reads <code>--proxy</code> and the <code>proxy_query</code> and
-<code>proxy_provider</code> context params that <code>dl</code> derives from it, consults the per-service
-<code>proxy_map</code>, and, if <code>GEOFENCE</code> is set and you did not give an explicit proxy, does a live
+<p>The constructor also resolves proxies: it reads <code>--proxy</code>, which <code>dl</code> and <code>search</code> have already
+resolved through the per-service <code>proxy_map</code>, and, if <code>GEOFENCE</code> is set and you did not give an explicit proxy, does a live
 IP check and auto-fetches a proxy to <code>GEOFENCE[0]</code> when it detects a geoblock. A
 <code>GEOBLOCK</code> hit with no <code>GEOFENCE</code> stops the run with a "not available in your region"
 error, because there is no main region to fetch a proxy for; pass <code>--proxy</code> yourself.
-A proxy whose exit is in a <code>GEOBLOCK</code> region stops the run the same way.
+A proxy whose exit is in a <code>GEOBLOCK</code> region stops the run the same way. A proxy whose exit is
+outside <code>GEOFENCE</code> logs a warning and the run continues.
 See <a href="../../guide/proxies-and-vpn/">Proxies and VPN</a>.</p>
 <div class="admonition note">
 <p class="admonition-title"><code>TrackRequest</code></p>
@@ -2935,10 +2992,23 @@ needs no <code>year</code>.</p>
 read: <code>album_artist</code>, <code>release_type</code>, <code>total_tracks</code>, <code>total_discs</code>, <code>genre</code>,
 <code>explicit</code>, <code>isrc</code>, <code>upc</code>, <code>copyright</code>, <code>label</code>, <code>lyrics</code>, <code>synced_lyrics</code>,
 <code>lyrics_suffix</code>, and <code>artwork_url</code>. Read the class for the current list. Give <code>lyrics</code> as
-plain text: the tagger embeds it as is. With <code>synced_lyrics</code> (timed LRC or TTML) and
-<code>lyrics_suffix</code> (<code>".lrc"</code>, <code>".ttml"</code>), unshackle also saves the timed lyrics beside the
-final audio file under that suffix.
+plain text: the tagger embeds it as is. With <code>synced_lyrics</code> (timed LRC, SRT or TTML) and
+<code>lyrics_suffix</code> (<code>".lrc"</code>, <code>".srt"</code>, <code>".ttml"</code>), unshackle also saves the timed lyrics beside the
+final audio file under that suffix. To make LRC or SRT text from millisecond times, use
+<code>lrc_stamp</code>, <code>cues_to_lrc</code>, <code>lrc_to_cues</code> and <code>cues_to_srt</code> from <code>unshackle.core.music</code>.
 You can set these fields in <code>get_tracks()</code> too, and a remote client gets them back.</p>
+<p>For a playlist whose songs keep the tags of their own album, give <code>position</code> (a positive integer,
+from 1) to every song. The track list, the download order and <code>-w</code> then use that number. The
+tags, the file name and the folder keep <code>track</code>, <code>disc</code> and <code>album</code>. Set it in <code>get_titles()</code>,
+because a remote client does not read it again after the listing. Such a song also needs an <code>id</code> that
+stays the same in each listing: <code>position</code> does not identify it.</p>
+<p><code>Album</code> and <code>Music</code> take the facts of the collection itself: <code>kind</code>, <code>title</code>, <code>artist</code>, <code>year</code>,
+<code>total_tracks</code>, <code>total_discs</code>, <code>artwork_url</code>, <code>total_duration</code>, <code>owner</code> and <code>description</code>. A
+remote client gets all of them. When every song has the same <code>album</code> and <code>album_artist</code>, the listing
+takes a <code>title</code>, <code>artist</code> or <code>year</code> that you do not give, and the release date, quality, genre and
+label, from the first song. The listing of any other collection, such as a playlist of single songs,
+has no line for them. <code>build_music_from_songs</code> uses the same test before it takes the title, artist, year, artwork or
+totals from the songs.</p>
 <p>The tagger also falls back to <code>Song.data</code> for fields the constructor did not get, such
 as the composer or a full release date. It reads the top level of that dict and a
 nested <code>metadata</code> sub-dict, with the nested keys winning, so either shape works. The keys
@@ -2948,8 +3018,14 @@ for example <code>artists</code> (a list) and <code>replaygain_track_gain</code>
 bitrate it offers for a <code>Song</code></strong>. The framework then selects one with its usual audio
 options, <code>-a</code>/<code>--acodec</code> and <code>--abitrate</code>, and its usual audio sorting. A movie or an
 episode uses the same options. <code>-q</code>/<code>--quality</code> sets the video height only and does not
-apply to music. <code>Audio</code> has no <code>bit_depth</code> or <code>sample_rate</code> field. Therefore <code>bitrate</code>
-separates a hi-res FLAC from a CD FLAC, and the audio sort already ranks it.</p>
+apply to music. The audio sort ranks a hi-res FLAC above a CD FLAC by <code>bitrate</code>. Set
+<code>bit_depth</code> and <code>sample_rate</code> (Hz) on each <code>Audio</code> track, and <code>--list</code> shows them as
+"24-bit / 96 kHz", so do not write that text into <code>name</code>. The same two keys in
+<code>Song.data</code> give the Hi-Res badge in the release listing.</p>
+<p>When the first song's <code>Song.data</code> has no bit depth or sample rate, or a lower one, <code>dl</code>
+copies them from the best selected lossless track (FLAC, ALAC or PCM) of the first song.
+If that changes the Quality row, <code>dl</code> shows the release header again. A lossy track
+changes nothing.</p>
 <p>A <code>Song</code> is an ordinary <code>Title</code> on the one generic download path. unshackle has no
 music-specific service API and no separate music download loop. The
 <code>GROUP_AUDIO_DOWNLOADS</code> flag, <code>get_music_track_options</code> and <code>get_music_collection_label</code>
@@ -3020,14 +3096,25 @@ delivery method in <code>Track.Descriptor</code>, which tells unshackle how to d
 <code>langcodes.Language</code>), <code>drm</code> (an optional iterable of DRM objects), <code>needs_repack</code>, and
 descriptor-specific state stashed in <code>track.data["hls"]</code> / <code>track.data["dash"]</code>. If you
 do not give a <code>name</code>, unshackle derives a human-readable name from the language.</p>
+<p>When each URL of a <code>URL</code> track costs a request, give the track an empty <code>url</code> and set
+<code>track.resolve_url</code> to a callable that returns the URL. unshackle calls it only for a
+track that it downloads. Over <code>--remote</code>, the client asks the server for the URL of
+each track it downloads, and the server calls the callable then. A track whose callable
+fails gets no URL, and its download fails.</p>
+<p>When the service has the media playlist of an HLS track as text and no playlist URL, set
+<code>track.data["hls"]["playlist_text"]</code> to the text, and set <code>url</code> to a URL that its segment URIs
+resolve against. unshackle downloads from the text and does not fetch a playlist. A <code>from_file</code>
+playlist works the same way. Over <code>--remote</code> and in an export, the text goes with the track,
+but a <code>file:</code> URL does not. The client accepts the text only as a media playlist whose segment
+URIs are absolute <code>http</code> or <code>https</code> URLs, and drops the track otherwise.</p>
 <h3 id="video"><code>Video</code><a class="headerlink" href="#video" title="Permanent link">&para;</a></h3>
 <p><code>Video</code> adds <code>codec</code>, <code>range</code>, <code>bitrate</code>, <code>width</code>, <code>height</code>, <code>fps</code>, <code>scan_type</code>, and
 closed-caption descriptors. The relevant enums:</p>
 <ul>
 <li><strong><code>Video.Codec</code></strong>: <code>AVC</code> (H.264), <code>HEVC</code> (H.265), <code>VC1</code>, <code>VP8</code>, <code>VP9</code>, <code>AV1</code>, <code>LCEVC</code>.</li>
 <li><strong><code>Video.Range</code></strong>: <code>SDR</code>, <code>HLG</code>, <code>HDR10</code>, <code>HDR10P</code> (HDR10+), <code>VIVID</code> (HDR Vivid), <code>DV</code> (Dolby
-  Vision), and <code>HYBRID</code>. <code>HYBRID</code> is special: it tells the pipeline to select both an HDR10(+) base and
-  a DV track and merge the DV RPU onto the HDR10 track with <code>dovi_tool</code> (see
+  Vision), and <code>HYBRID</code>. <code>HYBRID</code> is special: it tells the pipeline to select both an HDR10(+) or PQ HDR Vivid base and
+  a DV track and merge the DV RPU onto the base track with <code>dovi_tool</code> (see
   <a href="#dolby-vision-and-hybrid">Dolby Vision hybrid</a>).</li>
 </ul>
 <div class="admonition note">
@@ -3035,9 +3122,16 @@ closed-caption descriptors. The relevant enums:</p>
 <p>Both <code>Video</code> and <code>Audio</code> store <code>bitrate</code> in <strong>bits per second</strong> (rounded up). The
 string form displays kb/s, and <code>--vbitrate</code> and <code>--abitrate</code> compare in kb/s.</p>
 </div>
+<p>When the file of a track also holds a track of another kind, set <code>track.data["own_stream_only"] = True</code>
+on the track. The mux then takes from that file only the track of the same kind: the video of a video
+track, or the audio of an audio track. Use it for a video file with in-band audio that the
+service also gives as audio tracks, or for an audio version that comes as a whole video file.
+The value also goes to a <code>--remote</code> client. A track without it muxes everything in its file.</p>
 <h3 id="audio"><code>Audio</code><a class="headerlink" href="#audio" title="Permanent link">&para;</a></h3>
 <p><code>Audio</code> adds <code>bitrate</code>, <code>channels</code>, <code>joc</code> (Joint Object Coding, the Atmos indicator),
-and <code>descriptive</code>. <code>Audio.Codec</code> covers <code>AAC</code>, <code>AC3</code> (<code>DD</code>), <code>EC3</code> (<code>DD+</code>), <code>AC4</code>,
+<code>descriptive</code>, <code>bit_depth</code> and <code>sample_rate</code> (Hz). DASH sets <code>sample_rate</code> from
+<code>audioSamplingRate</code>, ISM from <code>SamplingRate</code>, and HLS sets both from the <code>BIT-DEPTH</code> and
+<code>SAMPLE-RATE</code> attributes when the playlist has them. A service sets <code>bit_depth</code> itself. <code>Audio.Codec</code> covers <code>AAC</code>, <code>AC3</code> (<code>DD</code>), <code>EC3</code> (<code>DD+</code>), <code>AC4</code>,
 <code>OPUS</code>, <code>OGG</code> (Vorbis), <code>DTS</code>, <code>DTSX</code>, <code>DTSHD</code>, <code>MPEGH</code>, <code>AV3A</code> (Audio Vivid), <code>ALAC</code>, <code>FLAC</code>, and <code>MP3</code>. The <code>atmos</code> property is <code>True</code> when
 <code>joc</code> is set (or when <code>extra</code> flags it).</p>
 <h3 id="subtitle"><code>Subtitle</code><a class="headerlink" href="#subtitle" title="Permanent link">&para;</a></h3>
@@ -3117,12 +3211,20 @@ and you gave no valid fallback. Always pass the title's original recorded
 language. For HLS, <code>to_tracks</code> uses this fallback directly for the primary track,
 because HLS variants carry no language.</p>
 </div>
+<p>DASH and HLS <code>to_tracks</code> skip a Representation or variant whose codec unshackle does not
+know, and log one warning with its codec string. They raise <code>ValueError</code> only when they skip at
+least one and no track is left.</p>
 <h3 id="segment-filtering-hooks">Segment-filtering hooks<a class="headerlink" href="#segment-filtering-hooks" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>HLS</strong>: set <code>track.OnSegmentFilter(segment)</code> to drop unwanted segments (ads/bumpers).
-  A dropped segment is invisible to the whole download: unshackle ignores its <code>EXT-X-KEY</code>
-  and its <code>EXT-X-DISCONTINUITY</code>, so a clear ad break inside an encrypted track does
-  not disturb decryption.</li>
+  An <code>EXT-X-KEY</code> applies to each later segment until the next <code>EXT-X-KEY</code> with the same
+  <code>KEYFORMAT</code>, or with another <code>METHOD</code>, also when the filter or <code>--sample</code> drops the segment
+  that carries it. <code>METHOD=NONE</code> ends every <code>EXT-X-KEY</code>. unshackle ignores an <code>EXT-X-KEY</code> that
+  applies to dropped segments only: no licence, no request and no new decryption. It also
+  ignores the <code>EXT-X-DISCONTINUITY</code> of a dropped segment. A dropped ad break thus does not
+  disturb decryption when the playlist repeats the <code>EXT-X-KEY</code> of the title after the break.
+  Without the repeat, the segments after the break take the <code>EXT-X-KEY</code> of the ads, and
+  <code>METHOD=NONE</code> there makes them clear.</li>
 <li><strong>DASH</strong>: pass a <code>period_filter</code> callable to <code>to_tracks</code> to drop whole periods.
   unshackle automatically drops the caching-breadth periods that some services send, and the non-<code>content</code> segment types.</li>
 </ul>
@@ -3134,12 +3236,16 @@ because HLS variants carry no language.</p>
   When a period's fragment timeline starts again near 0, as in a stitched ad stream that
   packages each part of the title on its own, the merge moves that period to follow the
   periods it keeps before it. A timeline that continues is not changed, so the gaps of filtered ad
-  periods stay in it. Plain WebVTT periods and HLS subtitles across <code>EXT-X-DISCONTINUITY</code> blocks
+  periods stay in it. Audio that runs past a period join is cut where the next period
+  starts. Plain WebVTT periods and HLS subtitles across <code>EXT-X-DISCONTINUITY</code> blocks
   get the same treatment: fVTT through its tfdt, and WebVTT through its cue times, which move to
   the block's playlist start when that puts more cues inside the block.</li>
 <li><strong>HLS</strong> re-fetches the media playlist at download time, recovers <code>SUPPLEMENTAL-CODECS</code>
   from raw text (python-m3u8 drops it) to detect Dolby Vision composite streams, and uses
   the media-sequence-number IV for AES-128 keys that have no explicit IV.</li>
+<li><strong>Segments</strong> of each format: unshackle inflates a segment body that is one whole gzip member
+  before the merge, up to a size limit. A CDN can send such a body with no <code>Content-Encoding</code>
+  header. Any other body stays as it is, such as AES-128 ciphertext that starts with the gzip magic.</li>
 <li><strong>ISM</strong> has no list of segments and no init segments: the parser synthesizes segment URLs
   from the <code>&lt;c&gt;</code> fragment timeline, and rebuilds a <code>moov</code>/<code>ftyp</code> init box from <code>CodecPrivateData</code>
   (supported for AVC, HEVC, DV-over-HEVC, AAC, EC-3, and TTML). A track id covers the manifest
@@ -3148,7 +3254,7 @@ because HLS variants carry no language.</p>
 </ul>
 <h2 id="drm-hooks">DRM hooks<a class="headerlink" href="#drm-hooks" title="Permanent link">&para;</a></h2>
 <p>If a track carries DRM, the framework licenses and decrypts it, but it needs your
-service to talk to the platform's license server. unshackle recognizes six DRM systems:</p>
+service to talk to the platform's license server. unshackle recognizes six DRM classes:</p>
 <table>
 <thead>
 <tr>
@@ -3170,7 +3276,7 @@ service to talk to the platform's license server. unshackle recognizes six DRM s
 </tr>
 <tr>
 <td><code>ClearKeyCENC</code></td>
-<td>W3C <code>org.w3.clearkey</code> over CENC</td>
+<td>W3C <code>org.w3.clearkey</code> or W3C common PSSH over CENC</td>
 <td>JSON KID request → JWK set; no CDM</td>
 </tr>
 <tr>
@@ -3179,14 +3285,14 @@ service to talk to the platform's license server. unshackle recognizes six DRM s
 <td>content key fetched directly from a URI; no CDM, no challenge</td>
 </tr>
 <tr>
-<td><code>MonaLisa</code></td>
-<td>Proprietary WASM DRM</td>
-<td>keys extracted locally; no license server</td>
+<td><code>CustomDRM</code></td>
+<td>a system that a DRM plugin adds</td>
+<td><code>CustomDRM("&lt;plugin id&gt;", kids=..., data=...)</code>. For a plugin that holds its key, put the key in <code>data</code>. For a plugin that licenses locally, put only the data the plugin reads: unshackle licenses it at the licence step. The plugin decrypts. Its README names the <code>data</code> it reads</td>
 </tr>
 <tr>
-<td><code>BlowfishStripe</code></td>
-<td>Blowfish CBC stripe cipher</td>
-<td>the service gives the per-track key; no CDM, no license server</td>
+<td><code>ClearKeyCTR</code></td>
+<td>AES-128-CTR over a whole file</td>
+<td>the service gives the IV and licenses the content key at the licence step; no CDM, no license server</td>
 </tr>
 </tbody>
 </table>
@@ -3229,11 +3335,60 @@ needs:</p>
 <td>dict / str / bytes / <code>None</code></td>
 <td>For <code>ClearKeyCENC</code>; return <code>None</code> to let the framework POST to the manifest <code>Laurl</code>.</td>
 </tr>
+<tr>
+<td><code>get_fairplay_bridge_license(title, track, challenge, drm_system)</code></td>
+<td>license</td>
+<td>Optional, not on the base class. Licenses a FairPlay-only HLS track; see <a href="#the-fairplay-bridge-hook">The FairPlay bridge hook</a>.</td>
+</tr>
 </tbody>
 </table>
 <p>You do not open CDM sessions or operate shaka-packager yourself. The <code>Widevine</code>/<code>PlayReady</code>
 classes drive the CDM handshake and call the decryption backend. Your hook is only the
 "send this challenge, give me back the license" step.</p>
+<h3 id="the-fairplay-bridge-hook">The FairPlay bridge hook<a class="headerlink" href="#the-fairplay-bridge-hook" title="Permanent link">&para;</a></h3>
+<p>unshackle has no FairPlay CDM and never sends a FairPlay challenge. For a FairPlay-only track it can send a PlayReady or Widevine challenge for the KIDs of the init segments to the licence server of the platform, which works only when that server issues the same content key to PlayReady or Widevine. The bridge runs only for a service that defines
+<code>get_fairplay_bridge_license</code>. The base class does not define it.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_fairplay_bridge_license</span><span class="p">(</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">challenge</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">,</span> <span class="n">title</span><span class="p">:</span> <span class="n">Title_T</span><span class="p">,</span> <span class="n">track</span><span class="p">:</span> <span class="n">AnyTrack</span><span class="p">,</span> <span class="n">drm_system</span><span class="p">:</span> <span class="nb">str</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span> <span class="o">|</span> <span class="nb">str</span><span class="p">:</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">    </span><span class="sd">"""The licence server of this platform issues the content keys of its FairPlay-only tracks to PlayReady."""</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>    <span class="n">licence</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_playready_license</span> <span class="k">if</span> <span class="n">drm_system</span> <span class="o">==</span> <span class="s2">"playready"</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_widevine_license</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>    <span class="k">return</span> <span class="n">licence</span><span class="p">(</span><span class="n">challenge</span><span class="o">=</span><span class="n">challenge</span><span class="p">,</span> <span class="n">title</span><span class="o">=</span><span class="n">title</span><span class="p">,</span> <span class="n">track</span><span class="o">=</span><span class="n">track</span><span class="p">)</span>
+</span></code></pre></div>
+<ul>
+<li><code>drm_system</code> is <code>"playready"</code> or <code>"widevine"</code>. The hook must accept it.</li>
+<li>The hook can also declare the arguments of the licence callback of that system: <code>pssh</code> for Widevine,
+  <code>pssh_b64</code> for PlayReady, and <code>session_id</code>. It gets only the arguments that it declares.</li>
+<li>The key IDs are on the DRM object of the track (<code>track.drm[0].kids</code>) when the hook runs. A service that
+  needs its own request shape builds the request in the hook.</li>
+<li>The challenge of every other track goes to <code>get_playready_license</code> or <code>get_widevine_license</code>, as before.</li>
+</ul>
+<p>The DRM system of the challenge is the <code>drm_preference</code> of the track, else the system of the configured
+CDM. For a licence server that issues the content key to one system only, set <code>drm_preference</code> on the
+FairPlay-only tracks in <code>get_tracks()</code>:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">for</span> <span class="n">track</span> <span class="ow">in</span> <span class="n">tracks</span><span class="o">.</span><span class="n">videos</span> <span class="o">+</span> <span class="n">tracks</span><span class="o">.</span><span class="n">audio</span><span class="p">:</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="k">if</span> <span class="ow">not</span> <span class="n">track</span><span class="o">.</span><span class="n">drm</span><span class="p">:</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>        <span class="n">track</span><span class="o">.</span><span class="n">drm_preference</span> <span class="o">=</span> <span class="s2">"playready"</span>
+</span></code></pre></div>
+<p>Without the hook, no challenge goes to the licence server for a FairPlay-only track, and <code>dl</code> leaves
+such a track out of the selection:</p>
+<ul>
+<li>After the selection and the deferred DRM load, <code>dl</code> checks each selected video and audio track that has
+  no DRM object. An HLS track costs one request for its media playlist. A DASH track is FairPlay-only when
+  its <code>ContentProtection</code> elements name only DRM systems that unshackle cannot license and its init segment
+  has no Widevine or PlayReady <code>pssh</code>.</li>
+<li><code>dl</code> removes each FairPlay-only track and selects again, so the run takes the next best track that
+  licenses. It logs one line for each title: <code>Left out 2 FairPlay-only tracks: EXAMPLE has no FairPlay bridge hook</code>.</li>
+<li>When a quality, range or codec flag matches only FairPlay-only tracks, the second selection skips the
+  title with its usual reason, and <code>--best-available</code> takes its usual fallback. When each selected video
+  or each selected audio track is FairPlay-only, <code>dl</code> skips the title.</li>
+<li><code>--list</code> shows every track and checks none. An import is not checked, because its export holds the
+  content keys.</li>
+<li>With the hook, <code>dl</code> still leaves out FairPlay-only DASH tracks, because the bridge works for HLS only.
+  The line then reads <code>Left out 1 FairPlay-only track: DASH has no FairPlay bridge</code>.</li>
+</ul>
+<p>A licence server that does not issue the content key refuses the challenge, and can flag the device. Test
+the route with a licence-only run (<code>--cdm-only --skip-dl</code>) before a service relies on it.</p>
 <h3 id="decrypting-a-cbcs-file-yourself">Decrypting a cbcs file yourself<a class="headerlink" href="#decrypting-a-cbcs-file-yourself" title="Permanent link">&para;</a></h3>
 <p>Some tracks cannot use the framework's decryption: a single cbcs file whose sample entries share
 a zero default KID, or a sample entry whose content key no CDM can license and only a separate
@@ -3246,11 +3401,68 @@ process can use. For these, set no <code>drm</code> on the track and override tw
   full-sample cbcs only, not pattern encryption.</li>
 </ul>
 <p>When the download of the track ends, unshackle calls <code>unshackle.core.drm.cbcs.decrypt_file</code>, and
-the progress row shows "Decrypting". Your <code>on_track_downloaded</code> runs before this and gets the
-encrypted file. <code>decrypt_file</code> writes the plaintext back in place and removes the
-protection boxes, so the muxer reads a clear file. In a remote session <code>get_sample_decrypter</code>
+the progress row shows "Decrypting". <code>decrypt_file</code> writes the plaintext back in place and removes the
+protection boxes, so the muxer reads a clear file. Then your <code>on_track_decrypted</code> runs with <code>drm</code> set
+to <code>None</code>, and after it your <code>on_track_downloaded</code> runs and gets the clear file. In a remote session <code>get_sample_decrypter</code>
 runs on the server: the client sends the samples through the <code>samples</code> route, so a decrypter
 that needs a process on the server also works for a remote client.</p>
+<h3 id="a-playlist-whose-key-tag-unshackle-cannot-license">A playlist whose key tag unshackle cannot license<a class="headerlink" href="#a-playlist-whose-key-tag-unshackle-cannot-license" title="Permanent link">&para;</a></h3>
+<p>A media playlist can name only a key system that unshackle does not read, such as an <code>skd://</code> key
+over cbcs media, while the licence server of the platform also issues the same content key over
+PlayReady or Widevine. <code>HLS.download_track</code> licenses such a track when all of these conditions are true:</p>
+<ul>
+<li>The service has the <a href="#the-fairplay-bridge-hook">FairPlay bridge hook</a>.</li>
+<li>The track has no DRM object.</li>
+<li>Every <code>EXT-X-KEY</code> of its media playlist is <code>SAMPLE-AES</code> or <code>SAMPLE-AES-CTR</code> for a DRM system
+  unshackle cannot license, or <code>METHOD=NONE</code>. A segment under <code>METHOD=NONE</code> must have an init segment
+  that no encrypted segment uses: a decrypter that reads the encrypted init segment decrypts the clear
+  samples too. A tag with <code>KEYFORMAT="identity"</code>, or with no <code>KEYFORMAT</code>, names no DRM system: each
+  encrypted segment also needs a tag of a DRM system.</li>
+<li>The <code>drm_preference</code> of the track, or else the configured CDM, is PlayReady or Widevine.</li>
+<li>The init segment (<code>EXT-X-MAP</code>) of the track names a key ID in its <code>tenc</code> box. When the <code>tenc</code> key ID is all
+  zeros, the playlist must have one key URI, and each init segment under the key tag must give the same
+  key ID: its <code>tenc</code> key ID, or else the one key ID that its <code>pssh</code> boxes name. A clear init segment,
+  such as the one of a clear lead or tail, does not count. MPEG-TS media has no init segment.</li>
+<li>The init segment does not change without an <code>EXT-X-DISCONTINUITY</code>.</li>
+</ul>
+<p>The download reads the key ID from the init segment, builds a DRM object for that DRM system with
+<code>drm_stub</code>, and sends the challenge to the hook. Over <code>--remote</code> the tracks reply tells the client that
+the service on the server has the hook. The server reads the same key ID at the licence step, accepts
+the DRM object of the client and sends the challenge to the hook of its service. A server that cannot
+read the key ID refuses the challenge. A licence that gives no content key stops the track before it
+downloads a segment. With the server CDM, the batch licence names the key IDs that the server read, so an
+answer without their content keys stops the track in the same way. A content key that does not decode
+the downloaded track stops the track with an error, and unshackle keeps no output file.</p>
+<p>unshackle reads one key ID from each init segment. So it licenses a playlist that changes its content key
+correctly only when each content key has its own init segment with a real <code>tenc</code> key ID, after an
+<code>EXT-X-DISCONTINUITY</code>. When the first key ID is real, the download also reads the <code>tenc</code> key ID of
+each other init segment of the encrypted segments, and licenses each real key ID in its own licence step. A
+PlayReady DRM object then has one header for each key ID, because the header of <code>drm_stub</code> holds
+one key ID. A key ID that gets no content key stops the track before it downloads a segment. An
+init segment that gives no real key ID does not count.</p>
+<p>A service that must choose the DRM system itself, or one that knows the key ID, puts the DRM object
+on the track:</p>
+<ol>
+<li>Read the key ID from the init segment of the encrypted segments. <code>HLS.get_track_kid_from_init</code> returns it
+   for the track, a reader of init segments (<code>HLS.init_reader(playlist, session)</code>) and that init segment.</li>
+<li>Put a DRM object that names the key ID on the track: <code>drm_stub</code> from <code>unshackle.core.drm.cenc</code>
+   with <code>"playready"</code> or <code>"widevine"</code> and the key ID. When only one of the two systems issues the
+   content key, also set <code>track.drm_preference</code> to it.</li>
+<li>Let your licence callback send the challenge to the server that issues that key.</li>
+</ol>
+<p><code>drm_stub</code> builds the header from the key ID alone, so this works with a licence server that goes
+by the key ID, not with one that checks a header a packager signed. A platform can issue the
+content key of one package of a title and refuse another. When a track carries a Widevine or PlayReady DRM
+object and every <code>EXT-X-KEY</code> of its playlist is <code>SAMPLE-AES</code> or <code>SAMPLE-AES-CTR</code> for a key system
+unshackle cannot license, or <code>METHOD=NONE</code> under the same condition, <code>HLS.drop_unsupported_keys</code> removes the
+tags from the parsed playlist.
+The download then licenses and decrypts the track with the DRM object of the track. This works for
+one content key per track: the key changes of the playlist go with the tags. This limit also
+applies to a DRM object that the download builds. Any other track stops with
+<code>None of the key systems are supported</code> before it downloads a segment.</p>
+<p>A DASH track with no DRM object stops with the same error when its init segment has an encrypted
+sample entry. A DASH track with no init segment stops after the download when the file has one, and
+unshackle deletes the file. A service sample decrypter turns off both checks.</p>
 <h3 id="how-unshackle-chooses-a-cdm-and-finds-keys">How unshackle chooses a CDM and finds keys<a class="headerlink" href="#how-unshackle-chooses-a-cdm-and-finds-keys" title="Permanent link">&para;</a></h3>
 <p>CDM selection is config-driven: the <code>cdm</code> map resolves a service tag (and optionally the
 track quality or DRM type) to a device name, which <code>load_cdm</code> instantiates as a local
@@ -3267,9 +3479,9 @@ HLS and DASH streams that carry a valid DV RPU but advertise plain HEVC, with DV
 supplemental codecs (<code>dv_compatible_bitstream</code>). <code>--list</code> shows such a track as <code>HDR10+DV</code> or <code>HDR10P+DV</code>.
 A service sets <code>hdr10_base</code> on a DV track that has an HDR10 base layer (DV profile 8.1), and <code>--list</code> shows it as <code>DV+HDR10</code>.
 The HLS and DASH parsers set <code>stereo</code> on a stereoscopic 3D (MV-HEVC) track: an HLS <code>REQ-VIDEO-LAYOUT</code> that names <code>CH-STEREO</code>, or a DV profile 20 codec. <code>--list</code> shows it as <code>3D</code>.
-<strong>Hybrid</strong> processing (<code>Video.Range.HYBRID</code>) selects an HDR10(+) base and a DV donor,
+<strong>Hybrid</strong> processing (<code>Video.Range.HYBRID</code>) selects an HDR10(+) or PQ HDR Vivid base and a DV donor,
 extracts the RPU with <code>dovi_tool</code>, and injects it onto the base layer, to make a single
-track that carries both HDR10 metadata and the DV RPU. Both are automatic once the
+track that carries both the base metadata and the DV RPU. Both are automatic once the
 pipeline selects the right tracks. A service only needs to give accurate ranges.</p>
 <p>The fixup replaces the track file with a raw HEVC file. A raw HEVC file has no duration and
 FFmpeg cannot seek in it. When a hybrid base also gets the fixup, the pipeline keeps the
@@ -3290,50 +3502,52 @@ prepared, all derived from the Click context (<code>ctx</code>) that <code>dl</c
   everywhere. (unshackle also ships an rnet-based TLS-fingerprinting HTTP session that the
   newer <code>session()</code> factory uses and that the <code>network</code> config key configures.)</li>
 <li><strong><code>self.credential</code></strong>: the active <code>Credential</code> (<code>username:password[:extra]</code>), populated
-  by <code>authenticate</code>. unshackle uses its <code>sha1</code> as the account hash for cache keys.</li>
+  by <code>authenticate</code>. unshackle uses its <code>sha1</code> as the account hash for cache keys. A login
+  with cookies only uses a hash of the path of its cookie file.</li>
 <li><strong><code>self.cache</code></strong>: a generic <code>Cacher</code>: JSON key/value storage under the service's cache
   dir, with CRC32 integrity checks, versioning, and optional expiry (auto-derived from a
   JWT <code>exp</code> claim when present). Good for auth tokens and API responses.</li>
 <li><strong><code>self.title_cache</code></strong>: a <code>TitleCacher</code> that wraps <code>get_titles</code> results, keyed by title
   ID, region, and account hash. It serves fresh data within <code>title_cache_time</code>, falls back
   to stale data within <code>title_cache_max_retention</code> when an API call fails, and <code>--no-cache</code>
-  bypasses it.</li>
+  bypasses it. If you put the cookies of a different account into the same cookie file, use
+  <code>--reset-cache</code> once.</li>
 <li><strong><code>self.track_request</code></strong>: the <code>TrackRequest</code> describing what the user asked for
   (codecs, ranges, best-available), for use inside <code>get_tracks</code>.</li>
 </ul>
 <div class="admonition example">
 <p class="admonition-title">A minimal service skeleton</p>
-<div class="language-python highlight"><span class="filename">services/EXMP/__init__.py</span><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unshackle.core.service</span><span class="w"> </span><span class="kn">import</span> <span class="n">Service</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unshackle.core.manifests</span><span class="w"> </span><span class="kn">import</span> <span class="n">DASH</span>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unshackle.core.titles</span><span class="w"> </span><span class="kn">import</span> <span class="n">Movie</span><span class="p">,</span> <span class="n">Movies</span>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>
-</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>
-</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="k">class</span><span class="w"> </span><span class="nc">EXMP</span><span class="p">(</span><span class="n">Service</span><span class="p">):</span>
-</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>    <span class="n">ALIASES</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"example"</span><span class="p">,)</span>
-</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>    <span class="n">GEOFENCE</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"us"</span><span class="p">,)</span>
-</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>
-</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_titles</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Movies</span><span class="p">:</span>
-</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>        <span class="n">data</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">session</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="sa">f</span><span class="s2">"https://api.example.com/title/</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">title</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span><span class="o">.</span><span class="n">json</span><span class="p">()</span>
-</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>        <span class="k">return</span> <span class="n">Movies</span><span class="p">([</span>
-</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>            <span class="n">Movie</span><span class="p">(</span>
-</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>                <span class="n">id_</span><span class="o">=</span><span class="n">data</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span>
-</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a>                <span class="n">service</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="p">,</span>
-</span><span id="__span-4-16"><a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a>                <span class="n">name</span><span class="o">=</span><span class="n">data</span><span class="p">[</span><span class="s2">"name"</span><span class="p">],</span>
-</span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a>                <span class="n">year</span><span class="o">=</span><span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"year"</span><span class="p">),</span>
-</span><span id="__span-4-18"><a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a>                <span class="n">language</span><span class="o">=</span><span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"language"</span><span class="p">),</span>
-</span><span id="__span-4-19"><a id="__codelineno-4-19" name="__codelineno-4-19" href="#__codelineno-4-19"></a>            <span class="p">)</span>
-</span><span id="__span-4-20"><a id="__codelineno-4-20" name="__codelineno-4-20" href="#__codelineno-4-20"></a>        <span class="p">])</span>
-</span><span id="__span-4-21"><a id="__codelineno-4-21" name="__codelineno-4-21" href="#__codelineno-4-21"></a>
-</span><span id="__span-4-22"><a id="__codelineno-4-22" name="__codelineno-4-22" href="#__codelineno-4-22"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_tracks</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">title</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"Tracks"</span><span class="p">:</span>
-</span><span id="__span-4-23"><a id="__codelineno-4-23" name="__codelineno-4-23" href="#__codelineno-4-23"></a>        <span class="n">mpd_url</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">session</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="o">...</span><span class="p">)</span><span class="o">.</span><span class="n">json</span><span class="p">()[</span><span class="s2">"manifest"</span><span class="p">]</span>
-</span><span id="__span-4-24"><a id="__codelineno-4-24" name="__codelineno-4-24" href="#__codelineno-4-24"></a>        <span class="n">mpd</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">session</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">mpd_url</span><span class="p">)</span><span class="o">.</span><span class="n">text</span>
-</span><span id="__span-4-25"><a id="__codelineno-4-25" name="__codelineno-4-25" href="#__codelineno-4-25"></a>        <span class="k">return</span> <span class="n">DASH</span><span class="o">.</span><span class="n">from_text</span><span class="p">(</span><span class="n">mpd</span><span class="p">,</span> <span class="n">mpd_url</span><span class="p">)</span><span class="o">.</span><span class="n">to_tracks</span><span class="p">(</span><span class="n">language</span><span class="o">=</span><span class="n">title</span><span class="o">.</span><span class="n">language</span><span class="p">)</span>
-</span><span id="__span-4-26"><a id="__codelineno-4-26" name="__codelineno-4-26" href="#__codelineno-4-26"></a>
-</span><span id="__span-4-27"><a id="__codelineno-4-27" name="__codelineno-4-27" href="#__codelineno-4-27"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_chapters</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">title</span><span class="p">):</span>
-</span><span id="__span-4-28"><a id="__codelineno-4-28" name="__codelineno-4-28" href="#__codelineno-4-28"></a>        <span class="k">return</span> <span class="p">[]</span>
-</span><span id="__span-4-29"><a id="__codelineno-4-29" name="__codelineno-4-29" href="#__codelineno-4-29"></a>
-</span><span id="__span-4-30"><a id="__codelineno-4-30" name="__codelineno-4-30" href="#__codelineno-4-30"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_widevine_license</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">challenge</span><span class="p">,</span> <span class="n">title</span><span class="p">,</span> <span class="n">track</span><span class="p">):</span>
-</span><span id="__span-4-31"><a id="__codelineno-4-31" name="__codelineno-4-31" href="#__codelineno-4-31"></a>        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">session</span><span class="o">.</span><span class="n">post</span><span class="p">(</span><span class="s2">"https://lic.example.com/wv"</span><span class="p">,</span> <span class="n">data</span><span class="o">=</span><span class="n">challenge</span><span class="p">)</span><span class="o">.</span><span class="n">content</span>
+<div class="language-python highlight"><span class="filename">services/EXMP/__init__.py</span><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unshackle.core.service</span><span class="w"> </span><span class="kn">import</span> <span class="n">Service</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unshackle.core.manifests</span><span class="w"> </span><span class="kn">import</span> <span class="n">DASH</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">unshackle.core.titles</span><span class="w"> </span><span class="kn">import</span> <span class="n">Movie</span><span class="p">,</span> <span class="n">Movies</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>
+</span><span id="__span-6-6"><a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a><span class="k">class</span><span class="w"> </span><span class="nc">EXMP</span><span class="p">(</span><span class="n">Service</span><span class="p">):</span>
+</span><span id="__span-6-7"><a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a>    <span class="n">ALIASES</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"example"</span><span class="p">,)</span>
+</span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a>    <span class="n">GEOFENCE</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"us"</span><span class="p">,)</span>
+</span><span id="__span-6-9"><a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a>
+</span><span id="__span-6-10"><a id="__codelineno-6-10" name="__codelineno-6-10" href="#__codelineno-6-10"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_titles</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Movies</span><span class="p">:</span>
+</span><span id="__span-6-11"><a id="__codelineno-6-11" name="__codelineno-6-11" href="#__codelineno-6-11"></a>        <span class="n">data</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">session</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="sa">f</span><span class="s2">"https://api.example.com/title/</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">title</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span><span class="o">.</span><span class="n">json</span><span class="p">()</span>
+</span><span id="__span-6-12"><a id="__codelineno-6-12" name="__codelineno-6-12" href="#__codelineno-6-12"></a>        <span class="k">return</span> <span class="n">Movies</span><span class="p">([</span>
+</span><span id="__span-6-13"><a id="__codelineno-6-13" name="__codelineno-6-13" href="#__codelineno-6-13"></a>            <span class="n">Movie</span><span class="p">(</span>
+</span><span id="__span-6-14"><a id="__codelineno-6-14" name="__codelineno-6-14" href="#__codelineno-6-14"></a>                <span class="n">id_</span><span class="o">=</span><span class="n">data</span><span class="p">[</span><span class="s2">"id"</span><span class="p">],</span>
+</span><span id="__span-6-15"><a id="__codelineno-6-15" name="__codelineno-6-15" href="#__codelineno-6-15"></a>                <span class="n">service</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="p">,</span>
+</span><span id="__span-6-16"><a id="__codelineno-6-16" name="__codelineno-6-16" href="#__codelineno-6-16"></a>                <span class="n">name</span><span class="o">=</span><span class="n">data</span><span class="p">[</span><span class="s2">"name"</span><span class="p">],</span>
+</span><span id="__span-6-17"><a id="__codelineno-6-17" name="__codelineno-6-17" href="#__codelineno-6-17"></a>                <span class="n">year</span><span class="o">=</span><span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"year"</span><span class="p">),</span>
+</span><span id="__span-6-18"><a id="__codelineno-6-18" name="__codelineno-6-18" href="#__codelineno-6-18"></a>                <span class="n">language</span><span class="o">=</span><span class="n">data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"language"</span><span class="p">),</span>
+</span><span id="__span-6-19"><a id="__codelineno-6-19" name="__codelineno-6-19" href="#__codelineno-6-19"></a>            <span class="p">)</span>
+</span><span id="__span-6-20"><a id="__codelineno-6-20" name="__codelineno-6-20" href="#__codelineno-6-20"></a>        <span class="p">])</span>
+</span><span id="__span-6-21"><a id="__codelineno-6-21" name="__codelineno-6-21" href="#__codelineno-6-21"></a>
+</span><span id="__span-6-22"><a id="__codelineno-6-22" name="__codelineno-6-22" href="#__codelineno-6-22"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_tracks</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">title</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"Tracks"</span><span class="p">:</span>
+</span><span id="__span-6-23"><a id="__codelineno-6-23" name="__codelineno-6-23" href="#__codelineno-6-23"></a>        <span class="n">mpd_url</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">session</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="o">...</span><span class="p">)</span><span class="o">.</span><span class="n">json</span><span class="p">()[</span><span class="s2">"manifest"</span><span class="p">]</span>
+</span><span id="__span-6-24"><a id="__codelineno-6-24" name="__codelineno-6-24" href="#__codelineno-6-24"></a>        <span class="n">mpd</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">session</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">mpd_url</span><span class="p">)</span><span class="o">.</span><span class="n">text</span>
+</span><span id="__span-6-25"><a id="__codelineno-6-25" name="__codelineno-6-25" href="#__codelineno-6-25"></a>        <span class="k">return</span> <span class="n">DASH</span><span class="o">.</span><span class="n">from_text</span><span class="p">(</span><span class="n">mpd</span><span class="p">,</span> <span class="n">mpd_url</span><span class="p">)</span><span class="o">.</span><span class="n">to_tracks</span><span class="p">(</span><span class="n">language</span><span class="o">=</span><span class="n">title</span><span class="o">.</span><span class="n">language</span><span class="p">)</span>
+</span><span id="__span-6-26"><a id="__codelineno-6-26" name="__codelineno-6-26" href="#__codelineno-6-26"></a>
+</span><span id="__span-6-27"><a id="__codelineno-6-27" name="__codelineno-6-27" href="#__codelineno-6-27"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_chapters</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">title</span><span class="p">):</span>
+</span><span id="__span-6-28"><a id="__codelineno-6-28" name="__codelineno-6-28" href="#__codelineno-6-28"></a>        <span class="k">return</span> <span class="p">[]</span>
+</span><span id="__span-6-29"><a id="__codelineno-6-29" name="__codelineno-6-29" href="#__codelineno-6-29"></a>
+</span><span id="__span-6-30"><a id="__codelineno-6-30" name="__codelineno-6-30" href="#__codelineno-6-30"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_widevine_license</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">challenge</span><span class="p">,</span> <span class="n">title</span><span class="p">,</span> <span class="n">track</span><span class="p">):</span>
+</span><span id="__span-6-31"><a id="__codelineno-6-31" name="__codelineno-6-31" href="#__codelineno-6-31"></a>        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">session</span><span class="o">.</span><span class="n">post</span><span class="p">(</span><span class="s2">"https://lic.example.com/wv"</span><span class="p">,</span> <span class="n">data</span><span class="o">=</span><span class="n">challenge</span><span class="p">)</span><span class="o">.</span><span class="n">content</span>
 </span></code></pre></div>
 <p>The directory name (<code>EXMP</code>) must match the class name exactly. That stem is the
 service tag. Put your service in one of the <code>directories.services</code> paths.</p>

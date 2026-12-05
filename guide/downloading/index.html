@@ -3298,7 +3298,9 @@ list. Without it, unshackle picks the <strong>best available</strong> resolution
 <p class="admonition-title">16:9 canvas matching</p>
 <p>Resolution matching is by track <strong>height</strong> first. If no track height matches exactly,
 unshackle falls back to a 16:9-canvas match, so <code>-q 1080</code> also selects an
-anamorphic <code>1920×804</code> track (computed as <code>int(width × 9 / 16)</code>). unshackle applies the
+anamorphic <code>1920×804</code> track (computed as <code>int(width × 9 / 16)</code>). A padded or cropped encode
+also matches its standard resolution, the nearest standard height within 10%, so <code>-q 1080</code>
+selects a <code>2048×1088</code> track. unshackle applies the
 fallback to each range and codec on its own. A service that crops only its HDR10 tracks
 therefore keeps its <code>3840×1920</code> HDR10 track, even when another range has an exact
 <code>2160</code> height match.</p>
@@ -3325,7 +3327,7 @@ therefore keeps its <code>3840×1920</code> HDR10 track, even when another range
 </table>
 <p>A <code>quality</code> in the config counts as a requested resolution. When <code>--best-available</code> finds none of the
 requested resolutions, <code>--worst</code> also picks from the lowest resolution. In hybrid mode, that is the
-lowest resolution that has an HDR10 or HDR10+ base.</p>
+lowest resolution that has an HDR10, HDR10+ or HDR Vivid base.</p>
 <div class="language-shell highlight"><span class="filename">Never fail on a missing resolution</span><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-q<span class="w"> </span><span class="m">2160</span><span class="w"> </span>--best-available<span class="w"> </span>EXAMPLE<span class="w"> </span>0ABC123
 </span></code></pre></div>
 <h2 id="video-codec-and-colour-range">Video codec and colour range<a class="headerlink" href="#video-codec-and-colour-range" title="Permanent link">&para;</a></h2>
@@ -3417,7 +3419,7 @@ alone, so unshackle selects it only when you ask for it with <code>-v LCEVC</cod
 </tr>
 <tr>
 <td><code>HYBRID</code></td>
-<td>Fetch both an HDR10/HDR10+ base and a DV track, then merge them</td>
+<td>Fetch both an HDR10/HDR10+/HDR Vivid base and a DV track, then merge them</td>
 </tr>
 </tbody>
 </table>
@@ -3463,17 +3465,19 @@ MP4, see <a href="../output-and-naming/#3d-output">3D output</a>.</p>
 <div class="admonition warning">
 <p class="admonition-title">HYBRID requires dovi_tool</p>
 <p><code>-r HYBRID</code> makes a single hybrid track by injecting the Dolby Vision RPU
-metadata onto an HDR10/HDR10+ base layer with <strong>dovi_tool</strong>.
+metadata onto an HDR10/HDR10+/HDR Vivid base layer with <strong>dovi_tool</strong>.
 It requires the <code>dovi_tool</code> binary, resolved from unshackle's <code>binaries/</code> folder,
-the <code>binaries</code> folder of your user data directory, or your <code>PATH</code>. A hybrid needs a DV track plus an HDR10 or
-HDR10+ base. With no DV track, the title fails, unless you add <code>--generate-dv</code> (see below).
-When HDR10+ is present, unshackle prefers it over HDR10 as the base layer. The base must be
-HEVC; a title whose HDR10/HDR10+ tracks are all in another codec fails before it downloads.
+the <code>binaries</code> folder of your user data directory, or your <code>PATH</code>. A hybrid needs a DV track plus an HDR10,
+HDR10+ or HDR Vivid base. With no DV track, the title fails, unless you add <code>--generate-dv</code> (see below).
+unshackle prefers HDR10+ as the base layer, then HDR10. It uses an HDR Vivid track only when the title has
+no HEVC HDR10 or HDR10+ track, and only a track with a PQ base. The base and the DV track must have the
+same frame rate, and the DV track must not be profile 8.4 (HLG). The base must be
+HEVC; a title whose HDR10/HDR10+/HDR Vivid tracks are all in another codec fails before it downloads.
 If the hybrid step fails for one resolution, unshackle logs an error, skips that resolution
 and goes on with the other resolutions of the title. When no hybrid file at all was made,
 the title fails.</p>
-<p>A track that is <code>DV+HDR10P</code>, <code>HDR10+DV</code> or <code>HDR10P+DV</code> in <code>--list</code> already carries Dolby Vision and an HDR10
-or HDR10+ base, so it is already a hybrid. At a resolution that has one, <code>-r HYBRID</code> selects it
+<p>A track that is <code>DV+HDR10P</code>, <code>HDR10+DV</code>, <code>HDR10P+DV</code> or <code>VIVID+DV</code> in <code>--list</code> already carries Dolby Vision and
+an HDR10, HDR10+ or PQ HDR Vivid base, so it is already a hybrid. At a resolution that has one, <code>-r HYBRID</code> selects it
 and muxes it as it is, with no base track and no dovi_tool step. A track that carries HDR10+
 comes first, then the highest bitrate (the lowest with <code>--worst</code>). The other resolutions get a
 hybrid that unshackle makes.</p>
@@ -3482,7 +3486,7 @@ hybrid that unshackle makes.</p>
 </div>
 <h4 id="dolby-vision-without-a-dv-track">Dolby Vision without a DV track<a class="headerlink" href="#dolby-vision-without-a-dv-track" title="Permanent link">&para;</a></h4>
 <p>When a title has no DV track, <code>-r HYBRID --generate-dv</code> makes a Dolby Vision Profile 8.1 track
-for its HDR10 or HDR10+ base. When a title has a DV track, unshackle uses that track and ignores
+for its HDR10, HDR10+ or HDR Vivid base. When a title has a DV track, unshackle uses that track and ignores
 the flag. When it has none, the flag also makes unshackle ask the service for its HDR10+ tracks.</p>
 <table>
 <thead>
@@ -3497,7 +3501,7 @@ the flag. When it has none, the flag also makes unshackle ask the service for it
 <td>The HDR10+ metadata</td>
 </tr>
 <tr>
-<td>HDR10, or HDR10+ without <code>hdr10plus_tool</code>, or an HDR10+ label with no metadata in the track</td>
+<td>HDR10, HDR Vivid, or HDR10+ without <code>hdr10plus_tool</code>, or an HDR10+ label with no metadata in the track</td>
 <td>The decoded video</td>
 </tr>
 </tbody>
@@ -3715,6 +3719,9 @@ and <code>vorbis</code> gives <code>OGG</code>.</p>
   <code>5.1.4</code> matches on its total number of channels, so <code>-c 10</code> selects it.</li>
 <li><code>-naa</code> / <code>--noatmos</code>: exclude Atmos audio tracks from selection.</li>
 </ul>
+<p>A track is Atmos when its manifest says so: a DD+ JOC descriptor, an HLS <code>CHANNELS</code> value with
+<code>JOC</code> or <code>ATMOS</code> (<code>16/JOC</code>, <code>2/IMSA,ATMOS</code>), or the Smooth Streaming <code>HasAtmos</code> attribute. A DASH
+manifest has no Atmos signal for AC-4, so a DASH AC-4 track is Atmos only when the service marks it.</p>
 <div class="language-shell highlight"><span class="filename">5.1 audio, no Atmos</span><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-c<span class="w"> </span><span class="m">5</span>.1<span class="w"> </span>--noatmos<span class="w"> </span>EXAMPLE<span class="w"> </span>0ABC123
 </span></code></pre></div>
 <h3 id="music-quality">Music quality<a class="headerlink" href="#music-quality" title="Permanent link">&para;</a></h3>
@@ -3730,7 +3737,8 @@ picks the bitrate. If you set neither, unshackle takes the best track.</p>
 <p class="admonition-title">Two FLAC tracks in one release</p>
 <p>A service can offer both a CD FLAC and a hi-res FLAC. The two have the same codec, so
 the bitrate is what separates them. Use <code>--list</code> to read the bitrates, then give <code>-ab</code>
-the one you want.</p>
+the one you want. When the service gives them, <code>--list</code> also shows the bit depth and
+sample rate, such as "24-bit / 96 kHz".</p>
 </div>
 <h2 id="languages">Languages<a class="headerlink" href="#languages" title="Permanent link">&para;</a></h2>
 <h3 id="video-and-audio-language">Video and audio language<a class="headerlink" href="#video-and-audio-language" title="Permanent link">&para;</a></h3>
@@ -3976,7 +3984,9 @@ with <code>-</code> to exclude it. For a music release, the same option takes tr
 <h3 id="music-tracks">Music tracks<a class="headerlink" href="#music-tracks" title="Permanent link">&para;</a></h3>
 <p><code>-w</code> selects the tracks of an album, EP, single, or playlist. Give a track by its number.
 A release with more than one disc uses the <code>{disc}x{track}</code> form. A number on its own is a
-track on disc 1, which is the number the track list shows for a single-disc release.</p>
+track on disc 1, which is the number the track list shows for a single-disc release. The
+songs of a playlist can have a position in the playlist. The track list then shows that position,
+and <code>-w</code> takes it. The tags and the file name keep the album track number.</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="2:3"><input checked="checked" id="__tabbed_2_1" name="__tabbed_2" type="radio" /><input id="__tabbed_2_2" name="__tabbed_2" type="radio" /><input id="__tabbed_2_3" name="__tabbed_2" type="radio" /><div class="tabbed-labels"><label for="__tabbed_2_1">Tracks</label><label for="__tabbed_2_2">More than one disc</label><label for="__tabbed_2_3">Exclusions</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -4010,8 +4020,9 @@ track on disc 1, which is the number the track list shows for a single-disc rele
 </div>
 <div class="admonition tip">
 <p class="admonition-title">Read the track list first</p>
-<p><code>--list-titles</code> prints the release with its disc and track numbers, so you can see
-which numbers to give <code>-w</code>.</p>
+<p><code>--list-titles</code> prints the release with the numbers that <code>-w</code> takes. The lines above the track
+list describe the release. For songs of different releases, such as a playlist or an artist
+listing, they show only what the service gives for the collection.</p>
 </div>
 <h3 id="daily-and-date-based-content">Daily and date-based content<a class="headerlink" href="#daily-and-date-based-content" title="Permanent link">&para;</a></h3>
 <p>Talk shows, news and sports have no official episode numbering, so unshackle names them
@@ -4097,6 +4108,10 @@ the episode has no parts, rather than quietly handing you the whole episode. Use
 <td>Download only the N most recent episodes. The newest episodes can come from more than one season. A <a href="#split-episodes">split episode</a> counts as one episode, and all its parts download.</td>
 </tr>
 <tr>
+<td><code>--max-downloads N</code></td>
+<td>Stop after N titles have downloaded. A skipped title, or a title already in the completion archive, does not count. With <code>--skip-dl</code> or <code>--no-mux</code>, a title counts when its run completes. Each part of a <a href="#split-episodes">split episode</a> counts as one title. unshackle does not open the titles after the limit.</td>
+</tr>
+<tr>
 <td><code>--list-titles</code></td>
 <td>List every title the service returned, then stop. <code>-w</code>, <code>--latest-episode</code> and <code>--latest-episodes</code> are not applied to this listing.</td>
 </tr>
@@ -4107,6 +4122,13 @@ the episode has no parts, rather than quietly handing you the whole episode. Use
 </span></code></pre></div>
 <div class="language-shell highlight"><span class="filename">Grab the three newest episodes</span><pre><span></span><code><span id="__span-35-1"><a id="__codelineno-35-1" name="__codelineno-35-1" href="#__codelineno-35-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--latest-episodes<span class="w"> </span><span class="m">3</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
+<p><code>--latest-episodes</code> takes the newest episodes. <code>--max-downloads</code> takes the first episodes in order.
+With <code>--skip-existing</code>, it takes the next episodes that the
+<a href="../../reference/configuration/download/#completion-archive">completion archive</a> does not have, so
+the same command can run each day:</p>
+<div class="language-shell highlight"><span class="filename">Grab the next two episodes not downloaded yet</span><pre><span></span><code><span id="__span-36-1"><a id="__codelineno-36-1" name="__codelineno-36-1" href="#__codelineno-36-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--skip-existing<span class="w"> </span>--max-downloads<span class="w"> </span><span class="m">2</span><span class="w"> </span>-w<span class="w"> </span>S01<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+</span></code></pre></div>
+<p>A season that the limit stops before its last episode gets no <code>season</code> post-script event.</p>
 <h2 id="including-and-excluding-track-types">Including and excluding track types<a class="headerlink" href="#including-and-excluding-track-types" title="Permanent link">&para;</a></h2>
 <p>You can restrict a download to certain track categories, either positively (only these)
 or negatively (everything but these).</p>
@@ -4151,11 +4173,11 @@ video and audio. Add <code>-A</code> or <code>-S</code> for that.</p>
   neither of them marks as descriptive or forced does not match.</li>
 </ul>
 </div>
-<div class="language-shell highlight"><span class="filename">Audio description only, in English</span><pre><span></span><code><span id="__span-36-1"><a id="__codelineno-36-1" name="__codelineno-36-1" href="#__codelineno-36-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-A<span class="w"> </span>-ado<span class="w"> </span>-al<span class="w"> </span>en<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Audio description only, in English</span><pre><span></span><code><span id="__span-37-1"><a id="__codelineno-37-1" name="__codelineno-37-1" href="#__codelineno-37-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-A<span class="w"> </span>-ado<span class="w"> </span>-al<span class="w"> </span>en<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
-<div class="language-shell highlight"><span class="filename">Subtitles only</span><pre><span></span><code><span id="__span-37-1"><a id="__codelineno-37-1" name="__codelineno-37-1" href="#__codelineno-37-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-S<span class="w"> </span>-sl<span class="w"> </span>en<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Subtitles only</span><pre><span></span><code><span id="__span-38-1"><a id="__codelineno-38-1" name="__codelineno-38-1" href="#__codelineno-38-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-S<span class="w"> </span>-sl<span class="w"> </span>en<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
-<div class="language-shell highlight"><span class="filename">Everything except chapters</span><pre><span></span><code><span id="__span-38-1"><a id="__codelineno-38-1" name="__codelineno-38-1" href="#__codelineno-38-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-nc<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Everything except chapters</span><pre><span></span><code><span id="__span-39-1"><a id="__codelineno-39-1" name="__codelineno-39-1" href="#__codelineno-39-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-nc<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
@@ -4191,7 +4213,7 @@ are always kept.</p>
 </tr>
 </tbody>
 </table>
-<div class="language-shell highlight"><span class="filename">See the track selection without downloading</span><pre><span></span><code><span id="__span-39-1"><a id="__codelineno-39-1" name="__codelineno-39-1" href="#__codelineno-39-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-q<span class="w"> </span><span class="m">1080</span><span class="w"> </span>-v<span class="w"> </span>H.265<span class="w"> </span>-r<span class="w"> </span>HDR10<span class="w"> </span>--list<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">See the track selection without downloading</span><pre><span></span><code><span id="__span-40-1"><a id="__codelineno-40-1" name="__codelineno-40-1" href="#__codelineno-40-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-q<span class="w"> </span><span class="m">1080</span><span class="w"> </span>-v<span class="w"> </span>H.265<span class="w"> </span>-r<span class="w"> </span>HDR10<span class="w"> </span>--list<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <h2 id="output-and-muxing">Output and muxing<a class="headerlink" href="#output-and-muxing" title="Permanent link">&para;</a></h2>
 <h3 id="output-location-and-folders">Output location and folders<a class="headerlink" href="#output-location-and-folders" title="Permanent link">&para;</a></h3>
@@ -4201,7 +4223,7 @@ are always kept.</p>
 <li><code>--no-folder</code>: do not make a per-show folder for TV downloads.</li>
 <li><code>--no-source</code>: remove the service source tag from the filename and path.</li>
 </ul>
-<div class="language-shell highlight"><span class="filename">Send this download somewhere specific</span><pre><span></span><code><span id="__span-40-1"><a id="__codelineno-40-1" name="__codelineno-40-1" href="#__codelineno-40-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-o<span class="w"> </span>~/Videos/incoming<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Send this download somewhere specific</span><pre><span></span><code><span id="__span-41-1"><a id="__codelineno-41-1" name="__codelineno-41-1" href="#__codelineno-41-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-o<span class="w"> </span>~/Videos/incoming<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <h3 id="muxing-behaviour">Muxing behaviour<a class="headerlink" href="#muxing-behaviour" title="Permanent link">&para;</a></h3>
 <p>By default, <code>mkvmerge</code> muxes the tracks of a movie or an episode into a single Matroska
@@ -4276,11 +4298,11 @@ metadata substituted into <code>{variable}</code> placeholders. It is repeatable
 <code>post_scripts</code> config for that run. No <code>success</code> post-script operates under <code>--no-mux</code>, because
 that run writes no muxed output; a song is the exception, because <code>--no-mux</code> does not apply to it.
 A <code>failure</code> post-script still operates if the download fails.</p>
-<div class="language-shell highlight"><span class="filename">Hand each finished file to an uploader</span><pre><span></span><code><span id="__span-41-1"><a id="__codelineno-41-1" name="__codelineno-41-1" href="#__codelineno-41-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--postscript<span class="w"> </span><span class="s2">"python /opt/upload.py {filepath} --service={service}"</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Hand each finished file to an uploader</span><pre><span></span><code><span id="__span-42-1"><a id="__codelineno-42-1" name="__codelineno-42-1" href="#__codelineno-42-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--postscript<span class="w"> </span><span class="s2">"python /opt/upload.py {filepath} --service={service}"</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p><code>--no-postscript</code> operates the run with no post-script at all. It silences the <code>post_scripts</code>
 config and <code>--postscript</code> together, for every event and mode.</p>
-<div class="language-shell highlight"><span class="filename">Skip the uploader for one run</span><pre><span></span><code><span id="__span-42-1"><a id="__codelineno-42-1" name="__codelineno-42-1" href="#__codelineno-42-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--no-postscript<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Skip the uploader for one run</span><pre><span></span><code><span id="__span-43-1"><a id="__codelineno-43-1" name="__codelineno-43-1" href="#__codelineno-43-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--no-postscript<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p>For post-scripts that continue across runs, for the <code>season</code> and <code>run</code> modes, for <code>failure</code>
 post-scripts and for the full variable list, see
@@ -4290,16 +4312,16 @@ post-scripts and for the full variable list, see
 <li><code>--tag</code>: set the release group tag (overrides the configured tag).</li>
 <li><code>--repack</code>: add a <code>REPACK</code> tag to the output filename.</li>
 </ul>
-<div class="language-shell highlight"><span class="filename">Custom group tag and a REPACK label</span><pre><span></span><code><span id="__span-43-1"><a id="__codelineno-43-1" name="__codelineno-43-1" href="#__codelineno-43-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--tag<span class="w"> </span>MYGRP<span class="w"> </span>--repack<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Custom group tag and a REPACK label</span><pre><span></span><code><span id="__span-44-1"><a id="__codelineno-44-1" name="__codelineno-44-1" href="#__codelineno-44-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--tag<span class="w"> </span>MYGRP<span class="w"> </span>--repack<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <h2 id="proxies">Proxies<a class="headerlink" href="#proxies" title="Permanent link">&para;</a></h2>
 <p><code>--proxy</code> accepts a full proxy URI, a country or location code (resolved through your
 configured proxy providers), or a <code>provider:region</code> form. See
 <a href="../proxies-and-vpn/#how-proxy-resolution-works">Proxies &amp; VPN</a> for the exact grammar.</p>
-<div class="language-shell highlight"><span class="filename">Proxy forms</span><pre><span></span><code><span id="__span-44-1"><a id="__codelineno-44-1" name="__codelineno-44-1" href="#__codelineno-44-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--proxy<span class="w"> </span>us<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
-</span><span id="__span-44-2"><a id="__codelineno-44-2" name="__codelineno-44-2" href="#__codelineno-44-2"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--proxy<span class="w"> </span>nordvpn:ca<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
-</span><span id="__span-44-3"><a id="__codelineno-44-3" name="__codelineno-44-3" href="#__codelineno-44-3"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--proxy<span class="w"> </span>controld:yul<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
-</span><span id="__span-44-4"><a id="__codelineno-44-4" name="__codelineno-44-4" href="#__codelineno-44-4"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--proxy<span class="w"> </span><span class="s1">'http://user:pass@host:8080'</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Proxy forms</span><pre><span></span><code><span id="__span-45-1"><a id="__codelineno-45-1" name="__codelineno-45-1" href="#__codelineno-45-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--proxy<span class="w"> </span>us<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+</span><span id="__span-45-2"><a id="__codelineno-45-2" name="__codelineno-45-2" href="#__codelineno-45-2"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--proxy<span class="w"> </span>nordvpn:ca<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+</span><span id="__span-45-3"><a id="__codelineno-45-3" name="__codelineno-45-3" href="#__codelineno-45-3"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--proxy<span class="w"> </span>controld:yul<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+</span><span id="__span-45-4"><a id="__codelineno-45-4" name="__codelineno-45-4" href="#__codelineno-45-4"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--proxy<span class="w"> </span><span class="s1">'http://user:pass@host:8080'</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p>Three related flags:</p>
 <ul>
@@ -4354,20 +4376,20 @@ configured proxy providers), or a <code>provider:region</code> form. See
 </tr>
 </tbody>
 </table>
-<div class="language-shell highlight"><span class="filename">Two tracks at a time, eight threads each</span><pre><span></span><code><span id="__span-45-1"><a id="__codelineno-45-1" name="__codelineno-45-1" href="#__codelineno-45-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--downloads<span class="w"> </span><span class="m">2</span><span class="w"> </span>--workers<span class="w"> </span><span class="m">8</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Two tracks at a time, eight threads each</span><pre><span></span><code><span id="__span-46-1"><a id="__codelineno-46-1" name="__codelineno-46-1" href="#__codelineno-46-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--downloads<span class="w"> </span><span class="m">2</span><span class="w"> </span>--workers<span class="w"> </span><span class="m">8</span><span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
-<div class="language-shell highlight"><span class="filename">Space out a season download</span><pre><span></span><code><span id="__span-46-1"><a id="__codelineno-46-1" name="__codelineno-46-1" href="#__codelineno-46-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-w<span class="w"> </span>S01<span class="w"> </span>--slow<span class="w"> </span><span class="m">30</span>-60<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Space out a season download</span><pre><span></span><code><span id="__span-47-1"><a id="__codelineno-47-1" name="__codelineno-47-1" href="#__codelineno-47-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-w<span class="w"> </span>S01<span class="w"> </span>--slow<span class="w"> </span><span class="m">30</span>-60<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <h2 id="keys-vaults-and-export">Keys, vaults, and export<a class="headerlink" href="#keys-vaults-and-export" title="Permanent link">&para;</a></h2>
 <p>By default, unshackle checks your <strong>key vaults</strong> first and only asks a <strong>CDM</strong> to license
 a content key when the vault misses. You can force one side or the other:</p>
 <ul>
-<li><code>--cdm-only</code>: only use the CDM (skip vaults). Over a <code>server_cdm</code> remote session the flag does not reach the server, whose vault shortcut still runs; it only skips the client's decode check on a server key.</li>
+<li><code>--cdm-only</code>: only use the CDM (skip vaults). Over <code>--remote</code>, your own CDM licenses each track, and the run uses neither the server CDM nor the server vault. It needs a local CDM, and a remote session on the server's device fails.</li>
 <li><code>--cdm &lt;name&gt;</code>: use the named CDM device for this run, ignoring the <code>cdm</code> config mapping (including its quality and Widevine/PlayReady sub-entries). Over <code>--remote</code>, that device licenses the remote session, not the server CDM.</li>
 <li><code>--vaults-only</code>: only use key vaults and never license through the CDM. A missing
   content key fails.</li>
 </ul>
-<div class="language-shell highlight"><span class="filename">Fetch keys only, no download</span><pre><span></span><code><span id="__span-47-1"><a id="__codelineno-47-1" name="__codelineno-47-1" href="#__codelineno-47-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--skip-dl<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Fetch keys only, no download</span><pre><span></span><code><span id="__span-48-1"><a id="__codelineno-48-1" name="__codelineno-48-1" href="#__codelineno-48-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--skip-dl<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p><code>--export</code> writes a <code>mediaexport</code> JSON file into the configured exports directory. It holds
 the manifest, the DRM init data, the content keys, the KIDs of each track and the title
@@ -4376,12 +4398,12 @@ left it, with the ad periods that the service skips. <code>unshackle import</cod
 a download later, and gives each track only the content keys for its KIDs. The import uses the
 saved manifest, so it skips the same periods and does not fetch the manifest again. The importer also reads the
 older unshackle <code>version: 2</code> files and unidl's own export files.</p>
-<div class="language-shell highlight"><span class="filename">Export track info and keys</span><pre><span></span><code><span id="__span-48-1"><a id="__codelineno-48-1" name="__codelineno-48-1" href="#__codelineno-48-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--skip-dl<span class="w"> </span>--export<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Export track info and keys</span><pre><span></span><code><span id="__span-49-1"><a id="__codelineno-49-1" name="__codelineno-49-1" href="#__codelineno-49-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--skip-dl<span class="w"> </span>--export<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p>Add <code>--all-drm</code> to get the content keys of each DRM system the title offers. The export then
 holds the DRM init data of both. A Key Vault that has a content key stops the challenge for
 its KID; add <code>--cdm-only</code> to send a challenge for each DRM system.</p>
-<div class="language-shell highlight"><span class="filename">License with Widevine and PlayReady, no download</span><pre><span></span><code><span id="__span-49-1"><a id="__codelineno-49-1" name="__codelineno-49-1" href="#__codelineno-49-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--skip-dl<span class="w"> </span>--all-drm<span class="w"> </span>--export<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">License with Widevine and PlayReady, no download</span><pre><span></span><code><span id="__span-50-1"><a id="__codelineno-50-1" name="__codelineno-50-1" href="#__codelineno-50-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--skip-dl<span class="w"> </span>--all-drm<span class="w"> </span>--export<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p>The file name tells what the file holds, in the form
 <code>{title}.{scope}.{resolutions}.{codecs}.{ranges}.{manifests}.{audio}-{SERVICE}.json</code>:</p>
@@ -4430,9 +4452,18 @@ that another tool exported as a direct file URL is added next to the manifest's 
 An export with no manifest, for example a unidl export of whole media files, gets all of its
 tracks from those URLs. If such an export does not give the title a language, <code>orig</code> has no
 value: select the languages with <code>-l</code> and <code>-vl</code>.</p>
+<p>Each exported track keeps the values that the service set on it, also when the import parses
+the manifest again: for example Atmos, the bit depth, the sample rate and the note at the end of
+its <code>--list</code> line. A track that the export does not hold shows only what the manifest gives. A
+song imports as a song, with its artist, album and track number. An export that an older
+unshackle wrote records a song as a movie. Its import then stops at the video selection, because
+a song has no video track. Export the song again.</p>
 <p>An import uses only the content keys in the file and in your vaults. It never gets a licence
 from a CDM. When a track needs a content key that neither has, the import stops and names the
 KID. To fix this, export the title again with that track selected.</p>
+<p>An import also stops when the export names a DRM system that this version of unshackle does not
+know, and the message names that system. An HLS AES-128 entry from another tool does not stop the
+import, because the playlist gives that content key.</p>
 <div class="admonition warning">
 <p class="admonition-title">The export file is a secret</p>
 <p>It holds the content keys and usually a signed manifest URL. Hand it over on purpose,
@@ -4519,9 +4550,9 @@ lookups but keep the IDs you give, set
 </tr>
 </tbody>
 </table>
-<div class="language-shell highlight"><span class="filename">Force the right IMDb match, and keep the service&#x27;s own naming</span><pre><span></span><code><span id="__span-50-1"><a id="__codelineno-50-1" name="__codelineno-50-1" href="#__codelineno-50-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--imdb<span class="w"> </span>tt1375666<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Force the right IMDb match, and keep the service&#x27;s own naming</span><pre><span></span><code><span id="__span-51-1"><a id="__codelineno-51-1" name="__codelineno-51-1" href="#__codelineno-51-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--imdb<span class="w"> </span>tt1375666<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
-<div class="language-shell highlight"><span class="filename">Force the match and take IMDb&#x27;s title, year and language too</span><pre><span></span><code><span id="__span-51-1"><a id="__codelineno-51-1" name="__codelineno-51-1" href="#__codelineno-51-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--imdb<span class="w"> </span>tt1375666<span class="w"> </span>--enrich<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Force the match and take IMDb&#x27;s title, year and language too</span><pre><span></span><code><span id="__span-52-1"><a id="__codelineno-52-1" name="__codelineno-52-1" href="#__codelineno-52-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--imdb<span class="w"> </span>tt1375666<span class="w"> </span>--enrich<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <h3 id="what-each-metadata-provider-supplies">What each metadata provider supplies<a class="headerlink" href="#what-each-metadata-provider-supplies" title="Permanent link">&para;</a></h3>
 <p>Metadata providers differ in what they answer with, so the fields <code>--enrich</code> can replace
@@ -4578,7 +4609,7 @@ operates when you set its config key:</p>
 <td><em>(no config key needed)</em></td>
 <td>yes</td>
 <td>yes, worked out from the country of origin, such as <code>ja</code></td>
-<td>AniList</td>
+<td>AniList, and TMDB, IMDb and TVDB from an ID map</td>
 </tr>
 </tbody>
 </table>
@@ -4593,6 +4624,9 @@ download anime. <a href="../../reference/configuration/misc/#external-api-keys">
 sets which of the three AniList title variants unshackle uses.</p>
 <p>A service can also mark its titles as anime. For those titles unshackle tries AniList
 first. When AniList has no match, it falls through to the normal order.</p>
+<p>A service can also name the metadata provider its catalogue resolves through. unshackle
+tries that provider first, also before AniList for an anime title, but never adds one that
+<code>metadata_providers</code> leaves out.</p>
 </div>
 <p>Each ID goes to the providers that read that kind of ID, in
 <a href="../../reference/configuration/misc/#external-api-keys"><code>metadata_providers</code></a> order:</p>
@@ -4602,14 +4636,34 @@ first. When AniList has no match, it falls through to the normal order.</p>
   out of the box, and an OMDb API key only matters when IMDb has no answer.</li>
 <li><code>--tvdb</code> reads TVDB. It needs <code>tvdb_api_key</code>.</li>
 <li><code>--anilist</code> reads AniList, which needs no API key. It supplies the title, the year and the
-  original language, and writes an AniList tag. It knows no TMDB, IMDB or TVDB ID, so pair it
-  with <code>--tmdb</code>, <code>--imdb</code> or <code>--tvdb</code> when you want those tags as well.</li>
+  original language, and writes an AniList tag. AniList knows no TMDB, IMDB or TVDB ID, so
+  unshackle takes them from the <a href="https://github.com/Fribb/anime-lists">anime-lists</a> ID map.
+  Pair it with <code>--tmdb</code>, <code>--imdb</code> or <code>--tvdb</code> when the map has no entry for the title, or
+  a wrong one. An ID that you give always wins over the map.</li>
 </ul>
 <p>Give <strong>one</strong> of <code>--tmdb</code>, <code>--imdb</code> and <code>--tvdb</code>. You cannot combine them, because one ID
 does the job on its own: unshackle finds the other two from it and writes all three to the
 tags.
 Passing two is an error rather than a silent choice between them. <code>--anilist</code> is the exception
-and still pairs with one of the three, which is how you tag an anime title with a western ID.</p>
+and still pairs with one of the three, which is how you set the western ID of an anime title
+yourself.</p>
+<div class="admonition note">
+<p class="admonition-title">The AniList ID map</p>
+<p>An AniList match, from a search or from <code>--anilist</code>, has no TMDB, IMDb or TVDB ID. unshackle
+then looks the AniList ID up in the anime-lists ID map. It downloads the map (about 7 MB) the
+first time that it needs it, and keeps it in the cache for a week. When the match already has a
+western ID that differs from the map, unshackle does not use the map. A movie takes only a TMDB movie ID, and a series takes the
+IDs of the whole series, also for a later season. When the map cannot download, the match
+keeps only its AniList ID.</p>
+<p>The map also works in the other direction. A TMDB or TVDB match of an anime title has no
+AniList ID, so unshackle looks its TMDB or TVDB ID up in the map. It does this only for an
+anime service, or for a match whose original language is Japanese, Korean or Chinese, so
+other downloads never download the map. One series often has an AniList entry for each season.
+unshackle then uses the season number of each episode, and writes no AniList tag when no
+single entry has that season. It reads the season number in the TMDB numbering and in the TVDB
+numbering, and when the two give different entries, it writes no AniList tag. A TMDB movie ID takes only the AniList entry of that movie.
+An AniList ID that you give with <code>--anilist</code> always wins over the map.</p>
+</div>
 <p>The ID you give must have a metadata provider that can find it, so unshackle makes sure of
 that before it downloads anything. <code>--tmdb</code> without <code>tmdb_api_key</code>, or an ID whose metadata
 providers your <code>metadata_providers</code> list leaves out, fails immediately with a message naming
@@ -4639,7 +4693,7 @@ selection.</p>
 TVDB's <code>alternate</code> (Streaming) order for Futurama, for example, while TVDB's <code>official</code> order
 holds back four season-one episodes to the start of season two. <code>--tvdb-order</code> works out which
 order the service used, then renumbers the episodes into the order you asked for:</p>
-<div class="language-shell highlight"><span class="filename">Download Futurama in DVD order</span><pre><span></span><code><span id="__span-52-1"><a id="__codelineno-52-1" name="__codelineno-52-1" href="#__codelineno-52-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--tvdb-order<span class="w"> </span>dvd<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Download Futurama in DVD order</span><pre><span></span><code><span id="__span-53-1"><a id="__codelineno-53-1" name="__codelineno-53-1" href="#__codelineno-53-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>--tvdb-order<span class="w"> </span>dvd<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p>Available orders are <code>official</code> (aired), <code>dvd</code>, <code>absolute</code>, <code>alternate</code>, and <code>regional</code>. Set
 <code>tvdb_order</code> in your config to apply one by default.</p>
@@ -4654,7 +4708,7 @@ error and leaves the numbering untouched. Pick an order that covers the whole se
 <p>Some anime release groups number each season on from the season before it. With
 <code>--continuous-episodes</code>, a season two that follows a four-episode season one starts at
 <code>S02E05</code>:</p>
-<div class="language-shell highlight"><span class="filename">Number season two on from season one</span><pre><span></span><code><span id="__span-53-1"><a id="__codelineno-53-1" name="__codelineno-53-1" href="#__codelineno-53-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-ce<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
+<div class="language-shell highlight"><span class="filename">Number season two on from season one</span><pre><span></span><code><span id="__span-54-1"><a id="__codelineno-54-1" name="__codelineno-54-1" href="#__codelineno-54-1"></a>unshackle<span class="w"> </span>dl<span class="w"> </span>-ce<span class="w"> </span>EXAMPLE<span class="w"> </span><span class="m">81234567</span>
 </span></code></pre></div>
 <p>The count comes from the episodes the service lists, so download from the series URL, not
 from a single season. A season the service does not list in your region is not counted.
@@ -4778,7 +4832,7 @@ authoritative list.</p>
 <tr>
 <td><code>--wanted</code></td>
 <td><code>-w</code></td>
-<td>Episode/season range, an air date, or a track number for a music release (<code>1-5</code>, <code>2x3</code>).</td>
+<td>Episode/season range, an air date, or a number of the track list for a music release (<code>1-5</code>, <code>2x3</code>).</td>
 </tr>
 <tr>
 <td><code>--daily</code></td>
@@ -4799,6 +4853,11 @@ authoritative list.</p>
 <td><code>--latest-episodes N</code></td>
 <td></td>
 <td>Only the N newest episodes.</td>
+</tr>
+<tr>
+<td><code>--max-downloads N</code></td>
+<td></td>
+<td>Stop after N downloaded titles.</td>
 </tr>
 <tr>
 <td><code>--video-only</code> / <code>--audio-only</code> / <code>--subs-only</code></td>
