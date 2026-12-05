@@ -399,6 +399,7 @@ def service_details(tag: str) -> dict[str, Any]:
 
     if hasattr(service_module, "cli") and hasattr(service_module.cli, "params"):
         cli_params = []
+        ctx = click.Context(click.Command(tag))
         for param in service_module.cli.params:
             param_info: dict = {"name": getattr(param, "name", None)}
             if param.param_type_name == "argument":
@@ -410,6 +411,8 @@ def service_details(tag: str) -> dict[str, Any]:
                 param_info["secondary_opts"] = list(getattr(param, "secondary_opts", []))
                 param_info["is_flag"] = getattr(param, "is_flag", False)
                 default = param.default
+                if type(default).__name__ == "Sentinel" and isinstance(param, click.Option):
+                    default = click.Option.get_default(param, ctx, call=False)
                 if callable(default) or type(default).__name__ == "Sentinel":
                     default = None
                 elif isinstance(default, list):
