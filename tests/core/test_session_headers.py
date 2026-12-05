@@ -31,9 +31,11 @@ class Recorder(BaseHTTPRequestHandler):
         # keeps only the last one and hides a cookie that leaked.
         type(self).cookies_sent.append("; ".join(self.headers.get_all("Cookie") or []))
         body = b"ok"
-        self.send_response(200)
+        self.send_response(302 if self.path == "/redirect" else 200)
         self.send_header("Content-Length", str(len(body)))
-        if self.path == "/login":
+        if self.path == "/redirect":
+            self.send_header("Location", "/landing")
+        elif self.path == "/login":
             self.send_header("Set-Cookie", "sid=abc123; Path=/")
         elif self.path.startswith("/set/"):
             self.send_header("Set-Cookie", f"{self.path[len('/set/') :]}; Path=/")
@@ -200,6 +202,14 @@ def test_rebuild_survives_an_origin_arriving_mid_rebuild(server: str, monkeypatc
 
     session.get(f"{server}/two")
     assert "x-auth" not in Recorder.received[-1]
+
+
+def test_a_session_without_redirects_returns_the_redirect(server: str) -> None:
+    """``allow_redirects`` set on the session, as ``network.allow_redirects`` does, is each request's default."""
+    session = RnetSession(allow_redirects=False)
+
+    assert session.get(f"{server}/redirect").status_code == 302
+    assert session.get(f"{server}/redirect", allow_redirects=True).status_code == 200
 
 
 def test_clear_drops_a_server_set_cookie(server: str) -> None:

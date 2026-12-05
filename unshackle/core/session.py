@@ -1247,7 +1247,7 @@ class RnetSession:
         if parsed_origin.scheme and parsed_origin.netloc:
             self._origins.add(f"{parsed_origin.scheme}://{parsed_origin.netloc}")
 
-        kwargs.setdefault("allow_redirects", True)
+        kwargs.setdefault("allow_redirects", self._client_kwargs.get("allow_redirects", True))
 
         # Remove kwargs rnet doesn't understand
         stream = kwargs.pop("stream", None)  # rnet responses are always lazy
