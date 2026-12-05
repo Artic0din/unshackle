@@ -488,10 +488,8 @@ class RnetCookieAdapter(MutableMapping):
                 domain = cookie.domain or ""
                 if cookie.name != server_cookie.name or cookie.path != path or not domain:
                     continue
-                if server_domain:
-                    own_slot = domain.lstrip(".").lower() == server_domain
-                else:  # a host-only cookie: a stored one has no leading dot
-                    own_slot = domain.lower() == host
+                # a leading dot marks a stored Domain cookie, none a host-only one, as in to_rnet
+                own_slot = domain.lower() == (f".{server_domain}" if server_domain else host)
                 if not own_slot:
                     continue
                 if expired:

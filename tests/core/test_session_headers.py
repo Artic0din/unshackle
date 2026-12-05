@@ -484,3 +484,15 @@ def test_a_domain_server_cookie_replaces_its_own_slot() -> None:
 
     assert [(c.domain, c.path, c.name, c.value) for c in adapter.snapshot()] == [(".example.com", "/", "sid", "child")]
     assert client.pushed == [("https://example.com", "sid", "child")]
+
+
+def test_a_domain_server_cookie_leaves_the_parent_host_only_cookie_alone() -> None:
+    client = RecordingClient()
+    adapter = RnetCookieAdapter(client)
+    adapter.add(make_cookie("sid", "host", "example.com"))
+    client.pushed.clear()
+    set_cookie = rnet.Cookie("sid", "child", domain="example.com", path="/")
+    adapter.absorb(SimpleNamespace(url="https://api.example.com/login", cookies=[set_cookie]))
+
+    assert [(c.domain, c.path, c.name, c.value) for c in adapter.snapshot()] == [("example.com", "/", "sid", "host")]
+    assert client.pushed == []
