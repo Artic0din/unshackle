@@ -92,7 +92,7 @@ def test_cdm_poller_moves_to_the_next_auth_header(monkeypatch: pytest.MonkeyPatc
     stop = Event()
     answered: list[dict] = []
     monkeypatch.setattr(polling.messages, "answer_cdm", lambda call, stopped=None: (answered.append(call), stop.set()))
-    monkeypatch.setattr(polling, "answer", lambda response: None)
+    monkeypatch.setattr(polling, "answer", lambda response, ask_id=None: None)
     call = {"id": "c1", "op": "open"}
     reply = {"status": "pending_input", "cdm_call": call}
     responses.add_callback(responses.GET, f"{SERVER}/api/session/s1/prompt", callback=second_header_only(reply))
