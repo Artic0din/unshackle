@@ -104,39 +104,40 @@ def rewrite_paged(path: Path) -> None:
     page. Without MP4Box, or when its step fails, the file is one ADTS stream, which declares AAC-LC.
     """
     data = path.read_bytes()
-    stream = to_adts(data)
-    tool, timing = binaries.MP4Box, cut(data)
-    if tool and timing:
-        delay, true, rate = timing
-        adts, output = path.with_suffix(".paged.aac"), path.with_suffix(".paged.m4a")
-        try:
-            adts.write_bytes(stream)
-            run_step(
-                [
-                    tool,
-                    "-for-test",
-                    "--moovts=-1",
-                    "-add",
-                    f"{adts}:psx",
-                    "-edits",
-                    f"1=re0-{true}/{rate},{delay}/{rate}",
-                    "-new",
-                    output,
-                ],
-                output=output,
-                label="paged AAC to M4A",
-            )
-            output.replace(path)
-            return
-        except (OSError, RuntimeError) as error:
-            log.warning(f"MP4Box failed on {path.name}, wrote one ADTS stream")
-            log.debug(error)
-        finally:
-            adts.unlink(missing_ok=True)
-            output.unlink(missing_ok=True)
-    if not tool:
-        log.debug(f"MP4Box not found, {path.name} stays one ADTS stream")
-    path.write_bytes(stream)
+    adts, output = path.with_suffix(".paged.aac"), path.with_suffix(".paged.m4a")
+    try:
+        with adts.open("wb") as stream:
+            stream.writelines(to_adts(data))
+        tool, timing = binaries.MP4Box, cut(data)
+        if tool and timing:
+            delay, true, rate = timing
+            try:
+                run_step(
+                    [
+                        tool,
+                        "-for-test",
+                        "--moovts=-1",
+                        "-add",
+                        f"{adts}:psx",
+                        "-edits",
+                        f"1=re0-{true}/{rate},{delay}/{rate}",
+                        "-new",
+                        output,
+                    ],
+                    output=output,
+                    label="paged AAC to M4A",
+                )
+                output.replace(path)
+                return
+            except (OSError, RuntimeError) as error:
+                log.warning(f"MP4Box failed on {path.name}, wrote one ADTS stream")
+                log.debug(error)
+        if not tool:
+            log.debug(f"MP4Box not found, {path.name} stays one ADTS stream")
+        adts.replace(path)
+    finally:
+        adts.unlink(missing_ok=True)
+        output.unlink(missing_ok=True)
 
 
 def whole_file_cipher(track: Any) -> ClearKeyCTR | None:
