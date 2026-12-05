@@ -57,7 +57,8 @@ does not set the order.
 On a server, an entry that holds `widevine` and `playready` gives a remote session the server CDM
 of the DRM system of the client's local CDM. The service then makes its manifest for that system,
 so the client's vault keys and its own device apply to the tracks. A client with no local CDM gets
-the device that the entry lists first.
+the device that the entry lists first. A service option that runs the remote session on the server's
+device, such as a server-identity flag, always gets the device that the entry lists first.
 
 A quality key can also hold a dict of `widevine` / `playready` devices, and so can the
 top-level `default` entry:
@@ -79,7 +80,9 @@ needs a device for each system from one of these shapes.
 unshackle finds the resolved name in [`remote_cdm`](#remote_cdm) by `name` first. If no entry
 matches, unshackle loads it as a local device file, in this order: `<name>.prd` in
 `directories.prds`, `<name>.prd` in `directories.wvds`, then `<name>.wvd` in
-`directories.wvds`.
+`directories.wvds`, then a device file of a DRM plugin, `<name><suffix>` in `directories.wvds` or
+`directories.prds`, then in the device files of the plugin. A service that needs a plugin device gets
+the default device of the plugin when its entry names no device of that system.
 
 ## `remote_cdm`
 
@@ -217,7 +220,7 @@ retry needs shaka-packager installed.
 
 - **Type:** positive `int` &nbsp;·&nbsp; **Default:** unset (no limit)
 
-The most mp4decrypt, shaka-packager and MonaLisa decryptions that run at the same time.
+The most mp4decrypt and shaka-packager decryptions that run at the same time.
 The limit covers whole-file and per-segment decryption, and it is shared by every unshackle
 process that uses the same temp directory, so concurrent `serve` jobs count against one limit.
 It also caps the threads of [`decrypt_segments`](#decrypt_segments).
@@ -247,11 +250,12 @@ tracks that use one init segment, one `EXT-X-KEY` and no `EXT-X-DISCONTINUITY`. 
 track keeps the whole-file decryption, and so does a track whose init segment mp4decrypt
 cannot key by KID when no content key has that KID.
 
-!!! note "No resume"
+A DRM plugin that decrypts each segment does so as the segments arrive, whatever this option
+and `decryption` say, on an HLS track with no `EXT-X-DISCONTINUITY`. The plugin then runs its
+fix on the merged file once.
 
-    A track that decrypts segment by segment always downloads from the start.
-    [`continue_downloads`](download.md#continue_downloads) cannot reuse its segments, because a reused segment
-    is already decrypted.
+With [`continue_downloads`](download.md#continue_downloads) on, a failed track keeps its
+decrypted segments, and the next download reuses them when it has the same content key.
 
 ```yaml
 decrypt_segments: true

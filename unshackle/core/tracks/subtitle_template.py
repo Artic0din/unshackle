@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping
 from string import Formatter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from unshackle.core.tracks.subtitle import Subtitle
@@ -124,3 +125,31 @@ def render_file_stem(template: str, subtitle: Subtitle, base: str) -> str:
         head, dot, tail = stem.partition(".")
         stem = f"{head}_{dot}{tail}"
     return stem
+
+
+TEMPLATE_OPTIONS = (
+    ("track_name_template", "subtitle_track_name_template", check_track_name_template),
+    ("file_name_template", "subtitle_file_name_template", check_file_name_template),
+)
+
+
+def run_templates(subtitle_config: Mapping[str, Any], typed: Mapping[str, Any]) -> dict[str, str]:
+    """The subtitle name templates of a run by config key: a typed dl option over the config one, ``""`` for none.
+
+    A typed ``""`` turns the config template off. Raises TemplateError naming the dl option or config key that holds
+    a bad template.
+    """
+    templates = {}
+    for key, option, check in TEMPLATE_OPTIONS:
+        value = typed.get(option)
+        source = f"Invalid {option}" if value is not None else f"subtitle.{key}"
+        if value is None:
+            value = subtitle_config.get(key) or ""
+        try:
+            if not isinstance(value, str):
+                raise TemplateError("must be text")
+            check(value)
+        except TemplateError as e:
+            raise TemplateError(f"{source}: {e}") from e
+        templates[key] = value
+    return templates

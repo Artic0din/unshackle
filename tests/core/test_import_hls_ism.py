@@ -6,7 +6,7 @@ re-parse path and needs ``track.data["ism"]["segments"]`` restored, because
 restored, because ``HLS.download_track`` re-fetches the variant from ``track.url``. That makes
 the stored per-track URL load-bearing for HLS in a way it is not for ISM.
 
-These drive the real ``dl.write_export`` rather than hand-written export dicts, so a change to
+These drive the real ``ExportWriter`` rather than hand-written export dicts, so a change to
 the export format fails here instead of silently invalidating the fixtures.
 """
 
@@ -18,7 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from unshackle.commands.dl import dl
+from tests.core.key_resolver import install_batch
+from tests.core.test_export import make_writer, written
 from unshackle.core.import_service import ImportService
 from unshackle.core.manifests import HLS, ISM
 
@@ -63,12 +64,10 @@ def export_tracks(tmp_path: Path, tracks, manifest_url: str | None) -> Path:
         title.tracks.add(track)
     title.tracks.manifest_url = manifest_url
 
-    runner = dl.__new__(dl)
-    runner.service = "EXAMPLE"
-    export = tmp_path / "export.json"
+    writer = make_writer(tmp_path)
     for track in [*title.tracks.videos, *title.tracks.audio, *title.tracks.subtitles]:
-        runner.write_export(export, title, track)
-    return export
+        writer.record(title, track)
+    return written(writer)
 
 
 def import_tracks(export: Path):
@@ -112,7 +111,7 @@ ISM_ENCRYPTED = """<?xml version="1.0"?>
 
 
 def test_encrypted_ism_rung_gets_the_exported_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """resolve_server_keys must recognise an ISM manifest's protection, not only a DASH one.
+    """batch_keys must recognise an ISM manifest's protection, not only a DASH one.
 
     ISM.download_track reads only ``track.drm``, so a rung that misses key injection downloads
     encrypted and muxes without error. DASH survives the same omission because it re-derives its
@@ -130,7 +129,7 @@ def test_encrypted_ism_rung_gets_the_exported_keys(tmp_path: Path, monkeypatch: 
     svc, tracks = import_tracks(export)
     movie = next(iter(svc.get_titles()))
     movie.tracks = tracks
-    svc.resolve_server_keys(movie)
+    install_batch(svc, movie)
 
     other = min(tracks.videos, key=lambda t: t.bitrate or 0)
     assert svc.track_is_encrypted(other), "an ISM ProtectionHeader means the rung is encrypted"

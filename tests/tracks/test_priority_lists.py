@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 
@@ -46,8 +46,8 @@ def audio(
     id_: str,
     codec: Audio.Codec = Audio.Codec.EC3,
     bitrate: int = 640_000,
-    channels: Optional[str] = "5.1",
-    joc: Optional[int] = None,
+    channels: str | None = "5.1",
+    joc: int | None = None,
 ) -> Audio:
     return Audio(
         id_=id_, url=f"https://x/{id_}", language="en", codec=codec, bitrate=bitrate, channels=channels, joc=joc
@@ -216,7 +216,7 @@ def test_codec_priority_alone_keeps_each_explicit_range() -> None:
     assert [v.id for v in prefer_videos(pool, [], ["HEVC", "AVC"])] == ["hdr-hevc", "sdr-avc"]
 
 
-def pick(pool: list[Video], requests: Optional[list[str]], **priorities: Any) -> list[str]:
+def pick(pool: list[Video], requests: list[str] | None, **priorities: Any) -> list[str]:
     return [v.id for v in select_videos(pool, [], [], [], requests, False, False, **priorities)]
 
 

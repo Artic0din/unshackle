@@ -1,16 +1,21 @@
 import asyncio
 import json
 import sys
+import threading
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
 
+from tests.remote.sessions import hold_session
 from unshackle.core import remote_service
 from unshackle.core.api import handlers
-from unshackle.core.api.errors import APIError, APIErrorCode
+from unshackle.core.api.errors import APIError
+from unshackle.core.api.key_policy import KeyPolicy
 from unshackle.core.approval import ApprovalNotice
 from unshackle.core.config import config
+from unshackle.core.remote_protocol import APIErrorCode
 
 SERVICES = [
     {
@@ -107,7 +112,7 @@ async def test_client_region_splits_the_pool(pool):
 def remote_config(monkeypatch):
     monkeypatch.setattr(config, "remote_services", {"srv": {"url": "https://srv", "api_key": "k"}})
     monkeypatch.setattr(remote_service, "remote_service_list", lambda name: SERVICES)
-    monkeypatch.setattr(handlers, "get_allowed_services", lambda request=None: None)
+    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy())
 
 
 def test_remote_server_resolves_case_and_aliases(remote_config):
@@ -130,8 +135,17 @@ def test_remote_server_rejects(remote_config, data, code):
     assert e.value.error_code == code
 
 
+@pytest.mark.parametrize(("entry", "proxy"), [({"server_proxy": True}, {"proxy": "ca"}), ({}, {})])
+def test_a_relayed_request_gets_the_geofence_proxy_only_under_server_proxy(remote_config, monkeypatch, entry, proxy):
+    fenced = {**INFO, "geofence": ["ca"]}
+    monkeypatch.setattr(remote_service, "remote_service_list", lambda name: [fenced])
+    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy(entry))
+    data = {"remote": "srv", "service": "example"}
+    assert asyncio.run(handlers.relay_target(data)) == ("srv", fenced, {**data, "service": "EXAMPLE", **proxy})
+
+
 def test_remote_server_applies_the_allowlist_and_reports_an_unreachable_server(remote_config, monkeypatch):
-    monkeypatch.setattr(handlers, "get_allowed_services", lambda request=None: ["OTHER"])
+    monkeypatch.setattr(handlers, "request_policy", lambda request=None: KeyPolicy({"services": ["OTHER"]}))
     with pytest.raises(APIError) as e:
         handlers.remote_server({"remote": "srv", "service": "EXAMPLE"})
     assert e.value.error_code == APIErrorCode.INVALID_SERVICE
@@ -158,17 +172,6 @@ def test_make_remote_service_passes_only_cli_options(remote_config, monkeypatch)
     assert built["args"][5]["EXAMPLE"] == {"x": 1}
 
 
-def test_make_remote_auth_only_service(remote_config):
-    original_name = remote_service.RemoteService.__name__
-    remote = remote_service.make_remote_service(None, "srv", "EXAMPLE", None, {}, auth_only=True)
-    try:
-        assert remote.auth_only
-        assert remote.title == ""
-    finally:
-        remote_service.RemoteService.__name__ = original_name
-        remote.session.close()
-
-
 def test_a_service_option_named_like_a_dl_value_passes_only_nested():
     info = {"cli_params": [{"kind": "option", "name": "profile"}]}
     assert remote_service.remote_service_params(info, {"service_params": {"profile": "QC"}}) == {"profile": "QC"}
@@ -182,67 +185,172 @@ def test_remote_error_carries_its_reason_and_exits_a_cli_run():
     assert not remote_service.RemoteError("Server error [NOT_FOUND]: no title", "NOT_FOUND").session_broke
 
 
-def test_a_geofenced_remote_service_gets_its_first_allowed_region_as_proxy(monkeypatch):
-    monkeypatch.setattr(handlers, "server_proxy_allowed", lambda request=None: True)
-    fenced = {"tag": "EXAMPLE", "geofence": ["US", "ca"], "geoblock": ["us"]}
-    assert handlers.geofence_proxy({}, {"tag": "EXAMPLE", "geofence": ["US", "ca"]}) == {"proxy": "us"}
-    assert handlers.geofence_proxy({}, fenced) == {"proxy": "ca"}
-    assert handlers.geofence_proxy({"proxy": "gb"}, fenced) == {}
-    assert handlers.geofence_proxy({"no_proxy": True}, fenced) == {}
-    assert handlers.geofence_proxy({}, INFO) == {}
+def test_quiet_mutes_a_remote_error_the_caller_reports(caplog):
+    with caplog.at_level("DEBUG", logger="remote_service"), remote_service.quiet():
+        with remote_service.quiet(lambda: False):
+            remote_service.RemoteError("Server error [SERVICE_ERROR]: refused", "SERVICE_ERROR")
+        remote_service.RemoteError("Remote auth failed: bad key", "AUTH")
+    remote_service.RemoteError("Server error [NOT_FOUND]: outside", "NOT_FOUND")
 
-    monkeypatch.setattr(handlers, "server_proxy_allowed", lambda request=None: False)
-    assert handlers.geofence_proxy({}, fenced) == {}
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("DEBUG", "Server error [SERVICE_ERROR]: refused"),
+        ("DEBUG", "Remote auth failed: bad key"),
+        ("ERROR", "Server error [NOT_FOUND]: outside"),
+    ]
+
+
+def test_an_unreachable_server_list_logs_one_warning(monkeypatch, caplog):
+    class Down:
+        def get(self, endpoint):
+            raise remote_service.RemoteError("Could not connect to remote server at http://srv", "CONNECT")
+
+    monkeypatch.setattr(remote_service, "remote_client", lambda name: Down())
+    monkeypatch.setattr(remote_service, "_remote_lists", {})
+
+    assert remote_service.remote_service_list("down") is None
+    assert [r.levelname for r in caplog.records if r.levelname in ("WARNING", "ERROR")] == ["WARNING"]
+
+
+def test_a_quiet_remote_login_shows_its_last_server_lines_as_a_notice(monkeypatch):
+    import logging
+
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_notice", lambda message, qr=None: shown.append(message))
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    logs = iter([["+ IP Region: CA"], ["+ Open URL: https://example.test/start\n+ Enter pair code: 9835-2503"], []])
+    statuses = iter(["authenticating", "authenticating", "authenticating", "authenticated"])
+
+    class Client:
+        def get(self, endpoint):
+            return {"status": next(statuses)}
+
+        def get_optional(self, endpoint):
+            batch = next(logs, [])
+            first = remote.seq + 1
+            remote.seq += len(batch)
+            records = [{"seq": first + i, "level": "INFO", "message": m} for i, m in enumerate(batch)]
+            return {"logs": records, "last_seq": remote.seq}
+
+    remote = object.__new__(remote_service.RemoteService)
+    remote.seq = 0
+    remote.client, remote.auth_notice, remote.auth_qr = Client(), None, None
+    hold_session(remote)
+    remote.log = logging.getLogger("test")
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+
+    remote_channel.PollingChannel(remote_channel.ServerMessages(remote)).wait_auth()
+    # silent while the remote was still logging; the pair code once it went quiet; cleared when done
+    assert shown == ["+ IP Region: CA\n+ Open URL: https://example.test/start\n+ Enter pair code: 9835-2503", None]
+    assert remote.auth_notice is None
+
+
+def test_a_relayed_login_keeps_its_qr_code_until_the_login_ends(monkeypatch):
+    import logging
+
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_notice", lambda message, qr=None: shown.append(message))
+    monkeypatch.setattr(remote_channel, "show_qr", lambda data: pytest.fail("a relaying serve has no terminal"))
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+    remote = object.__new__(remote_service.RemoteService)
+    remote.auth_notice, remote.auth_qr, remote._input_bridge = None, None, object()
+    remote.log = logging.getLogger("test")
+    messages = remote_channel.ServerMessages(remote)
+    messages.show_logs([{"seq": 1, "level": "INFO", "message": "Scan the code", "qr": "https://login.example/scan"}])
+    assert remote.auth_qr == "https://login.example/scan"
+    messages.login_done()
+    assert remote.auth_qr is None and shown == [None]
 
 
 PAIRING_NOTICE = ApprovalNotice("Approve this device", "https://tv.example/pair", "ABCD", "2030-01-01T00:00:00Z")
 
 
+def test_a_relayed_jobs_approval_qr_code_stays_out_of_its_dashboard_view(monkeypatch):
+    import os
+
+    from unshackle.core import remote_channel
+    from unshackle.core.api import download_worker
+    from unshackle.core.api.download_manager import dashboard_job_view
+    from unshackle.core.console import (
+        set_approval_handler,
+        set_authentication_handler,
+        set_notice_handler,
+        set_prompt_handler,
+    )
+
+    code = "https://login.example/approve?code=EXAMPLE"
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: read_fd))
+    job: dict = {}
+    download_worker.relay_prompts(job.update)
+    try:
+        messages = remote_channel.ServerMessages(approval_remote(client=None))
+        messages.relay_approval(ApprovalNotice("Scan to approve", qr=code).to_dict())
+        messages.show_logs([{"seq": 1, "level": "INFO", "message": "Waiting for device approval"}])
+        messages.note_waiting(1)
+
+        assert job["notice"] == "Waiting for device approval"
+        assert job["approval"] == {"message": "Scan to approve", "qr": code}
+        assert code not in json.dumps(dashboard_job_view(job))
+    finally:
+        set_prompt_handler(None)
+        set_notice_handler(None)
+        set_approval_handler(None)
+        set_authentication_handler(None)
+        os.close(write_fd)
+
+
+def approval_remote(client: object, bridge: object = None) -> remote_service.RemoteService:
+    import logging
+
+    remote = object.__new__(remote_service.RemoteService)
+    remote.client, remote.auth_notice, remote.auth_qr, remote._input_bridge = client, None, None, bridge
+    hold_session(remote)
+    remote.log = logging.getLogger("test")
+    return remote
+
+
 @pytest.mark.parametrize("outcome", ["authenticated", "failed", "invalid", "timeout", "cancelled"])
 def test_remote_login_shows_structured_approval_instead_of_server_logs(monkeypatch, outcome):
-    import logging
-    from threading import Lock
+    from unshackle.core import remote_channel
 
     shown = []
-    monkeypatch.setattr(remote_service, "show_approval", shown.append)
-    clock = [0]
-    monkeypatch.setattr(
-        remote_service,
-        "time",
-        SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: clock.__setitem__(0, clock[0] + 1)),
-    )
-    logs = iter([["+ IP Region: CA"], []])
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+    clock = [0.0]
+    monkeypatch.setattr(remote_channel, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     class Client:
         polls = 0
 
         def get(self, endpoint):
             self.polls += 1
+            clock[0] += 1
             if self.polls == 1:
                 return {"status": "authenticating", "approval": PAIRING_NOTICE.to_dict()}
             if outcome == "cancelled":
                 raise KeyboardInterrupt
             if outcome == "invalid":
                 return {"status": "authenticating", "approval": {"message": "Pair", "extra": "private-fixture"}}
+            if outcome == "timeout":
+                return {"status": "authenticating", "approval": PAIRING_NOTICE.to_dict()}
             return {"status": outcome}
 
         def get_optional(self, endpoint):
-            batch = next(logs, [])
-            remote.seq += len(batch)
-            return {"logs": [{"level": "INFO", "message": m} for m in batch], "last_seq": remote.seq}
+            return {"logs": [], "last_seq": 0}
 
-    remote = object.__new__(remote_service.RemoteService)
-    remote.seq = 0
-    remote.client, remote._session_id, remote._log_seq = Client(), "sid", 0
-    remote._recent_logs, remote.auth_approval, remote._log_drain_lock = [], None, Lock()
-    remote.log, remote._cdm_sessions, remote._input_bridge = logging.getLogger("test"), {}, None
-    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+    remote = approval_remote(Client())
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(remote))
 
     if outcome == "authenticated":
-        remote.poll_auth_completion(poll_interval=0)
+        channel.wait_auth()
     elif outcome == "cancelled":
         with pytest.raises(KeyboardInterrupt):
-            remote.poll_auth_completion(poll_interval=0)
+            channel.wait_auth()
     else:
         error = {
             "invalid": "^Remote auth returned an invalid approval payload$",
@@ -250,20 +358,19 @@ def test_remote_login_shows_structured_approval_instead_of_server_logs(monkeypat
             "failed": "auth failed",
         }[outcome]
         with pytest.raises(remote_service.RemoteError, match=error):
-            remote.poll_auth_completion(poll_interval=0, timeout=1 if outcome == "timeout" else 600)
+            channel.wait_auth(timeout=3 if outcome == "timeout" else 600)
     assert shown == [PAIRING_NOTICE, None]
-    assert remote.auth_approval is None
+    assert channel.messages.approval is None
 
 
 def test_remote_login_relays_redacted_authentication_observations(monkeypatch):
-    import logging
-    from threading import Lock
-
+    from unshackle.core import remote_channel
     from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 
     observed = []
     monkeypatch.setattr(remote_service, "publish_authentication", observed.append)
-    monkeypatch.setattr(remote_service.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
     responses = iter(
         [
             {
@@ -284,14 +391,8 @@ def test_remote_login_relays_redacted_authentication_observations(monkeypatch):
         def get_optional(self, endpoint):
             return {"logs": [], "last_seq": 0}
 
-    remote = object.__new__(remote_service.RemoteService)
-    remote.client, remote._session_id, remote._log_seq = Client(), "sid", 0
-    remote._recent_logs, remote.auth_approval, remote._log_drain_lock = [], None, Lock()
-    remote.auth_observation = None
-    remote.log, remote._cdm_sessions, remote._input_bridge = logging.getLogger("test"), {}, None
-    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
-
-    remote.poll_auth_completion(poll_interval=0)
+    remote = approval_remote(Client())
+    remote_channel.PollingChannel(remote_channel.ServerMessages(remote)).wait_auth()
 
     assert observed == [
         AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="pairing"),
@@ -300,10 +401,11 @@ def test_remote_login_relays_redacted_authentication_observations(monkeypatch):
 
 
 def test_remote_login_rejects_unstructured_authentication_observation_without_echoing_it(monkeypatch):
-    import logging
-    from threading import Lock
+    from unshackle.core import remote_channel
 
-    monkeypatch.setattr(remote_service.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(remote_service, "publish_authentication", lambda observation: None)
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
 
     class Client:
         def get(self, endpoint):
@@ -315,15 +417,9 @@ def test_remote_login_rejects_unstructured_authentication_observation_without_ec
         def get_optional(self, endpoint):
             return {"logs": [], "last_seq": 0}
 
-    remote = object.__new__(remote_service.RemoteService)
-    remote.client, remote._session_id, remote._log_seq = Client(), "sid", 0
-    remote._recent_logs, remote.auth_approval, remote._log_drain_lock = [], None, Lock()
-    remote.auth_observation = None
-    remote.log, remote._cdm_sessions, remote._input_bridge = logging.getLogger("test"), {}, None
-    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
-
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(approval_remote(Client())))
     with pytest.raises(remote_service.RemoteError) as exc_info:
-        remote.poll_auth_completion(poll_interval=0)
+        channel.wait_auth()
     assert exc_info.value.message == "Remote auth returned an invalid authentication observation"
     assert "private material" not in exc_info.value.message
 
@@ -341,13 +437,12 @@ def test_remote_login_classifies_transport_failure_and_cancellation(
     expected_state,
     expected_failure,
 ):
-    import logging
-    from threading import Lock
-
+    from unshackle.core import remote_channel
     from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 
     observed = []
     monkeypatch.setattr(remote_service, "publish_authentication", observed.append)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
 
     class Client:
         def get(self, endpoint):
@@ -358,16 +453,13 @@ def test_remote_login_classifies_transport_failure_and_cancellation(
         def get_optional(self, endpoint):
             return {"logs": [], "last_seq": 0}
 
-    remote = object.__new__(remote_service.RemoteService)
-    remote.client, remote._session_id, remote._log_seq = Client(), "sid", 0
-    remote._recent_logs, remote.auth_approval, remote._log_drain_lock = [], None, Lock()
+    remote = approval_remote(Client())
     remote.auth_observation = AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
-    remote.log, remote._cdm_sessions, remote._input_bridge = logging.getLogger("test"), {}, None
-    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(remote))
 
     expected_exception = KeyboardInterrupt if failure_kind == "CANCEL" else remote_service.RemoteError
     with pytest.raises(expected_exception):
-        remote.poll_auth_completion(poll_interval=0)
+        channel.wait_auth()
 
     payload = observed[-1].to_dict()
     assert payload["state"] == expected_state
@@ -377,18 +469,17 @@ def test_remote_login_classifies_transport_failure_and_cancellation(
 
 @pytest.mark.parametrize("terminal", ["timed_out", "cancelled"])
 def test_remote_login_preserves_its_session_bridges_terminal_result(monkeypatch, terminal):
-    import logging
-    from threading import Lock
-
+    from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge
     from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 
     bridge = InputBridge()
     waiting = AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
     bridge.set_authentication_observation(waiting)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
 
     if terminal == "timed_out":
-        bridge.request_input = lambda prompt: InputBridge.request_input(bridge, prompt, timeout=0)
+        bridge.request_input = lambda prompt, qr=None: InputBridge.request_input(bridge, prompt, timeout=0)
         expected_exception = TimeoutError
     else:
         bridge.cancel()
@@ -401,15 +492,12 @@ def test_remote_login_preserves_its_session_bridges_terminal_result(monkeypatch,
         def get_optional(self, endpoint):
             return {"logs": [], "last_seq": 0}
 
-    remote = object.__new__(remote_service.RemoteService)
-    remote.client, remote._session_id, remote._log_seq = Client(), "sid", 0
-    remote._recent_logs, remote.auth_approval, remote._log_drain_lock = [], None, Lock()
+    remote = approval_remote(Client(), bridge)
     remote.auth_observation = waiting
-    remote.log, remote._cdm_sessions, remote._input_bridge = logging.getLogger("test"), {}, bridge
-    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(remote))
 
     with pytest.raises(expected_exception):
-        remote.poll_auth_completion(poll_interval=0)
+        channel.wait_auth()
 
     assert remote.auth_observation == bridge.get_authentication_observation()
     assert remote.auth_observation is not None
@@ -417,21 +505,15 @@ def test_remote_login_preserves_its_session_bridges_terminal_result(monkeypatch,
 
 
 def test_reopening_a_session_clears_its_previous_authentication_result():
-    from threading import Event
-    from types import SimpleNamespace
-
     from unshackle.core.api.input_bridge import InputBridge
     from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 
     bridge = InputBridge()
     previous = AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")
     bridge.set_authentication_observation(previous)
-    remote = object.__new__(remote_service.RemoteService)
-    remote._server_cdm = remote._server_device = remote._server_vault = False
-    remote._keepalive_stop, remote._session_id = Event(), "old-session"
-    remote.client = SimpleNamespace(tunnel=None)
-    remote._log_seq, remote._segment_filters = 4, {"track": object()}
-    remote.auth_observation, remote._input_bridge = previous, bridge
+    remote = approval_remote(SimpleNamespace(), bridge)
+    remote._segment_filters = {"track": object()}
+    remote.auth_observation = previous
     remote.wait_for_server = lambda accepting: False
 
     assert remote.reopen() is False
@@ -439,15 +521,35 @@ def test_reopening_a_session_clears_its_previous_authentication_result():
     assert bridge.get_authentication_observation() is None
 
 
-def test_headless_remote_login_routes_approval_through_its_session_bridge(monkeypatch):
-    import logging
-    from threading import Lock
+async def test_the_session_channel_relays_the_login_lifecycle_state():
+    from unshackle.core import remote_channel
+    from unshackle.core.api.input_bridge import InputBridge
+    from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 
+    bridge = InputBridge()
+    remote = approval_remote(SimpleNamespace(session=SimpleNamespace(headers={})), bridge)
+    remote.service_tag = "EXAMPLE"
+    messages = remote_channel.ServerMessages(remote)
+    channel = remote_channel.WebSocketChannel(messages, remote_channel.PollingChannel(messages))
+
+    await channel.receive(None, {"type": "authentication", "authentication": {"state": "waiting", "method": "pairing"}})
+    assert bridge.get_authentication_observation() == AuthenticationObservation(
+        AuthenticationState.WAITING, method="pairing"
+    )
+
+    await channel.receive(None, {"type": "authentication", "authentication": {"state": "waiting", "note": "private"}})
+    assert channel.failure is not None
+    assert channel.failure.message == "Remote auth returned an invalid authentication observation"
+
+
+def test_headless_remote_login_routes_approval_through_its_session_bridge(monkeypatch):
+    from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge
 
     bridge = InputBridge()
-    monkeypatch.setattr(remote_service, "show_approval", lambda approval: pytest.fail("used shared console"))
-    monkeypatch.setattr(remote_service.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(remote_channel, "show_approval", lambda *a, **k: pytest.fail("used shared console"))
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
 
     class Client:
         calls = 0
@@ -462,16 +564,15 @@ def test_headless_remote_login_routes_approval_through_its_session_bridge(monkey
         def get_optional(self, endpoint):
             return {"logs": [], "last_seq": 0}
 
-    remote = object.__new__(remote_service.RemoteService)
-    remote.client, remote._session_id, remote._log_seq = Client(), "sid", 0
-    remote._recent_logs, remote.auth_approval, remote._log_drain_lock = [], None, Lock()
-    remote.log, remote._cdm_sessions, remote._input_bridge = logging.getLogger("test"), {}, bridge
-    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
-
-    remote.poll_auth_completion(poll_interval=0)
+    channel = remote_channel.PollingChannel(remote_channel.ServerMessages(approval_remote(Client(), bridge)))
+    channel.wait_auth()
 
     assert bridge.get_pending_approval() is None
-    assert remote._approval_owner is None and remote._approval_sent is None
+    assert channel.messages.approval is None
+
+
+AGAIN = ApprovalNotice("Approve this device again")
+AGAIN_REPLY = {"status": "authenticated", "approval": {"message": "Approve this device again"}}
 
 
 class _PollsThenStops:
@@ -488,158 +589,194 @@ class _PollsThenStops:
         return False
 
 
-def _post_login_poller(monkeypatch, responses, bridge=None):
-    import logging
+class _PromptServer:
+    """The prompt replies of an authenticated remote session; the poll numbered *held* waits for the test."""
 
-    class Response:
-        def __init__(self, body):
-            self.body = body
+    def __init__(self, reply: Callable[[int], dict], held: int = 0) -> None:
+        self.reply, self.held, self.polls = reply, held, 0
+        self.lock = threading.Lock()
+        self.holding, self.release = threading.Event(), threading.Event()
+        self.answers: list[dict] = []
 
-        def json(self):
-            return self.body
+    def probe(self, endpoint: str) -> dict:
+        with self.lock:
+            self.polls += 1
+            number = self.polls
+        if number == self.held:
+            self.holding.set()
+            assert self.release.wait(5)
+        return self.reply(number)
 
-    class Session:
-        def get(self, url, timeout):
-            return Response(next(responses))
+    def post(self, endpoint: str, body: dict) -> None:
+        self.answers.append(body)
 
-    remote = object.__new__(remote_service.RemoteService)
-    remote.client = SimpleNamespace(server_url="http://srv", session=Session())
-    remote._session_id, remote.auth_approval, remote._input_bridge = "sid", None, bridge
-    remote.log, remote._cdm_sessions = logging.getLogger("test"), {}
-    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
-    return remote
+
+def _post_login_channel(monkeypatch, server, bridge=None, local_cdm=None):
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_service.RemoteService, "local_cdm", local_cdm)
+    remote = approval_remote(server, bridge)
+    remote.service_tag = "EXAMPLE"
+    return remote_channel.PollingChannel(remote_channel.ServerMessages(remote))
+
+
+def _replies(*replies: dict) -> Callable[[int], dict]:
+    return lambda number: replies[number - 1]
+
+
+def _run_polls(channel, polls: int) -> None:
+    stop = channel.cdm_stop = _PollsThenStops(polls)
+    channel.poll_cdm_calls(stop, 0)
+
+
+def _request(channel):
+    """Run one request through the channel's in_flight hook until the test sets the returned event."""
+    from unshackle.core.remote_protocol import TITLES_ROUTE
+
+    entered, done = threading.Event(), threading.Event()
+
+    def run() -> None:
+        with channel.in_flight(channel.messages.route(TITLES_ROUTE)):
+            entered.set()
+            assert done.wait(5)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert entered.wait(5)
+    return thread, done
+
+
+def _wait_for(condition) -> None:
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _pollers() -> int:
+    return len([t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"])
 
 
 def test_a_post_login_approval_is_shown_and_cleared_while_requests_run(monkeypatch):
+    from unshackle.core import remote_channel
+
     shown = []
-    monkeypatch.setattr(remote_service, "show_approval", shown.append)
-    responses = iter(
-        [
-            {"status": "authenticated"},
-            {"status": "authenticated", "approval": PAIRING_NOTICE.to_dict()},
-            {"status": "authenticated", "approval": PAIRING_NOTICE.to_dict()},
-            {"status": "authenticated"},
-        ]
-    )
-    remote = _post_login_poller(monkeypatch, responses)
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    replies = _replies({"status": "authenticated"}, AGAIN_REPLY, AGAIN_REPLY, {"status": "authenticated"})
+    channel = _post_login_channel(monkeypatch, _PromptServer(replies))
 
-    remote.poll_cdm_calls(_PollsThenStops(4), interval=0)
+    _run_polls(channel, 4)
 
-    assert shown == [PAIRING_NOTICE, None]
-    assert remote.auth_approval is None
+    assert shown == [AGAIN, None]
+    assert channel.messages.approval is None
 
 
 def test_a_post_login_approval_is_cleared_when_the_last_request_ends(monkeypatch):
+    from unshackle.core import remote_channel
+
     shown = []
-    monkeypatch.setattr(remote_service, "show_approval", shown.append)
-    responses = iter([{"status": "authenticated", "approval": {"message": "Approve this device again"}}])
-    remote = _post_login_poller(monkeypatch, responses)
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    channel = _post_login_channel(monkeypatch, _PromptServer(_replies(AGAIN_REPLY)))
 
-    remote.poll_cdm_calls(_PollsThenStops(1), interval=0)
+    _run_polls(channel, 1)
 
-    assert shown == [ApprovalNotice("Approve this device again"), None]
-    assert remote.auth_approval is None
+    assert shown == [AGAIN, None]
+    assert channel.messages.approval is None
+
+
+def test_a_replaced_poller_leaves_its_approval_to_the_next_one(monkeypatch):
+    from unshackle.core import remote_channel
+
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    channel = _post_login_channel(monkeypatch, _PromptServer(_replies(AGAIN_REPLY)))
+    stop = _PollsThenStops(1)
+    channel.cdm_stop = threading.Event()  # the next request's poller
+
+    channel.poll_cdm_calls(stop, 0)
+
+    assert shown == [AGAIN]
 
 
 def test_a_post_login_approval_reaches_a_headless_sessions_bridge(monkeypatch):
+    from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge
 
-    monkeypatch.setattr(remote_service, "show_approval", lambda approval: pytest.fail("used shared console"))
+    monkeypatch.setattr(remote_channel, "show_approval", lambda *a, **k: pytest.fail("used shared console"))
     bridge = InputBridge()
-    responses = iter([{"status": "authenticated", "approval": {"message": "Approve this device again"}}])
-    remote = _post_login_poller(monkeypatch, responses, bridge)
     seen = []
     real_set = bridge.set_approval
     bridge.set_approval = lambda approval: (seen.append(approval), real_set(approval))
+    channel = _post_login_channel(monkeypatch, _PromptServer(_replies(AGAIN_REPLY)), bridge)
 
-    remote.poll_cdm_calls(_PollsThenStops(1), interval=0)
+    _run_polls(channel, 1)
 
-    assert seen == [ApprovalNotice("Approve this device again"), None]
+    assert seen == [AGAIN, None]
     assert bridge.get_pending_approval() is None
 
 
 def test_an_invalid_post_login_approval_does_not_stop_the_poller(monkeypatch):
+    from unshackle.core import remote_channel
+
     shown = []
-    monkeypatch.setattr(remote_service, "show_approval", shown.append)
-    responses = iter(
-        [
-            {"status": "authenticated", "approval": {"message": ""}},
-            {"status": "authenticated", "approval": {"message": "Approve this device again"}},
-        ]
-    )
-    remote = _post_login_poller(monkeypatch, responses)
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    replies = _replies({"status": "authenticated", "approval": {"message": ""}}, AGAIN_REPLY)
+    channel = _post_login_channel(monkeypatch, _PromptServer(replies))
 
-    remote.poll_cdm_calls(_PollsThenStops(2), interval=0)
+    _run_polls(channel, 2)
 
-    assert shown == [ApprovalNotice("Approve this device again"), None]
+    assert shown == [AGAIN, None]
 
 
-class _FakeResponse:
-    status_code = 200
-    headers = {"Content-Type": "application/json"}
-    text = ""
+def test_a_bridge_with_no_user_does_not_stop_the_poller(monkeypatch):
+    """A serve relaying a request with no user refuses the approval; CDM calls of the request must still be answered."""
+    from unshackle.core.api.input_bridge import NoUserBridge
 
-    def __init__(self, body):
-        self.body = body
+    server = _PromptServer(_replies(AGAIN_REPLY, {"status": "authenticated"}))
+    channel = _post_login_channel(monkeypatch, server, NoUserBridge())
 
-    def json(self):
-        return self.body
+    _run_polls(channel, 2)
 
-
-class _ScriptedSession:
-    """A requests session whose prompt GETs and other requests are released by the test."""
-
-    def __init__(self, approval):
-        import threading
-
-        self.approval = approval
-        self.prompt_gets = 0
-        self.held_get = 1
-        self.cdm_call = None
-        self.answers = []
-        self.first_prompt_in_flight = threading.Event()
-        self.release_first_prompt = threading.Event()
-        self.request_gates = []
-
-    def post(self, url, timeout, json=None):
-        if url.endswith("/prompt"):
-            self.answers.append(json)
-        return _FakeResponse({"session_id": "sid", "status": "authenticated"})
-
-    def get(self, url, timeout, json=None):
-        if url.endswith("/prompt"):
-            self.prompt_gets += 1
-            if self.prompt_gets == self.held_get:
-                self.first_prompt_in_flight.set()
-                assert self.release_first_prompt.wait(5)
-            if self.cdm_call is not None and self.prompt_gets > 1:
-                return _FakeResponse({"status": "pending_input", "cdm_call": self.cdm_call})
-            return _FakeResponse({"status": "authenticated", "approval": self.approval})
-        assert self.request_gates.pop(0).wait(5)
-        return _FakeResponse({})
+    assert server.polls == 2
 
 
-def _authenticated_session(monkeypatch, local_cdm):
-    import logging
-    import threading
+def test_a_session_without_a_local_cdm_shows_a_post_login_approval_during_a_request(monkeypatch):
+    from unshackle.core import remote_channel
 
-    from unshackle.core.remote_service import RemoteClient
+    shown = []
+    monkeypatch.setattr(remote_channel, "show_approval", lambda approval, owner=None: shown.append(approval))
+    monkeypatch.setattr(remote_channel, "APPROVAL_POLL_INTERVAL", 0.01)
+    channel = _post_login_channel(monkeypatch, _PromptServer(lambda number: AGAIN_REPLY))
 
-    session = _ScriptedSession({"message": "Approve this device again"})
-    svc = remote_service.RemoteService.__new__(remote_service.RemoteService)
-    svc.client = RemoteClient("http://srv", "key")
-    svc.client._session = session
-    svc.ctx = SimpleNamespace(obj=SimpleNamespace(cdm=local_cdm, cdm_entry=False), parent=None)
-    svc.service_tag, svc.title_id, svc.log = "EXAMPLE", "t1", logging.getLogger("test")
-    svc._server_cdm, svc._server_accounts, svc._service_params, svc._client_config = None, {"global": True}, {}, None
-    svc._cdm_sessions, svc._cdm_lock, svc._cdm_requests = {}, threading.Lock(), 0
-    svc._cdm_stop, svc._cdm_poller = threading.Event(), None
-    svc.auth_approval, svc._input_bridge, svc._session = None, None, SimpleNamespace(proxies={})
-    svc.drain_server_logs = lambda: None
-    svc.start_keepalive = lambda: None
-    svc.close = lambda: None
-    monkeypatch.setattr(handlers.config, "cdm", {})
-    return svc, session
+    request, done = _request(channel)
+    _wait_for(lambda: shown)
+    done.set()
+    request.join(5)
+    _wait_for(lambda: shown[-1:] == [None])
+
+    assert shown == [AGAIN, None]
+
+
+def test_the_next_request_answers_a_cdm_call_while_the_previous_poll_is_still_running(monkeypatch):
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    call = {"status": "pending_input", "cdm_call": {"op": "unknown"}}
+    server = _PromptServer(lambda number: call if number > 1 else AGAIN_REPLY, held=1)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
+
+    first, first_done = _request(channel)
+    assert server.holding.wait(5)
+    first_done.set()
+    first.join(5)
+
+    second, second_done = _request(channel)
+    _wait_for(lambda: server.answers)  # the first poll is still inside its GET
+    server.release.set()
+    second_done.set()
+    second.join(5)
+
+    assert server.answers[0] == {"response": json.dumps({"error": "unknown CDM call 'unknown'"})}
 
 
 class _FakeLive:
@@ -668,168 +805,100 @@ def terminal_console(monkeypatch):
     return console_module
 
 
-def _request_thread(svc, session):
-    import threading
+def _overlapping_requests(channel, server, between: Callable[[], bool]):
+    """End a request while its poll is held, start the next, and release the held poll once *between* holds.
 
-    gate = threading.Event()
-    session.request_gates.append(gate)
-    thread = threading.Thread(target=svc.client.get, args=("/api/session/sid/titles",))
-    thread.start()
-    return thread, gate
-
-
-def _wait_for(condition):
-    deadline = time.monotonic() + 5
-    while not condition():
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-
-
-def test_a_session_without_a_local_cdm_shows_a_post_login_approval_during_a_request(monkeypatch):
-    shown = []
-    monkeypatch.setattr(remote_service, "show_approval", shown.append)
-    monkeypatch.setattr(remote_service, "APPROVAL_POLL_INTERVAL", 0.01)
-    svc, session = _authenticated_session(monkeypatch, local_cdm=None)
-    session.release_first_prompt.set()
-    svc.authenticate()
-
-    request, gate = _request_thread(svc, session)
-    _wait_for(lambda: shown)
-    gate.set()
-    request.join(5)
-    _wait_for(lambda: shown[-1:] == [None])
-
-    assert shown == [ApprovalNotice("Approve this device again"), None]
-
-
-def test_the_next_request_answers_a_cdm_call_while_the_previous_poll_is_still_running(monkeypatch):
-    svc, session = _authenticated_session(monkeypatch, local_cdm=SimpleNamespace(is_playready=False))
-    session.cdm_call = {"op": "unknown"}
-    svc.authenticate()
-
-    first, first_gate = _request_thread(svc, session)
-    assert session.first_prompt_in_flight.wait(5)
-    first_gate.set()
+    Returns the still-running second request for `_end_request`.
+    """
+    first, first_done = _request(channel)
+    assert server.holding.wait(5)
+    first_done.set()
     first.join(5)
+    second = _request(channel)
+    _wait_for(between)
+    server.release.set()
+    _wait_for(lambda: _pollers() == 1)  # the first poller has exited
+    return second
 
-    second, second_gate = _request_thread(svc, session)
-    _wait_for(lambda: session.answers)  # the first poll is still inside its GET
-    session.release_first_prompt.set()
-    second_gate.set()
-    second.join(5)
 
-    assert session.answers[0] == {"response": json.dumps({"error": "unknown CDM call 'unknown'"})}
+def _end_request(request) -> None:
+    thread, done = request
+    done.set()
+    thread.join(5)
+    _wait_for(lambda: _pollers() == 0)
 
 
 def test_a_delayed_prompt_response_does_not_clear_the_next_requests_approval_notice(monkeypatch, terminal_console):
-    import threading
+    from unshackle.core import remote_channel
 
-    svc, session = _authenticated_session(monkeypatch, local_cdm=SimpleNamespace(is_playready=False))
-    svc.authenticate()
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    server = _PromptServer(lambda number: AGAIN_REPLY, held=1)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
 
-    first, first_gate = _request_thread(svc, session)
-    assert session.first_prompt_in_flight.wait(5)
-    first_gate.set()
-    first.join(5)
-
-    second, second_gate = _request_thread(svc, session)
-    _wait_for(lambda: session.prompt_gets >= 2 and terminal_console._approval_renderables)
-    session.release_first_prompt.set()
-    _wait_for(lambda: len([t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"]) == 1)
+    second = _overlapping_requests(
+        channel, server, lambda: server.polls >= 2 and terminal_console._approval_renderables
+    )
 
     assert len(terminal_console._approval_renderables) == 1
-    second_gate.set()
-    second.join(5)
-    _wait_for(lambda: not [t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"])
-
+    _end_request(second)
     assert terminal_console._approval_renderables == {}
     assert terminal_console._approval_live is None
 
 
 def test_a_delayed_prompt_response_does_not_clear_the_next_requests_headless_approval(monkeypatch):
-    import threading
-
+    from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge
 
-    svc, session = _authenticated_session(monkeypatch, local_cdm=SimpleNamespace(is_playready=False))
-    svc._input_bridge = bridge = InputBridge()
-    svc.authenticate()
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    bridge = InputBridge()
+    server = _PromptServer(lambda number: AGAIN_REPLY, held=1)
+    channel = _post_login_channel(monkeypatch, server, bridge, local_cdm=SimpleNamespace(is_playready=False))
 
-    first, first_gate = _request_thread(svc, session)
-    assert session.first_prompt_in_flight.wait(5)
-    first_gate.set()
-    first.join(5)
+    second = _overlapping_requests(channel, server, lambda: bridge.get_pending_approval() is not None)
 
-    second, second_gate = _request_thread(svc, session)
-    _wait_for(lambda: bridge.get_pending_approval() is not None)
-    session.release_first_prompt.set()
-    _wait_for(lambda: len([t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"]) == 1)
-
-    assert bridge.get_pending_approval() == ApprovalNotice("Approve this device again")
-    second_gate.set()
-    second.join(5)
-    _wait_for(lambda: bridge.get_pending_approval() is None)
+    assert bridge.get_pending_approval() == AGAIN
+    _end_request(second)
+    assert bridge.get_pending_approval() is None
 
 
-def test_a_predecessors_second_prompt_response_does_not_clear_an_approval_the_next_poller_already_fetched(monkeypatch):
-    import threading
-
+def test_a_predecessors_second_prompt_response_does_not_clear_an_approval_the_next_poller_already_fetched(
+    monkeypatch,
+):
+    from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge
 
-    svc, session = _authenticated_session(monkeypatch, local_cdm=SimpleNamespace(is_playready=False))
-    session.held_get = 2
-    svc._input_bridge = bridge = InputBridge()
-    svc.authenticate()
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    bridge = InputBridge()
+    server = _PromptServer(lambda number: AGAIN_REPLY, held=2)
+    channel = _post_login_channel(monkeypatch, server, bridge, local_cdm=SimpleNamespace(is_playready=False))
 
-    first, first_gate = _request_thread(svc, session)
-    assert session.first_prompt_in_flight.wait(5)
-    assert bridge.get_pending_approval() == ApprovalNotice("Approve this device again")
-    first_gate.set()
-    first.join(5)
+    second = _overlapping_requests(channel, server, lambda: server.polls >= 3)
 
-    second, second_gate = _request_thread(svc, session)
-    _wait_for(lambda: session.prompt_gets >= 3)
-    session.release_first_prompt.set()
-    _wait_for(lambda: len([t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"]) == 1)
-
-    assert bridge.get_pending_approval() == ApprovalNotice("Approve this device again")
-    second_gate.set()
-    second.join(5)
-    _wait_for(lambda: bridge.get_pending_approval() is None)
+    assert bridge.get_pending_approval() == AGAIN
+    _end_request(second)
+    assert bridge.get_pending_approval() is None
 
 
 def test_a_predecessors_cleanup_does_not_clear_the_next_pollers_approval_in_a_download_worker(monkeypatch):
     import os
-    import threading
 
+    from unshackle.core import remote_channel
     from unshackle.core.api import download_worker
     from unshackle.core.console import set_approval_handler, set_authentication_handler, set_prompt_handler
 
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
     read_fd, write_fd = os.pipe()
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: read_fd))
     updates = []
-    approval = {"approval": {"message": "Approve this device again"}}
-    svc, session = _authenticated_session(monkeypatch, local_cdm=SimpleNamespace(is_playready=False))
-    session.held_get = 2
+    server = _PromptServer(lambda number: AGAIN_REPLY, held=2)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
     download_worker.relay_prompts(updates.append)
     try:
-        svc.authenticate()
-
-        first, first_gate = _request_thread(svc, session)
-        assert session.first_prompt_in_flight.wait(5)
-        assert updates == [approval]
-        first_gate.set()
-        first.join(5)
-
-        second, second_gate = _request_thread(svc, session)
-        _wait_for(lambda: session.prompt_gets >= 3)
-        session.release_first_prompt.set()
-        _wait_for(lambda: len([t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"]) == 1)
+        second = _overlapping_requests(channel, server, lambda: server.polls >= 3)
 
         assert {"approval": None} not in updates
-        second_gate.set()
-        second.join(5)
-        _wait_for(lambda: updates[-1] == {"approval": None})
+        _end_request(second)
+        assert updates == [{"approval": {"message": "Approve this device again"}}, {"approval": None}]
     finally:
         set_prompt_handler(None)
         set_approval_handler(None)
@@ -837,55 +906,48 @@ def test_a_predecessors_cleanup_does_not_clear_the_next_pollers_approval_in_a_do
         os.close(write_fd)
 
 
-def test_a_handlers_approval_is_cleared_only_by_the_poller_that_last_saw_it_and_set_again_after(monkeypatch):
-    from unshackle.core.console import set_approval_handler
-
-    updates = []
-    set_approval_handler(updates.append)
-    try:
-        svc, _ = _authenticated_session(monkeypatch, local_cdm=None)
-        old, new = object(), object()
-        notice = {"message": "Approve this device again"}
-
-        shown = svc.relay_approval(notice, None, old)
-        svc.relay_approval(notice, None, new)
-        svc.relay_approval(None, shown, old)
-        assert updates == [ApprovalNotice("Approve this device again")]
-
-        svc.relay_approval(None, shown, new)
-        svc.relay_approval(notice, None, old)
-        assert updates == [
-            ApprovalNotice("Approve this device again"),
-            None,
-            ApprovalNotice("Approve this device again"),
-        ]
-    finally:
-        set_approval_handler(None)
-
-
 def test_a_session_without_a_local_cdm_leaves_the_prompt_endpoint_alone_while_nothing_is_pending(monkeypatch):
-    svc, session = _authenticated_session(monkeypatch, local_cdm=None)
-    svc.authenticate()
-    session.prompt_gets = 0
+    server = _PromptServer(lambda number: {"status": "authenticated"})
+    channel = _post_login_channel(monkeypatch, server)
 
-    request, gate = _request_thread(svc, session)
+    request, done = _request(channel)
     time.sleep(0.8)  # a poll every 0.5 s would have made a GET by now
-    gate.set()
+    done.set()
     request.join(5)
 
-    assert session.prompt_gets == 0
+    assert server.polls == 0
 
 
 def test_a_session_with_a_local_cdm_still_polls_for_cdm_calls_every_half_second(monkeypatch):
-    svc, session = _authenticated_session(monkeypatch, local_cdm=SimpleNamespace(is_playready=False))
-    session.approval = None
-    session.release_first_prompt.set()
-    svc.authenticate()
+    server = _PromptServer(lambda number: {"status": "authenticated"})
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
 
-    request, gate = _request_thread(svc, session)
-    _wait_for(lambda: session.prompt_gets >= 1)
-    gate.set()
+    request, done = _request(channel)
+    _wait_for(lambda: server.polls >= 1)
+    done.set()
     request.join(5)
+
+
+async def test_a_cleared_approval_takes_its_qr_out_of_the_remote_logins(monkeypatch):
+    from unshackle.core import remote_channel
+
+    remote = approval_remote(object())
+    login = handlers.RemoteLogin("owner", "srv", "EXAMPLE", "show", remote)
+    remote._input_bridge = login.bridge
+    monkeypatch.setattr(handlers, "_remote_logins", {login.id: login})
+    monkeypatch.setattr(handlers, "request_policy", lambda request: KeyPolicy({}))
+    monkeypatch.setattr(handlers, "caller_key", lambda request: "owner")
+    messages = remote_channel.ServerMessages(remote)
+
+    async def listed() -> dict:
+        return json.loads((await handlers.remote_logins_handler(None)).text)["logins"][0]
+
+    messages.relay_approval({"message": "Scan to approve", "qr": "https://tv.example/scan"})
+    shown = await listed()
+    assert (shown["approval"]["qr"], shown["qr"]) == ("https://tv.example/scan", "https://tv.example/scan")
+    messages.relay_approval(None)
+    shown = await listed()
+    assert (shown["approval"], shown["qr"]) == (None, None)
 
 
 async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):
@@ -894,26 +956,30 @@ async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):
     from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 
     class Remote:
-        pass
+        auth_notice = None
+        auth_qr = None
 
     login = handlers.RemoteLogin("owner", "srv", "OTHER", "show", Remote())
-    login.bridge.set_approval(PAIRING_NOTICE)
     login.bridge.set_authentication_observation(
         AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
     )
     monkeypatch.setattr(handlers, "_remote_logins", {login.id: login})
-    monkeypatch.setattr(handlers, "is_admin", lambda request: False)
+    monkeypatch.setattr(handlers, "request_policy", lambda request: KeyPolicy({}))
     caller = {"key": "owner"}
     monkeypatch.setattr(handlers, "caller_key", lambda request: caller["key"])
     got = []
-    asker = th.Thread(target=lambda: got.append(login.bridge.request_input("Enter the code sent to your email")))
+    asker = th.Thread(
+        target=lambda: got.append(
+            login.bridge.request_input("Enter the code sent to your email", qr="https://login.example/scan")
+        )
+    )
     asker.start()
     while login.bridge.get_pending_prompt() is None:
         await asyncio.sleep(0.01)
 
     listed = json.loads((await handlers.remote_logins_handler(None)).text)["logins"]
     assert listed[0]["prompt"] == "Enter the code sent to your email"
-    assert listed[0]["approval"] == PAIRING_NOTICE.to_dict()
+    assert listed[0]["qr"] == "https://login.example/scan"
     assert listed[0]["authentication"] == {"state": "waiting", "method": "pairing"}
 
     caller["key"] = "someone-else"
@@ -929,34 +995,3 @@ async def test_a_remote_login_prompt_waits_for_its_owners_answer(monkeypatch):
     with pytest.raises(APIError) as e:
         await handlers.remote_login_input_handler(login.id, {"response": "again"}, None)
     assert e.value.error_code == APIErrorCode.CONFLICT
-
-
-@pytest.mark.parametrize(
-    "title, mode, error",
-    [
-        ("movie", True, ValueError),
-        (0, True, ValueError),
-        (None, False, ValueError),
-        (" ", False, ValueError),
-        ("movie", 1, TypeError),
-    ],
-)
-def test_remote_title_validation_precedes_connection(title, mode, error):
-    with pytest.raises(error):
-        remote_service.RemoteService(None, "EXAMPLE", title, "", "", {}, auth_only=mode)
-
-
-def test_auth_only_remote_requests_no_title(monkeypatch):
-    svc, session = _authenticated_session(monkeypatch, None)
-    svc.ctx.parent = SimpleNamespace(params={"no_proxy": True})
-    svc.auth_only = True
-    sent = []
-    monkeypatch.setattr(
-        session,
-        "post",
-        lambda url, timeout, json: sent.append(json) or _FakeResponse({"session_id": "sid", "status": "authenticated"}),
-    )
-    svc.authenticate()
-    assert sent[0]["auth_only"] and "title_id" not in sent[0]
-    with pytest.raises(RuntimeError, match="Auth-only remote sessions"):
-        svc.get_titles()

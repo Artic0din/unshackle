@@ -18,12 +18,13 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 
+import click
 import pytest
 import requests
 from aiohttp import web
@@ -33,7 +34,7 @@ from unshackle.commands import serve as serve_cmd
 from unshackle.commands.dl import dl as DL
 from unshackle.core import binaries
 from unshackle.core import config as config_module
-from unshackle.core.api import download_manager
+from unshackle.core.api import job_channel
 from unshackle.core.api.download_manager import DownloadQueueManager, JobStatus
 from unshackle.core.config import Config, config
 from unshackle.core.drm import decrypters
@@ -117,16 +118,16 @@ def test_limits_default_to_the_old_behaviour() -> None:
 
 @pytest.mark.parametrize("value", [0, -1, 1.5, "2", True])
 def test_concurrency_must_be_a_positive_whole_number(value: object) -> None:
-    with pytest.raises(ValueError, match="decryption.concurrency"):
+    with pytest.raises(SystemExit, match="decryption.concurrency"):
         Config(decryption={"concurrency": value})
-    with pytest.raises(ValueError, match="muxing.concurrency"):
+    with pytest.raises(SystemExit, match="muxing.concurrency"):
         Config(muxing={"concurrency": value})
 
 
 @pytest.mark.parametrize("key", ["connect_timeout", "read_timeout"])
 @pytest.mark.parametrize("value", [0, -2, "30", False, 2.5, 30.0, float("inf"), float("-inf"), float("nan")])
 def test_network_timeouts_must_be_finite_positive_seconds(key: str, value: object) -> None:
-    with pytest.raises(ValueError, match=f"network.{key}"):
+    with pytest.raises(SystemExit, match=f"network.{key}"):
         Config(network={key: value})
 
 
@@ -169,17 +170,19 @@ def test_a_worker_reads_the_config_serve_runs_after_a_rejected_reload(
     path.write_text("decryption: {concurrency: 0}", encoding="utf8")
     assert serve_cmd.reload_config(web.Application(), no_key=True, serve_widevine=False, serve_playready=False) is False
 
-    job_dir = tmp_path / "job"
-    job_dir.mkdir()
-    env = download_manager.worker_env(job_dir)
+    paths: dict[str, str] = {}
+    env = job_channel.worker_env(tmp_path, paths)
     assert env is not None
-    worker = subprocess.run(
-        [sys.executable, "-c", "from unshackle.core.config import config; print(config.decryption_concurrency)"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    try:
+        worker = subprocess.run(
+            [sys.executable, "-c", "from unshackle.core.config import config; print(config.decryption_concurrency)"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    finally:
+        job_channel.remove_files(paths.values())
     assert (worker.returncode, worker.stdout.strip()) == (0, "3"), worker.stderr
 
 
@@ -313,14 +316,19 @@ def test_slots_cap_separate_job_processes(temp_root: Path, tmp_path: Path) -> No
 
 
 class FakeDRM:
+    content_keys: dict = {}
+    kids: list = []
+
     def mp4decrypt_key_args(self, track_ids: object = ()) -> list[str]:
         return ["--key", "1:2"]
 
 
 def counting_subprocess_run(gauge: Gauge) -> Callable[..., Any]:
-    def run(cmd: list[str], **kwargs: Any) -> None:
+    def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         with gauge.hold():
             Path(cmd[-1]).write_bytes(b"clear")
+        empty = "" if kwargs.get("text") else b""
+        return subprocess.CompletedProcess(cmd, 0, empty, empty)
 
     return run
 
@@ -337,7 +345,7 @@ def test_segment_decryption_honours_decryption_concurrency(
     for i in range(8):
         segment = tmp_path / f"{i}.mp4"
         segment.write_bytes(b"enc")
-        decrypter.submit(segment)
+        decrypter.submit(segment, tmp_path / f"{i}.clear.mp4")
     decrypter.finish()
 
     assert gauge.peak == 2
@@ -367,7 +375,7 @@ def test_whole_file_decryption_honours_decryption_concurrency(
 
 def test_muxes_of_one_title_honour_muxing_concurrency(temp_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gauge = Gauge()
-    monkeypatch.setattr(config, "mux_concurrency", 2)
+    monkeypatch.setattr(config, "muxing", {"concurrency": 2})
 
     def fake_mux(self: Tracks, title: str, *args: Any, **kwargs: Any) -> tuple[Path, int, list[str]]:
         with gauge.hold():
@@ -378,9 +386,50 @@ def test_muxes_of_one_title_honour_muxing_concurrency(temp_root: Path, monkeypat
     assert gauge.peak == 2
 
 
+def start_dl(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Run dl's setup for EXAMPLE, which merges ``services.EXAMPLE`` into the config."""
+    from unshackle.core.services import Services
+
+    monkeypatch.setattr(config, "key_vaults", [])
+    monkeypatch.setattr(config, "output_template", {"movies": "{title}"})
+    monkeypatch.setattr(DL, "get_cdm", lambda self, *a, **k: None)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda tag: tmp_path))
+    monkeypatch.setattr(DL.cli, "_result_callback", DL.cli._result_callback)
+    ctx = click.Context(DL.cli)
+    ctx.invoked_subcommand = "EXAMPLE"
+    ctx.params["remote"] = False
+    DL(ctx=ctx, no_proxy=True, proxy=None, proxy_providers=[])
+
+
+@pytest.mark.usefixtures("example_service")
+def test_a_service_muxing_concurrency_overrides_the_global_one(
+    temp_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "muxing", {"concurrency": 4})
+    monkeypatch.setattr(config, "services", {"EXAMPLE": {"muxing": {"concurrency": 1}}})
+    start_dl(monkeypatch, tmp_path)
+    gauge = Gauge()
+
+    def fake_mux(self: Tracks, title: str, *args: Any, **kwargs: Any) -> tuple[Path, int, list[str]]:
+        with gauge.hold():
+            return Path(f"{title}.mkv"), 0, []
+
+    monkeypatch.setattr(Tracks, "_mux", fake_mux)
+    run_threads(6, lambda i: Tracks().mux(f"title{i}"))
+    assert gauge.peak == 1
+
+
+@pytest.mark.usefixtures("example_service")
+def test_a_bad_service_muxing_concurrency_stops_dl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "muxing", {})
+    monkeypatch.setattr(config, "services", {"EXAMPLE": {"muxing": {"concurrency": 0}}})
+    with pytest.raises(SystemExit, match="muxing.concurrency must be a positive whole number, not 0"):
+        start_dl(monkeypatch, tmp_path)
+
+
 def test_samples_honour_muxing_concurrency(temp_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gauge = Gauge()
-    monkeypatch.setattr(config, "mux_concurrency", 2)
+    monkeypatch.setattr(config, "muxing", {"concurrency": 2})
     monkeypatch.setattr(binaries, "MKVToolNix", Path("mkvmerge"))
 
     def fake_mkvmerge(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
@@ -446,7 +495,7 @@ async def start_fake_worker(
     async def spawn_fake_worker(executable: str, *args: str, **kwargs: Any) -> Any:
         return await spawn(executable, str(worker), *args[2:], **kwargs)
 
-    monkeypatch.setattr(download_manager.asyncio, "create_subprocess_exec", spawn_fake_worker)
+    monkeypatch.setattr(job_channel.asyncio, "create_subprocess_exec", spawn_fake_worker)
     manager = DownloadQueueManager(max_concurrent_downloads=1, job_retention_hours=24)
     job = manager.create_job("EXAMPLE", "t")
     job.status = JobStatus.DOWNLOADING
@@ -474,6 +523,36 @@ async def test_cancelling_a_worker_stops_its_native_tool_with_its_slot(
         assert run in done and (run.cancelled() or run.exception() is not None)
         with processing_slot("decrypt", 1):
             assert await dies(tool_pid), "mp4decrypt outlived the worker and its decryption slot"
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(tool_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="serve job workers are POSIX processes")
+@pytest.mark.parametrize("queued", [True, False], ids=["cancel-cancels-the-run", "run-sees-the-cancel"])
+async def test_no_job_takes_a_cancelled_workers_slot_while_its_native_tool_runs(
+    temp_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    """A tool that ignores SIGTERM and holds the worker's output open dies as soon as the worker frees its slot."""
+    tool = ["sh", "-c", "trap '' TERM; exec sleep 60"]
+    manager, job, run, tool_pid = await start_fake_worker(temp_root, tmp_path, monkeypatch, tool, "{}")
+    if queued:
+        manager._active_downloads[job.job_id] = run
+
+    def next_job_runs_alone() -> bool:
+        with processing_slot("decrypt", 1):
+            deadline = time.monotonic() + 0.5  # the kill, and the reap of the orphaned tool
+            while alive(tool_pid):
+                if time.monotonic() > deadline:
+                    return False
+                time.sleep(0.01)
+            return True
+
+    try:
+        assert manager.cancel_job(job.job_id)
+        assert await asyncio.to_thread(next_job_runs_alone), "a second job took the slot while mp4decrypt ran"
+        done, _ = await asyncio.wait({run}, timeout=20)
+        assert run in done
     finally:
         with suppress(ProcessLookupError):
             os.kill(tool_pid, signal.SIGKILL)

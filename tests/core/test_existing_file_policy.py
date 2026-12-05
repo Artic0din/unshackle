@@ -1,7 +1,7 @@
 """What a finished download does when its destination file already exists.
 
 Muxed outputs and ``--no-mux`` track files reach their folder through ``place_output`` (a move), and
-sidecar subtitles through ``dl.output_subtitle_sidecars`` (a copy). These drive both seams with the
+sidecar subtitles through ``dl.output_target_sidecars`` (a copy). These drive both seams with the
 arguments ``dl.result()`` hands them, plus the config, CLI and ``/api/download`` entry points.
 """
 
@@ -20,9 +20,11 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from unshackle.commands.dl import SAMPLE_DIR, dl, place_output, sample_name
-from unshackle.core.api.handlers import cast_dl_params, validate_download_parameters
+from tests.admission import refusal
+from unshackle.commands.dl import dl
 from unshackle.core.config import Config, config
+from unshackle.core.dl_options import cast_dl_params
+from unshackle.core.placement import SAMPLE_DIR, Placement, place_output, sample_name
 from unshackle.core.tracks import Audio, Subtitle
 
 
@@ -84,6 +86,14 @@ def test_copy_keeps_the_source(existing: Path, source: Path) -> None:
     assert source.read_text() == "new"
 
 
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("policy", ["replace", "skip", "keep_both"])
+def test_a_file_already_at_its_target_stays_there(existing: Path, policy: str, copy: bool) -> None:
+    assert place_output(existing, existing, policy, copy=copy) == existing
+    assert existing.read_text() == "old"
+    assert [p.name for p in existing.parent.iterdir()] == [existing.name]
+
+
 def test_a_failed_move_releases_the_claimed_name(tmp_path: Path) -> None:
     target = tmp_path / "Movie.mkv"
     with pytest.raises(FileNotFoundError):
@@ -139,7 +149,7 @@ def test_the_cli_refuses_an_unknown_policy() -> None:
 
 @pytest.mark.parametrize("policy", ["replace", "skip", "keep_both"])
 def test_the_api_passes_a_valid_policy_to_dl(policy: str) -> None:
-    assert validate_download_parameters({"existing_file_policy": policy}) is None
+    assert refusal({"existing_file_policy": policy}) is None
     assert cast_dl_params(dl.cli, {"existing_file_policy": policy})["existing_file_policy"] == policy
 
 
@@ -148,19 +158,19 @@ def test_the_api_leaves_an_unsent_policy_to_the_config() -> None:
 
 
 def test_the_api_refuses_an_unknown_policy() -> None:
-    error = validate_download_parameters({"existing_file_policy": "overwrite"})
+    error = refusal({"existing_file_policy": "overwrite"})
     assert error is not None and error.startswith("Invalid existing_file_policy")
     with pytest.raises(click.BadParameter):
         cast_dl_params(dl.cli, {"existing_file_policy": "overwrite"})
 
 
 def test_the_api_takes_a_null_policy_as_unsent() -> None:
-    assert validate_download_parameters({"existing_file_policy": None}) is None
+    assert refusal({"existing_file_policy": None}) is None
 
 
 @pytest.mark.parametrize("value", ["", False, 0, [], {}])
 def test_the_api_refuses_an_empty_or_non_string_policy(value: Any) -> None:
-    error = validate_download_parameters({"existing_file_policy": value})
+    error = refusal({"existing_file_policy": value})
     assert error is not None and error.startswith("Invalid existing_file_policy")
 
 
@@ -349,10 +359,13 @@ def muxed_run(
     command = dl.__new__(dl)
     command.log = logging.getLogger("download")
     command.completed_files = []
+    placement = Placement(SimpleNamespace(), root=out, no_folder=True, no_source=True, sample=False)
     results = []
     for n, name in enumerate(("Movie.mkv", "Movie.AAC.mkv")):
         muxed = write(tmp_path / "temp" / f"muxed.{n}.mkv", f"mux{n}")
-        results.append(command.place_muxed_output(muxed, out / name, policy, [subtitle], "srt", {}, kept_audio))
+        results.append(
+            command.place_muxed_output(placement, muxed, out / name, policy, [subtitle], "srt", {}, kept_audio)
+        )
     return command, out, subtitle, vivid, results
 
 
@@ -365,20 +378,31 @@ def test_a_kept_copy_gets_sidecars_named_after_it(tmp_path: Path, monkeypatch: p
     assert (out / "Movie.en.srt").read_text() == "old"
 
 
-def test_a_skipped_mux_leaves_sidecars_and_audio_vivid_for_the_next(
+def test_a_skipped_mux_leaves_its_existing_sidecar_and_the_next_output_gets_its_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     command, out, subtitle, vivid, results = muxed_run(tmp_path, monkeypatch, "skip", ("Movie.mkv", "Movie.en.srt"))
 
-    assert results[0] == (None, [])
+    assert results[0] == (None, [out / "Movie.zh.AV3A.mp4"]), "Audio Vivid goes with the first output, as on replace"
     placed, beside = results[1]
     assert placed == out / "Movie.AAC.mkv"
     assert (out / "Movie.AAC.en.srt").read_text() == "sub", "the second output still gets its sidecar"
-    assert (out / "Movie.AAC.zh.AV3A.mp4").read_text() == "vivid", "Audio Vivid goes with the first output placed"
-    assert set(beside) == {out / "Movie.AAC.en.srt", out / "Movie.AAC.zh.AV3A.mp4"}
+    assert beside == [out / "Movie.AAC.en.srt"]
     assert (out / "Movie.mkv").read_text() == "old" and (out / "Movie.en.srt").read_text() == "old"
     assert subtitle.path is not None and subtitle.path.exists(), "the caller deletes sidecar sources at the end"
-    assert command.completed_files == [out / "Movie.AAC.mkv", out / "Movie.AAC.zh.AV3A.mp4"]
+    assert command.completed_files == [out / "Movie.zh.AV3A.mp4", out / "Movie.AAC.mkv"]
+
+
+def test_a_skipped_mux_still_places_its_sidecar_and_audio_vivid_where_they_are_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command, out, _, _, results = muxed_run(tmp_path, monkeypatch, "skip", ("Movie.mkv",))
+
+    assert results[0] == (None, [out / "Movie.en.srt", out / "Movie.zh.AV3A.mp4"])
+    assert (out / "Movie.mkv").read_text() == "old"
+    assert (out / "Movie.en.srt").read_text() == "sub"
+    assert (out / "Movie.zh.AV3A.mp4").read_text() == "vivid"
+    assert command.completed_files[0] == out / "Movie.zh.AV3A.mp4"
 
 
 def test_replace_gives_each_output_its_own_sidecars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -395,6 +419,23 @@ def fake_mkvmerge(monkeypatch: pytest.MonkeyPatch) -> None:
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(subprocess, "run", run)
+
+
+def test_sample_suffix_uses_the_jobs_filename_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "output_template", {"movies": "{title}.{year}"})
+    monkeypatch.setattr(config.directories, "temp", tmp_path / "temp")
+    fake_mkvmerge(monkeypatch)
+    title = SimpleNamespace()
+    source = write(tmp_path / "Some Movie 2024.mkv", "movie")
+    command = dl.__new__(dl)
+    command.log = logging.getLogger("download")
+    info = SimpleNamespace(general_tracks=[SimpleNamespace(duration=600_000)])
+    template = "{title} {year}"
+
+    assert sample_name(source.stem, title, template_override=template) == "Some Movie 2024 SAMPLE"
+    command.write_sample(source, title, info, template_override=template)  # type: ignore[arg-type]
+
+    assert (tmp_path / SAMPLE_DIR / "Some Movie 2024 SAMPLE.mkv").read_text() == "sample"
 
 
 @pytest.mark.parametrize(("policy", "kept_name"), [("skip", None), ("keep_both", " (1)"), ("replace", "")])

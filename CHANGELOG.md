@@ -6,27 +6,6 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 This changelog is automatically generated using [git-cliff](https://git-cliff.org).
 
-## [Unreleased]
-
-### Features
-
-- *subtitles*: Added Off, Instead, and In addition modes for SDH and CC tracks with `--sdh-mode`, `subtitle.sdh_mode`, and the `sdh_mode` API parameter.
-- Added provider login without a title and device approval prompts that can show a URL, code and expiry time.
-- *auth*: Expose redacted authentication lifecycle observations
-- *runtime*: Added `decryption.concurrency` to cap decryptions at once, made `muxing.concurrency` cap merges across concurrent jobs, and applied `network.connect_timeout` and `network.read_timeout` to requests sessions.
-- *dl*: Added `--existing-file-policy`, `existing_file_policy` config and REST parameter to replace, skip or keep both when an output file already exists
-
-### Bug Fixes
-
-- *auth*: Keep device approval codes out of durable logs
-- *auth*: Accept authentication observations and device approvals after a remote session has logged in
-- *auth*: Show a device approval that a service requests after login to the remote client
-- *auth*: Poll for device approvals every 15 seconds when the client has no local CDM, so it uses little of its API rate limit
-- *api*: Advertise pairing as a service authentication method
-- *api*: Reject excessively nested peer cache payloads
-- *cache*: Keep concurrent cache writes from corrupting shared entries
-- *dash*: Ignore metadata-only DRM headers on clear tracks
-
 ## [7.0.0] - 2026-11-23
 
 ### Features

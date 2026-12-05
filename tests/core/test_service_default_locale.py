@@ -12,10 +12,11 @@ from click.core import ParameterSource
 from unshackle.commands.dl import apply_default_language, dl
 from unshackle.commands.search import search
 from unshackle.core import config as config_module
-from unshackle.core.api.handlers import build_parent_ctx, cast_dl_params
+from unshackle.core.api.handlers import served_parent
 from unshackle.core.config import Config, restore_bool_languages
+from unshackle.core.dl_options import cast_dl_params
 from unshackle.core.service import Service
-from unshackle.core.utils.click_types import SERVICE_COUNTRY, SERVICE_LANGUAGE
+from unshackle.core.utils.click_types import SERVICE_COUNTRY, SERVICE_LANGUAGE, ContextData
 
 log = logging.getLogger("test_service_default_locale")
 
@@ -32,7 +33,9 @@ class LocaleService(Service):
 
 
 def make_service(service_config: dict, **parent_params: Any) -> LocaleService:
-    parent = build_parent_ctx(None, None, None, True, [], service_config, extra_params=parent_params)
+    obj = ContextData(config=service_config, cdm=None, proxy_providers=[], profile=None)
+    parent = served_parent(obj, {"no_proxy": True}, {}, None)
+    parent.params.update(parent_params)
     return LocaleService(click.Context(click.Command("LocaleService"), parent=parent, obj=parent.obj))
 
 

@@ -8,10 +8,13 @@ from typing import Any
 import click
 import pytest
 
+from tests.admission import refusal
 from tests.lang_selection.test_kind_only_selection import FakeService, Selected, run
+from tests.lang_selection.test_track_selection import episode, selection, subtitle
 from unshackle.commands.dl import dl
-from unshackle.core.api.handlers import cast_dl_params, validate_download_parameters
 from unshackle.core.config import Config, config
+from unshackle.core.dl_options import cast_dl_params
+from unshackle.core.run_plan import PlanError, check_options
 from unshackle.core.titles import Episode
 from unshackle.core.tracks import Subtitle, Tracks, Video
 
@@ -118,9 +121,12 @@ def test_yaml_reads_a_bare_off_as_the_off_mode(tmp_path: Path) -> None:
     assert Config.from_yaml(path).subtitle["sdh_mode"] is True
 
 
-def test_a_true_config_mode_stops_the_run(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+def test_a_true_config_mode_stops_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both front doors run check_options, so the CLI and an API job refuse it before the run starts."""
     monkeypatch.setattr(config, "subtitle", {"sdh_mode": True})
-    assert run(monkeypatch, caplog, {1: {}}, service=SubtitleService({1: {}}), sdh_mode=None) == 1
+    with pytest.raises(PlanError, match="subtitle.sdh_mode"):
+        check_options({"sdh_mode": None})
+    assert "subtitle.sdh_mode" in (refusal({}) or "")
 
 
 def test_the_config_mode_applies_when_the_flag_is_unset(
@@ -131,12 +137,21 @@ def test_the_config_mode_applies_when_the_flag_is_unset(
     assert kept_subs(monkeypatch, caplog, sdh_mode="in_addition") >= {"en", "en-sdh"}
 
 
-def test_an_unknown_config_mode_stops_the_run(
+def test_an_unknown_config_mode_stops_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "subtitle", {"sdh_mode": "sometimes"})
+    with pytest.raises(PlanError, match="subtitle.sdh_mode"):
+        check_options({"sdh_mode": None})
+    assert "subtitle.sdh_mode" in (refusal({}) or "")
+    check_options({"sdh_mode": "off"})
+
+
+def test_an_unknown_service_override_mode_stops_the_run(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(config, "subtitle", {"sdh_mode": "sometimes"})
-    assert run(monkeypatch, caplog, {1: {}}, service=SubtitleService({1: {}}), sdh_mode=None) == 1
-    assert "subtitle.sdh_mode" in caplog.text
+    """services.<TAG>.subtitle merges into config.subtitle after check_options, so the run checks it again."""
+    monkeypatch.setattr(config, "subtitle", {"sdh_mode": "insted"})
+    with pytest.raises(PlanError, match="subtitle.sdh_mode must be one of off, instead, in_addition, not 'insted'"):
+        kept_subs(monkeypatch, caplog, sdh_mode=None)
 
 
 def test_the_api_casts_and_rejects_sdh_mode() -> None:
@@ -146,7 +161,7 @@ def test_the_api_casts_and_rejects_sdh_mode() -> None:
         cast_dl_params(dl.cli, {"sdh_mode": "sometimes"})
     with pytest.raises(click.BadParameter, match="Invalid sdh_mode"):
         cast_dl_params(dl.cli, {"sdh_mode": False})
-    assert "Invalid sdh_mode" in (validate_download_parameters({"sdh_mode": "sometimes"}) or "")
+    assert "Invalid sdh_mode" in (refusal({"sdh_mode": "sometimes"}) or "")
 
 
 class CaptionService(FakeService):
@@ -225,3 +240,20 @@ def test_instead_keeps_the_sidecars_in_step_with_an_extracted_caption(
     assert set(ids["subs"]) == {"en", "cc"}
     assert set(sidecars) == {"en", "cc"}
     assert not (tmp_path / "es.vtt").exists()
+
+
+@pytest.mark.parametrize(
+    ("flags", "rejected"),
+    [
+        ({}, False),
+        ({"s_lang": ["all"]}, False),
+        ({"s_lang": ["es"]}, False),
+        ({"s_lang": ["en"]}, True),
+        ({"s_lang_excl": ["es"]}, True),
+        ({"forced_subs": True, "forced_subs_only": True}, True),
+    ],
+)
+def test_instead_rejects_a_caption_the_subtitle_selection_leaves_out(flags: dict[str, Any], rejected: bool) -> None:
+    title = episode(subtitle("en"), subtitle("es"))
+    caption = subtitle("cc", "es", cc=True)
+    assert selection(sdh_mode="instead", **flags).rejects_caption(caption, title) is rejected

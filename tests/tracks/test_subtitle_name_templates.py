@@ -6,9 +6,13 @@ from typing import Any, cast
 import pytest
 from pymediainfo import MediaInfo
 
-from unshackle.commands.dl import apply_subtitle_templates, dl, no_mux_path, track_file_stem
-from unshackle.core.api.handlers import cast_dl_params, validate_download_parameters
+from tests.admission import refusal
+from unshackle.commands.dl import dl
 from unshackle.core.config import config
+from unshackle.core.dl_options import cast_dl_params
+from unshackle.core.placement import Placement, track_file_stem, unique_path
+from unshackle.core.run_plan import PlanError, check_options
+from unshackle.core.titles.movie import Movie
 from unshackle.core.tracks import Audio, Subtitle, subtitle_template
 from unshackle.core.tracks.subtitle_template import (
     TemplateError,
@@ -16,6 +20,7 @@ from unshackle.core.tracks.subtitle_template import (
     check_track_name_template,
     render_file_stem,
     render_track_name,
+    run_templates,
 )
 
 BASE = "Example.S01E01.1080p.WEB"
@@ -154,6 +159,15 @@ def test_file_name_template_strips_separators_from_values() -> None:
     assert "/" not in render_file_stem("{base}.{tag}", sub("en"), "a/b")
 
 
+def apply_subtitle_templates(track_name_template: str | None, file_name_template: str | None) -> None:
+    """What dl does with the typed templates: put them over the config ones, after checking both."""
+    typed = {
+        "subtitle_track_name_template": track_name_template,
+        "subtitle_file_name_template": file_name_template,
+    }
+    config.subtitle.update(run_templates(config.subtitle, typed))
+
+
 def test_typed_templates_override_the_config(subtitle_config: dict) -> None:
     subtitle_config.update(track_name_template="{name}", file_name_template="{base}.{tag}")
     apply_subtitle_templates("{tag} {variant}", None)
@@ -164,18 +178,21 @@ def test_typed_templates_override_the_config(subtitle_config: dict) -> None:
 
 @pytest.mark.parametrize(("key", "value"), [("file_name_template", "{base}/{tag}"), ("track_name_template", 123)])
 def test_a_bad_config_template_is_refused(subtitle_config: dict, key: str, value: object) -> None:
+    """dl checks them as it starts, and both front doors refuse them before the run."""
     subtitle_config[key] = value
     with pytest.raises(TemplateError, match=key):
         apply_subtitle_templates(None, None)
+    with pytest.raises(PlanError, match=f"subtitle.{key}"):
+        check_options({})
 
 
 def test_api_takes_and_checks_both_templates() -> None:
     data = {"subtitle_track_name_template": "{name} [{variant}]", "subtitle_file_name_template": "{base}.{tag}{flag}"}
-    assert validate_download_parameters(data) is None
+    assert refusal(data) is None
     assert cast_dl_params(dl.cli, data).items() >= data.items()
-    error = validate_download_parameters({"subtitle_file_name_template": "{base}/{nope}"})
+    error = refusal({"subtitle_file_name_template": "{base}/{nope}"})
     assert (error or "").startswith("Invalid subtitle_file_name_template")
-    error = validate_download_parameters({"subtitle_track_name_template": "{name.__class__}"})
+    error = refusal({"subtitle_track_name_template": "{name.__class__}"})
     assert (error or "").startswith("Invalid subtitle_track_name_template")
 
 
@@ -227,12 +244,14 @@ def test_sidecars_a_template_names_alike_keep_both_files(subtitle_config: dict, 
 def test_no_mux_files_a_template_names_alike_keep_both_names(subtitle_config: dict, tmp_path: Path) -> None:
     subtitle_config["file_name_template"] = "{base}.{tag}"
     media_info = cast(MediaInfo, SimpleNamespace(general_tracks=[]))
-    used: set[Path] = set()
-    paths = [
-        no_mux_path(tmp_path, BASE, track, tmp_path / f"{i}.srt", media_info, used)
-        for i, track in enumerate([sub(), sub(sdh=True), sub(forced=True)])
-    ]
-    assert paths == [tmp_path / f"{BASE}.EN.srt", tmp_path / f"{BASE}.EN.2.srt", tmp_path / f"{BASE}.EN.3.srt"]
+    title = Movie(id_="movie-0001", service=type("EXAMPLE", (), {}), name="Some Movie", year=2024)
+    placement = Placement(title, root=tmp_path, no_folder=True, no_source=True, sample=False)
+    tracks = [sub(), sub(sdh=True), sub(forced=True)]
+    for i, track in enumerate(tracks):
+        track.path = tmp_path / f"{i}.srt"
+    paths = [placement.track_file(tmp_path, track, media_info, stem=BASE) for track in tracks]
+    sep = config.get_template_separator("movies")
+    assert paths == [tmp_path / f"{BASE}.EN.srt", tmp_path / f"{BASE}.EN{sep}2.srt", tmp_path / f"{BASE}.EN{sep}3.srt"]
 
 
 def test_each_mux_output_names_its_sidecars_from_its_own_base(
@@ -256,7 +275,7 @@ def test_each_mux_output_names_its_sidecars_from_its_own_base(
 def test_api_empty_template_turns_the_config_template_off(subtitle_config: dict) -> None:
     subtitle_config.update(track_name_template="{name} [{variant}]", file_name_template="{base}.{tag}")
     data = {"subtitle_track_name_template": "", "subtitle_file_name_template": ""}
-    assert validate_download_parameters(data) is None
+    assert refusal(data) is None
     params = cast_dl_params(dl.cli, data)
     apply_subtitle_templates(params["subtitle_track_name_template"], params["subtitle_file_name_template"])
     assert sub(sdh=True).get_track_name() == "English (SDH)"
@@ -273,7 +292,7 @@ def test_api_omitted_template_keeps_the_config_template(subtitle_config: dict) -
 @pytest.mark.parametrize("value", [42, False, True, 1.5, ["{name}"], {"t": "{name}"}])
 @pytest.mark.parametrize("key", ["subtitle_track_name_template", "subtitle_file_name_template"])
 def test_api_refuses_a_template_that_is_not_a_string(key: str, value: object) -> None:
-    assert validate_download_parameters({key: value}) == f"{key} must be a string"
+    assert refusal({key: value}) == f"{key} must be a string"
 
 
 @pytest.mark.parametrize(
@@ -328,10 +347,36 @@ def test_file_template_refuses_whitespace_or_dot_only_templates_at_validation(ba
 
 
 def test_unique_path_treats_case_variants_as_collisions(tmp_path: Path) -> None:
-    from unshackle.commands.dl import unique_path
-
     used: set[Path] = set()
     first = unique_path(tmp_path / "en.srt", used)
     second = unique_path(tmp_path / "EN.srt", used)
     assert first == tmp_path / "en.srt"
     assert second == tmp_path / "EN.2.srt"
+
+
+def test_mux_outputs_with_one_base_and_folder_each_get_their_own_sidecars(downloader: dl, tmp_path: Path) -> None:
+    subs = [saved_sub(tmp_path, "full")]
+    out = tmp_path / "out"
+    targets: list[tuple[Any, str, Path]] = [(Path("a.mkv"), BASE, out), (Path("b.mkv"), BASE, out)]
+    saved = downloader.output_subtitle_sidecars(subs, targets, "srt")
+    assert saved == {Path("a.mkv"): [out / f"{BASE}.en.srt"], Path("b.mkv"): [out / f"{BASE}.en.2.srt"]}
+    assert [p.read_text() for p in sorted(out.iterdir())] == ["full", "full"]
+
+
+def test_a_counter_on_a_full_length_sidecar_name_trims_the_base_and_keeps_the_language(
+    subtitle_config: dict, downloader: dl, tmp_path: Path
+) -> None:
+    base = "A" * (255 - len(".en.srt"))
+    out = tmp_path / "out"
+    saved = downloader.output_subtitle_sidecars(
+        [saved_sub(tmp_path, "full"), saved_sub(tmp_path, "sdh")], [(None, base, out)], "srt"
+    )
+    assert saved == {None: [out / f"{base}.en.srt", out / f"{base[:-2]}.en.2.srt"]}
+    assert [p.read_text() for p in saved[None]] == ["full", "sdh"]
+
+
+def test_a_counter_keeps_a_track_files_tail_unless_a_claim_counter_follows_it(tmp_path: Path) -> None:
+    full = tmp_path / ("A" * (255 - len(".en.AAC.m4a")) + ".en.AAC.m4a")
+    assert unique_path(full, {full}, ".en.AAC").name == "A" * (255 - len(".en.AAC.2.m4a")) + ".en.AAC.2.m4a"
+    claimed = tmp_path / "Example.en.AAC 2.m4a"
+    assert unique_path(claimed, {claimed}, ".en.AAC").name == "Example.en.AAC 2.2.m4a"

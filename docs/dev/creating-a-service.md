@@ -101,19 +101,15 @@ Declared at class level to configure framework behaviour:
 | `VAULT_TAG` | `Optional[str]` | Overrides the key-vault namespace so sibling services can share one vault. Default `None` (use the service's own tag). |
 | `AUTH_METHODS` | `Optional[tuple[AuthMethod, ...]]` | Auth methods accepted (`"cookies"`, `"credentials"`, or `"pairing"`). When `None`, the REST `/services` endpoint infers cookies or credentials from `authenticate()`. Pairing must be declared explicitly. |
 | `ANONYMOUS_SEARCH` | `bool` | Set `True` when `search()` needs no login and no state from `authenticate()`. A search then skips the cookie load, `authenticate()` and the cookie save. Default `False`. |
-| `NO_SUBTITLES` | `bool` | Set `True` on a service with no subtitle tracks to skip subtitle handling entirely. |
+| `NO_SUBTITLES` | `bool` | Set `True` on a service with no subtitle tracks to skip subtitle handling entirely. Default `False`. |
 | `ANIME` | `bool` | Set `True` when the catalogue is anime, so metadata lookups prefer AniList. A title's own `anime` flag overrides it. |
+| `METADATA_PROVIDER` | `Optional[str]` | Set it, such as to `"tmdb"`, when an index keeps your catalogue's titles only in a form your service does not use (romanized, for one), and another provider finds them by the name your service gives. Lookups try that provider first. It only reorders `metadata_providers` and never adds a provider the user left out. A title's own `metadata_provider` overrides it. |
 | `DAILY` | `bool` | Set `True` when the catalogue is daily/date-based (talk shows, news, sports), so unshackle names episodes by air date. A title's own `daily` flag overrides it. |
-
-!!! note "`NO_SUBTITLES` is a convention, not a base-class attribute"
-    `dl.py` uses `hasattr` to find `NO_SUBTITLES`, and the `Service` base class
-    deliberately does **not** declare it, so it only exists if your service
-    defines it. Setting `NO_SUBTITLES = True` is what makes the pipeline skip
-    subtitle work for services that never carry subtitles. Leave it off otherwise.
 
 `GEOFENCE` drives an automatic proxy: on startup, if you did not pass an
 explicit `--proxy`, the base class does a live IP check and, if your region is
-blocked, fetches a proxy to `GEOFENCE[0]` from your configured proxy providers.
+blocked, fetches a proxy to `GEOFENCE[0]` from your configured proxy providers. A
+proxy exit outside `GEOFENCE` logs a warning and the run continues.
 
 `GEOBLOCK` is the negative form: the service works everywhere except the listed
 regions. With no `GEOFENCE` to name a main region, a `GEOBLOCK` hit stops the run
@@ -122,7 +118,7 @@ with a "not available in your region" error; pass `--proxy` yourself.
 ```python
 class EXAMPLE(Service):
     ALIASES = ("EX", "DOMAIN")
-    GEOFENCE = ("US", "UK")
+    GEOFENCE = ("US", "GB")
     VAULT_TAG = "DIFFERENT_NAME"
 
 
@@ -162,7 +158,7 @@ class TrackRequest:
 ```
 
 !!! note "`generate_dv` and a hand-made HYBRID"
-    A service that fetches the HYBRID variants itself (HDR10 and DV) must also fetch
+    A service that fetches the HYBRID variants itself (HDR10 or HDR Vivid, and DV) must also fetch
     HDR10P when `track_request.generate_dv` is set and the title has no DV track.
     unshackle prefers an HEVC HDR10+ track as the base, and measures an HDR10 base from the decoded video.
     `get_tracks_for_variants` does this for you.
@@ -179,7 +175,11 @@ class TrackRequest:
     streaming platform blocks you on TLS fingerprint alone, override it to return
     `session("Chrome131")` (any `rnet.Impersonate` preset). `RnetSession` is a
     drop-in `requests.Session` replacement (same `.get`/`.post`/cookie-jar
-    interface), so nothing else in the service changes. If instead you need
+    interface), so nothing else in the service changes. For a websocket,
+    `self.session.websocket(url, headers)` opens one with the same preset and
+    proxy, and sends only the headers you give. Its `recv()` has no read
+    timeout and gives each ping to you, so the thread that reads answers the
+    pings and closes the socket. If instead you need
     specific SSL *cipher* behaviour, mount
     `unshackle.core.utils.sslciphers.SSLCiphers` onto a plain `requests.Session`.
 
@@ -233,7 +233,11 @@ accepted URL/ID formats and options there.
     `is_widevine_cdm()` / `is_playready_cdm()` from `unshackle.core.cdm.detect`
     to classify it. These work correctly for local *and* remote CDMs, so never
     hand-roll an `isinstance` check. Services often pick a device profile or
-    manifest endpoint based on which DRM the CDM speaks.
+    manifest endpoint based on which DRM the CDM speaks. A service whose DRM
+    plugin licenses locally puts only the plugin data on the track: unshackle
+    licenses it at the licence step. To pick streams by the device, read the
+    device with `ctx.obj.cdm_for("<plugin id>")`.
+    `ctx.obj.cdm_for` is `None` where nothing licenses, for example in a search.
 
 ### `authenticate`: optional login
 
@@ -268,21 +272,61 @@ progress and log output.
 
 For a login that the user approves on another device (a pair code, a QR code),
 use `self.wait_for_approval(message, check, timeout)`, never a hand-written
-loop. It shows the message, then calls `check` at each interval until `check`
+loop. Pass the pairing URL, code and expiry through the optional `url`, `code` and
+`expires_at` keyword arguments. It shows the approval, then calls `check` at each interval until `check`
 returns a value. `check` returns `None` while the approval is pending.
 
 ```python
 token = self.wait_for_approval(
-    f"Open {self.config['endpoints']['pair']} and enter code {code}",
+    "Open the provider and enter the code.",
     check=lambda: self.poll_pair_token(code),
     timeout=expires_in,
+    url=self.config["endpoints"]["pair"],
+    code=code,
 )
 ```
 
 It raises `TimeoutError` after `timeout` seconds. Under `serve` mode it also stops
 when the client deletes the remote session, so the loop does not continue on the
-server with no client. The message goes out as a log line, so a remote
-session shows it. A REST download job shows it in its `notice` field until the wait ends.
+server with no client. The approval is transient and stays out of logs: the service log
+gets only `Waiting for device approval`. A remote client reads the structured `approval`
+from `GET /api/session/{id}/prompt` or the session channel, and a REST download job shows
+it in its `approval` field until the wait ends.
+
+For a login that the user scans with a phone, give the text of the QR code as `qr`. Both
+`wait_for_approval` and `request_input` take it. The terminal that shows the message draws
+the code under it, on the client for a remote session. Give the text that the login API puts in
+the code, such as the login URL. Keep the URL or code in the message too: a
+terminal that cannot draw the code, or a phone that cannot read it, still shows the text.
+`EXAMPLE.scan_login` in `unshackle/services/EXAMPLE/` shows the whole flow.
+
+```python
+token = self.wait_for_approval(
+    f"Scan the code with the app, or open {login_url}",
+    check=lambda: self.poll_login(session_id),
+    timeout=expires_in,
+    qr=login_url,
+)
+```
+
+When the login API gives only a PNG of the QR code, read the text from the image with
+`read_qr_image` from `unshackle.core.console`, and give that text as `qr`. It reads a clean,
+axis-aligned code, dark on a light background, as a login API renders it. Decode a base64 data URI
+to bytes first. It does no error correction, so a code with a logo or other mark over it does not
+read. It returns `None` for such a code, for an interlaced PNG or another image format, and for a
+photo of a code. The terminal then shows only the message.
+
+```python
+from unshackle.core.console import read_qr_image
+
+png = self.session.get(login["qr_image_url"]).content
+token = self.wait_for_approval(
+    f"Scan the code with the app, or open {login_url}",
+    check=lambda: self.poll_login(session_id),
+    timeout=expires_in,
+    qr=read_qr_image(png),
+)
+```
 
 The wait sees a cancel only between two `check` calls, so `check` must return within a few
 seconds. A `check` that reads a socket keeps the socket open across calls and returns `None`
@@ -352,13 +396,9 @@ them, and nothing in core reads them to select or authorize downloads.
 
 ### Optional artwork metadata
 
-A service may set `title.data["cover_url"]` to a poster or thumbnail URL for
-that title (for example a movie poster or episode still).
-On an `Episode`, it may also set `title.data["series_cover_url"]` to a
-non-empty URL string for the show's series-level poster.
-`series_cover_url` is sent on `POST /api/list-titles` only for episodes that
-set it (and forwarded through remote title reconstruction); episodes without it
-and non-episode titles omit the key.
+A service may set `title.data["cover_url"]` to a poster or thumbnail URL for that title, such as a movie poster or an episode still.
+On an `Episode`, it may also set `title.data["series_cover_url"]` to a non-empty URL string for the show's series-level poster.
+`POST /api/list-titles` sends `series_cover_url` only for episodes that set it, and remote title reconstruction keeps it.
 
 Common constructor fields:
 
@@ -505,7 +545,7 @@ Each exposes `from_url(url, session=...)` (or `from_text(text, url)`) and then
 
 Some services deliver a **separate manifest per codec/range**. The base class
 provides `get_tracks_for_variants(title, fetch_fn)` to fan out over every
-codec×range in the `TrackRequest`, including `HYBRID` (fetch HDR10 + DV and
+codec×range in the `TrackRequest`, including `HYBRID` (fetch HDR10, or HDR Vivid when there is no HDR10, + DV and
 merge) and `--best-available` skip-on-error handling:
 
 ```python
@@ -525,7 +565,7 @@ def get_tracks(self, title: Title_T) -> Tracks:
 
     - `signature` holds the attributes that the track list and selection
       read: codec, range, resolution, frame rate, bitrate and name for video;
-      language, codec, channels, JOC, descriptive, bitrate and name for audio;
+      language, codec, channels, JOC, Atmos, descriptive, bitrate and name for audio;
       language, codec, flags and name for subtitles.
     - The helper does not remove copies inside one manifest. To remove them,
       call `tracks.dedupe()`. Two tracks that differ only in a value outside
@@ -545,7 +585,7 @@ for a thorough demonstration.
     HDR10+ is a **bitstream (SEI)** feature, and many manifests label an HDR10+
     variant as plain HDR10. Before unshackle lists or selects tracks, the
     [`hdr10plus_probe`](../reference/configuration/download.md#hdr10plus_probe)
-    reads the first fragment of each HEVC HDR10 track and changes `video.range` to
+    reads the first fragment of each HEVC and VVC HDR10 track and changes `video.range` to
     HDR10+ when the fragment carries HDR10+ metadata. Set `video.range` yourself
     only when the probe cannot read the fragment, for example an ISM track whose
     SEI is encrypted, or when the platform gives a reliable signal of its own.
@@ -614,7 +654,7 @@ current `title` and `track`:
 | `get_playready_license` | PlayReady | The license response. Defaults to delegating to `get_widevine_license`. |
 | `get_clearkey_license` | DASH `org.w3.clearkey` | The JWK Set (dict/JSON/bytes), or `None` to let the framework POST the challenge to the manifest's Laurl. |
 
-A license callback can also declare optional keyword arguments. `get_widevine_license` can ask for `pssh` and `session_id`. `get_playready_license` can ask for `pssh_b64` and `session_id`. `session_id` is the open CDM session. A callback gets only the arguments that its signature declares.
+A license callback can also declare optional keyword arguments. `get_widevine_license` can ask for `pssh` and `session_id`. `get_playready_license` can ask for `pssh_b64` and `session_id`. `session_id` is the open CDM session. A callback gets only the arguments that its signature declares. When a `--remote` client licenses with its own CDM, the callback on the server gets `pssh` or `pssh_b64` for the header the client licenses, but no `session_id`.
 
 ```python
 def get_widevine_license(self, *, challenge: bytes, title, track):
@@ -666,7 +706,10 @@ See the [DRM & CDM reference](../guide/drm-and-cdm.md) for the full picture.
 
 Override any of these to react to pipeline stages (all no-ops by default):
 `on_segment_downloaded`, `on_track_downloaded`, `on_track_decrypted`,
-`on_track_repacked`, `on_track_multiplex`. Also override `search()` to yield
+`on_track_repacked`, `on_track_multiplex`. `on_track_downloaded` runs once per track, after
+unshackle decrypted the track and after `on_track_decrypted`. A `--remote` client runs none
+of these hooks and no `track.downloader` of the service, so put what the client needs in
+`track.data`, or leave it to core. Also override `search()` to yield
 `SearchResult` objects for `unshackle search`.
 
 !!! warning "Set `ANONYMOUS_SEARCH` only for a search that needs no account"
@@ -685,10 +728,8 @@ def search(self) -> Generator[SearchResult, None, None]:
                            image=r.get("image"))
 ```
 
-`image` is optional: pass a poster or artwork URL string when the search response
-includes one.
-`POST /api/search` returns `"image"` only when set, so services that leave it
-unset serialize identically to before.
+`image`, `entitlement` and `channel` are optional strings: a poster or artwork URL, whether the viewer's plan includes the title, and the partner channel carrying it.
+`POST /api/search` sends each one only when it is set, so a service that leaves them unset serializes as before.
 
 ---
 

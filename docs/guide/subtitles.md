@@ -428,7 +428,7 @@ subtitle:
   file_name_template: "{base}.{tag}{flag}"    # Show.S01E01.1080p.WEB.EN.sdh.srt
 ```
 
-`track_name_template` names muxed subtitle tracks.
+`track_name_template` names muxed subtitle tracks, in place of the `muxing.track_names` name.
 `file_name_template` names sidecar files and `--no-mux` subtitle files, without the extension, which unshackle adds.
 `--sub-track-name-template` and `--sub-file-name-template` override them for one download, and an empty value turns one off.
 
@@ -444,10 +444,10 @@ subtitle:
 | `{flag}` | | yes | empty, `.sdh`, `.cc` or `.forced` |
 | `{bracket}` | | yes | empty, `[SDH]`, `[CC]` or `[Forced]` |
 
-unshackle refuses a template with any other variable, a format spec or conversion such as `{name:>5}` or `{name!r}`, or attribute or index access such as `{name.upper}`.
+unshackle refuses a template with any other variable, a format spec or conversion such as `{name:>5}` or `{name!r}`, or attribute or index access such as `{name.upper}`, and `dl` stops before it downloads.
 A template cannot contain a control character such as a tab, newline or NUL byte.
-A file name template also cannot contain `/`, `\`, `:` or `..`, or give an empty name, and unshackle drops `/`, `\`, `:` and control characters from the values it fills in.
-When two subtitles of one download get the same file name, the later ones get `.2`, `.3` and so on before the extension.
+A file name template also cannot contain `/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|` or `..`, be a reserved Windows device name such as `CON`, or give an empty name, and unshackle drops those characters and control characters from the values it fills in.
+When two sidecars of one download get the same file name, ignoring case, the later ones get `.2`, `.3` and so on before the extension, even when they belong to different titles; two `--no-mux` files of one title get the counter after the output template separator, and a later title's file gets `.2`, `.3` before the extension.
 
 ## Custom font and style
 
