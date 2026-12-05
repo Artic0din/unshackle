@@ -24,6 +24,7 @@ from unshackle.core.drm import (
     device_licensed,
     held_key,
     is_null_key,
+    needs_decode_check,
     whole_file_cipher,
 )
 from unshackle.core.drm.discovery import drm_from_init_segment, ensure_track_drm, fetch_init_segment, track_pssh
@@ -383,6 +384,8 @@ def handle_single_server_cdm(
     PlayReady without ``track_kid`` always licenses, as its licence can carry keys its header does not name.
     It raises ``refusal`` before a live licence. With ``vault_only`` no server device is involved.
     ``shared`` keeps the vaults and CDMs that one call of the licence route loaded, for its next track.
+    The licence keys go to the server vaults, except those of a track with a bridged DRM, which no decode check
+    has proved yet.
     """
     from unshackle.core.cdm import load_cdm
     from unshackle.core.cdm.detect import is_playready_cdm, is_widevine_cdm
@@ -473,7 +476,8 @@ def handle_single_server_cdm(
     if not keys:
         raise APIError(APIErrorCode.NO_CONTENT, "Server CDM returned no content keys")
 
-    cache_to_vaults(keys, service_name, shared=shared)
+    if not any(needs_decode_check(drm) for drm in getattr(track, "drm", None) or []):
+        cache_to_vaults(keys, service_name, shared=shared)
     return keys
 
 

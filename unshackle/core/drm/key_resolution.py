@@ -34,6 +34,7 @@ from unshackle.core.drm import (
     device_licensed,
     drop_null_keys,
     is_null_key,
+    needs_decode_check,
     real_kids,
     verify,
     whole_file_cipher,
@@ -171,7 +172,8 @@ class ContentKeyResolver:
         failure can only flag and raise; the next run skips the flagged pair. A locally licensed plugin track also loses its output.
 
         After a decrypt that passes, the ledger gets the proven KIDs of ``track``: each licence key, and each
-        vault key the decode check passed. A bridged track gives only the licence keys that the decode check decoded.
+        vault key the decode check passed. A bridged track gives only the licence keys that the decode check decoded,
+        which only then reach the vaults.
 
         Before the decrypt, each KID the DRM names without a content key is licensed when the file
         uses it, or when the file cannot be mapped, because ``_prepare_drm`` licensed only for the track's KID.
@@ -207,7 +209,7 @@ class ContentKeyResolver:
                 if kid != track_kid and kid not in getattr(drm, "content_keys", {}):
                     licence(drm, track_kid=kid)
             keys = getattr(drm, "content_keys", keys)
-            self.vaults.relicensed(bad, keys, kids)
+            self.vaults.relicensed(bad, keys, kids, store=not needs_decode_check(drm))
 
         known_bad = flagged_kids()
         if known_bad and licence:
@@ -228,7 +230,7 @@ class ContentKeyResolver:
             return {kid: source for kid, source in found.items() if source is not None}
 
         local = device_licensed(drm)
-        bridged = bool(getattr(drm, "bridged", False)) or local
+        bridged = needs_decode_check(drm)
         backup = path.with_name(path.name + ".enc")
         backup.unlink(missing_ok=True)  # a killed run leaves one behind; its bytes may not match
         checking = bool((vault_kids() or bridged) and decrypt and binaries.FFMPEG)
@@ -325,6 +327,8 @@ class ContentKeyResolver:
                     failed = failed_kids(kids) if checked else set()
                     if not failed:
                         decoded = refuse_bad_licence_keys()
+                        if decoded:
+                            self.vaults.licensed({kid: keys[kid] for kid in decoded})
                         passed = kids if checked else {}
                         self.vaults.proven(keys, proven_kids(passed, decoded), track, self.server_vault)
                         return
@@ -427,7 +431,7 @@ class ContentKeyResolver:
         The client only learns the KIDs from the batch response, so the server has already
         answered. A vault key still goes first, so ``decrypt_verified`` proves it and flags a
         poisoned row; the server key waits as the next candidate. A server CDM key is trusted
-        like a local CDM key: it goes to the run cache and the vaults, and a retry after a
+        like a local CDM key: it goes to the run cache and, unless ``needs_decode_check``, the vaults, and a retry after a
         flagged vault key takes it before any vault. A server vault key is unproven, so
         ``Vaults`` holds it as an offer and it gets the same check when its turn comes. Only the KIDs
         the DRM names are looked up, each once, so sibling keys add no remote vault requests.
@@ -450,14 +454,23 @@ class ContentKeyResolver:
                         self.vaults.offer(kid, server_key, server_vault)
                     elif kid not in self.LICENSE_KEY_CACHE:
                         self.LICENSE_KEY_CACHE[kid] = server_key
-                        self.vaults.licensed({kid: server_key})
+                        if not needs_decode_check(drm):
+                            self.vaults.licensed({kid: server_key})
 
     def _cache_resolved_keys(self, title: Title_T, vault_keys: set[tuple[UUID, str]]) -> None:
         """Cache the keys a batch licence or an import put on the tracks.
 
         Both fill track.drm before any _prepare_drm call, so this is the only point where those
-        keys can still reach the local vaults. A content key a local vault already holds is not pushed again.
+        keys can still reach the local vaults. A content key a local vault already holds is not pushed again, and the
+        content key of a ``needs_decode_check`` DRM goes only to the run cache.
         """
+        checked = {
+            kid
+            for track in title.tracks
+            for drm in (getattr(track, "drm", None) or [])
+            if needs_decode_check(drm)
+            for kid in getattr(drm, "content_keys", {})
+        }
         resolved = {
             kid: key
             for track in title.tracks
@@ -470,7 +483,7 @@ class ContentKeyResolver:
         keys = {kid: key for kid, key in resolved.items() if not self.vaults.held_locally(kid, key)}
         if keys:
             self.LICENSE_KEY_CACHE.update(keys)
-            self.vaults.licensed(keys)
+            self.vaults.licensed({kid: key for kid, key in keys.items() if kid not in checked})
 
     @classmethod
     def drm_lock(cls, drm: DRM_T) -> Lock:
@@ -621,8 +634,8 @@ class ContentKeyResolver:
         ``decrypt_verified`` licenses any other KID the file turns out to use.
         ``force`` skips the run cache, so the licence runs again for each KID no vault answers.
         A licence can answer a KID with a blank or null key; a vault key for that KID wins.
-        Every content key of the licence goes to the vaults and to the server key source's vault at once; for a
-        bridged DRM or a plugin DRM, the server key source's vault gets them only once ``decrypt_verified`` passes the track.
+        Every content key of the licence goes to the vaults and to the server key source's vault at once; those of a
+        ``needs_decode_check`` DRM stay in the run cache until ``decrypt_verified`` decodes them.
         """
         pssh: str | None = None
         if isinstance(drm, ClearKeyCENC):
@@ -743,8 +756,8 @@ class ContentKeyResolver:
                 drm.content_keys.update(from_vaults)
                 self.LICENSE_KEY_CACHE.update(drm.content_keys)
                 licensed = {k: v for k, v in drm.content_keys.items() if k not in from_vaults}
-                checked_later = getattr(drm, "bridged", False) or device_licensed(drm)
-                self.vaults.licensed(licensed, track, None if checked_later else self.server_vault)
+                if not needs_decode_check(drm):
+                    self.vaults.licensed(licensed, track, self.server_vault)
 
             if track_kid and track_kid not in drm.content_keys:
                 msg = f"No Content Key for KID {track_kid.hex} was returned in the License"
@@ -946,7 +959,8 @@ class ContentKeyResolver:
                         new_keys[kid] = key
                 if new_keys:
                     self.LICENSE_KEY_CACHE.update(new_keys)
-                    self.vaults.licensed(new_keys)
+                    if not needs_decode_check(drm):
+                        self.vaults.licensed(new_keys)
 
         if server_cdm and not licensed_locally:
             assert remote is not None

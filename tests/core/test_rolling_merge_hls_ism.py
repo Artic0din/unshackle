@@ -36,13 +36,14 @@ from unshackle.core.constants import DOWNLOAD_CANCELLED
 from unshackle.core.drm import ClearKeyCENC, CustomDRM, Widevine
 from unshackle.core.drm import cenc as cenc_module
 from unshackle.core.drm import key_resolution, verify
+from unshackle.core.drm.segment_decrypt import SegmentPool
 from unshackle.core.events import events
 from unshackle.core.manifests import DASH, HLS, ISM
 from unshackle.core.manifests import dash as dash_module
 from unshackle.core.manifests import hls as hls_module
 from unshackle.core.manifests import segment_pipeline
 from unshackle.core.manifests.ism_init import PIFF_SENC_UUID
-from unshackle.core.tracks import Video
+from unshackle.core.tracks import Subtitle, Video
 from unshackle.core.tracks import track as track_module
 from unshackle.core.tracks.track import DownloadContext
 
@@ -764,3 +765,44 @@ def test_a_failing_track_downloaded_hook_fails_the_track_and_removes_its_file(se
     assert DOWNLOAD_CANCELLED.is_set()
     assert ctx.statuses[-1] == "[red]FAILED"
     assert not list(tmp_path.glob("Video_*")) and not list(tmp_path.glob("Audio_*"))
+
+
+class ClearingDecrypter(SegmentPool):
+    """Per-segment decryption that, like mp4decrypt's, writes each segment's clear bytes to a .clear file."""
+
+    track_keys: list[str] = []
+
+    def __init__(self, drm, init_content, workdir, max_workers):
+        super().__init__(max_workers)
+
+    @staticmethod
+    def clear(segment: bytes) -> bytes:
+        return b"clear" + segment[::-1]
+
+    def write(self, segment: Path, output: Path) -> None:
+        output.write_bytes(self.clear(segment.read_bytes()))
+
+    def init_bytes(self) -> bytes:
+        return DECRYPTED_INIT
+
+
+def test_hls_segment_decrypted_fvtt_subtitles_keep_the_decrypters_bytes(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(hls_module, "can_use", lambda *a, **kw: True)
+    monkeypatch.setattr(hls_module, "make_decrypter", ClearingDecrypter)
+    no_decrypt(monkeypatch)
+    lines = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-TARGETDURATION:4", '#EXT-X-MAP:URI="init.mp4"']
+    lines += [line for i in range(len(PARTS)) for line in ("#EXTINF:4.0,", f"part{i}.m4s")]
+    server.routes["/subs.m3u8"] = "\n".join([*lines, "#EXT-X-ENDLIST"]).encode()
+    master = (
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subs.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="avc1.640028",SUBTITLES="subs"\nmedia.m3u8\n'
+    )
+    track = HLS.from_text(master, url=f"{base(server)}master.m3u8").to_tracks(language="en").subtitles[0]
+    track.codec = Subtitle.Codec.fVTT
+    track.drm = [widevine()]
+    ctx = make_ctx(tmp_path, "subs.mp4")
+    ctx.license_widevine = lambda *a, **kw: None
+
+    HLS.download_track(track, ctx)
+
+    assert ctx.save_path.read_bytes() == DECRYPTED_INIT + b"".join(map(ClearingDecrypter.clear, PARTS))

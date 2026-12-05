@@ -7,6 +7,8 @@ import pytest
 from pywidevine.license_protocol_pb2 import WidevinePsshData
 from pywidevine.pssh import PSSH
 
+import unshackle.core.cdm as cdm_mod
+import unshackle.core.cdm.detect as detect_mod
 from tests.core.key_resolver import MemoryVault, StandInCdm, vaults_of
 from tests.core.test_playready_bare_header import bare_header
 from tests.remote.sessions import session_entry
@@ -17,6 +19,7 @@ from unshackle.core.config import config
 from unshackle.core.drm import PlayReady, Widevine
 from unshackle.core.remote_protocol import LicensingMode, Licensor
 from unshackle.core.tracks import Audio, Video
+from unshackle.vaults.SQLite import SQLite
 
 pytestmark = pytest.mark.unit
 
@@ -227,3 +230,24 @@ def test_tracks_that_share_a_pssh_each_run_the_licence_of_their_own_drm_system(s
     assert widevine.drm_type == "widevine" and playready.drm_type == "playready"
     assert widevine.keys == playready.keys == {KID.hex: "a" * 32}
     assert licensed == [("wv", "widevine"), ("pr", "playready")]
+
+
+@pytest.mark.parametrize("bridged", [False, True], ids=["licence", "bridged-licence"])
+def test_a_batch_licence_caches_no_key_of_a_bridged_track_and_keeps_its_flag(server, monkeypatch, tmp_path, bridged):
+    key = KID.hex[::-1]
+    flagged = SQLite("flagged", tmp_path / "flagged.db")
+    flagged.flag_bad_key("SVC", KID, key, "client")
+    monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults_of(server.vault, flagged, service="SVC"))
+    monkeypatch.setattr(server_keys, "CACHED_PAIRS", set())
+    monkeypatch.setitem(cdm_mod.__dict__, "load_cdm", lambda *a, **k: StandInCdm())
+    monkeypatch.setattr(detect_mod, "is_widevine_cdm", lambda cdm: True)
+    keys = server.keys(LicensingMode(Licensor.SERVER_CDM))
+    drm = Widevine(pssh=pssh(KID))
+    drm.bridged = bridged
+    keys.session.tracks = {"vid": media(Video, "vid", [drm], height=1080, width=1920, data={})}
+
+    batch = server_keys.resolve_batch(keys.session, ["vid"], "widevine", keys.policy)
+
+    assert batch.keys == {"vid": {KID.hex: key}}
+    assert server.vault.pushes == ([] if bridged else [{KID: key}])
+    assert flagged.is_bad_key(KID, key) is bridged
