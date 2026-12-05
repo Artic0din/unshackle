@@ -542,6 +542,36 @@ async def test_the_session_channel_relays_the_login_lifecycle_state():
     assert channel.failure.message == "Remote auth returned an invalid authentication observation"
 
 
+async def test_a_waiting_ask_is_never_prompted_twice_when_more_than_the_kept_answers_wait():
+    """The server sends each waiting ask again after a reconnect; the client must not ask the user a second time."""
+    from unshackle.core import remote_channel
+
+    count = remote_channel.KEPT_ANSWERS + 6
+
+    remote = approval_remote(SimpleNamespace(session=SimpleNamespace(headers={})))
+    remote.service_tag = "EXAMPLE"
+    messages = remote_channel.ServerMessages(remote)
+    channel = remote_channel.WebSocketChannel(messages, remote_channel.PollingChannel(messages))
+    asked: list[str] = []
+    release = threading.Event()
+
+    def ask_user(prompt: str, qr: object = None) -> str:
+        asked.append(prompt)
+        release.wait(5)
+        return "1234"
+
+    messages.ask_user = ask_user  # type: ignore[method-assign]
+    asks = [{"type": "prompt", "id": f"ask-{n}", "prompt": f"Code {n}?"} for n in range(count)]
+    try:
+        for ask in asks + asks:
+            await channel.receive(None, ask)  # type: ignore[arg-type]
+        _wait_for(lambda: len(asked) >= count)
+        time.sleep(0.1)
+        assert sorted(asked) == sorted(f"Code {n}?" for n in range(count))
+    finally:
+        release.set()
+
+
 def test_headless_remote_login_routes_approval_through_its_session_bridge(monkeypatch):
     from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge

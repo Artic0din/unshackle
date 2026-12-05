@@ -545,8 +545,11 @@ class WebSocketChannel:
             ask_id = data["id"]
             if ask_id not in self.answers:
                 self.answers[ask_id] = None
+                # only an answer goes: a forgotten waiting ask would ask the user again when the server resends it
                 if len(self.answers) > KEPT_ANSWERS:
-                    self.answers.pop(next(iter(self.answers)))
+                    answered = next((key for key, kept in self.answers.items() if kept is not None), None)
+                    if answered is not None:
+                        self.answers.pop(answered)
                 Thread(target=self.answer, args=(data,), name=f"{self.service.service_tag}-ask", daemon=True).start()
             elif kept := self.answers[ask_id]:
                 await ws.send_json(kept)  # the server sends an ask again after a reconnect when its answer was lost
