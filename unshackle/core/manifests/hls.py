@@ -1012,6 +1012,13 @@ class HLS:
                 if key_changed and master.segments[real_i - 1] in unwanted_segments:
                     decrypt(include_this_segment=False)
 
+                if new_span and key is not None and not encryption_data:
+                    # a clear span ends: merge it behind its own init, so the key's decrypt pass leaves it out
+                    clear = [f for f in sorted(segment_save_dir.iterdir()) if f.stem.isdigit() and int(f.stem) < i]
+                    if clear:
+                        clear_path = segment_save_dir / f"{clear[0].stem}-{clear[-1].stem}{clear[-1].suffix}"
+                        merge(to=clear_path, via=clear, delete=True, include_map_data=True)
+
                 if segment.init_section and (not map_data or segment.init_section != map_data[0]):
                     init_content, range_offset = HLS.fetch_init_section(session, segment.init_section, range_offset)
                     map_data = (segment.init_section, init_content)
