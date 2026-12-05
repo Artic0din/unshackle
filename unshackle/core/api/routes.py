@@ -2962,7 +2962,8 @@ async def session_channel(request: web.Request) -> web.StreamResponse:
       The client answers a prompt or a CDM call with {"type": "answer", "id": <id>, "response": <text>}.
       On attach the server first sends the log records after since, the drain state, the waiting prompts and
       CDM calls, then the login state. The remote session does not expire while the channel is open. When the
-      server removes the remote session, it closes the channel with code 4404.
+      server removes the remote session, it closes the channel with code 4404. A client more than 1000 log records
+      behind gets a close with code 1000, and reconnects with since for the records the log buffer still holds.
     parameters:
       - name: session_id
         in: path
@@ -3057,6 +3058,9 @@ async def session_prompt_get(request: web.Request) -> web.Response:
                     (with `drm`, `init_data`, `license_type`, `privacy_mode` and `service_certificate`),
                     `keys` (with `session` and `license`) or `close` (with `session`). The client answers
                     with a JSON object in the POST `response`, or `{"error": ...}` for an op it does not know.
+                ask_id:
+                  type: string
+                  description: The id of the CDM call, or else of the prompt, that the client sends back with its answer
                 error:
                   type: string
                   description: Error message (only for the failed status)
@@ -3148,6 +3152,9 @@ async def session_prompt_submit(request: web.Request) -> web.Response:
               response:
                 type: string
                 description: User's response to the prompt
+              ask_id:
+                type: string
+                description: The ask_id of the poll reply this answers; without it the oldest served ask gets the answer
     responses:
       '200':
         description: Response accepted

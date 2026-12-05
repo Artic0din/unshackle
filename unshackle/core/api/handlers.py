@@ -3625,9 +3625,15 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
             reply["authentication"] = observation.to_dict()
         return web.json_response(reply)
 
-    if bridge and (cdm_call := bridge.get_pending_cdm_call()):
+    if bridge and (cdm_ask := bridge.get_pending_cdm_ask()) and cdm_ask.cdm_call is not None:
+        # the prompt is for an older client that cannot run a CDM call; it answers without the ask id
         return respond(
-            PromptReply(status=AuthStatus.PENDING_INPUT, prompt=bridge.get_pending_prompt(), cdm_call=cdm_call)
+            PromptReply(
+                status=AuthStatus.PENDING_INPUT,
+                prompt=bridge.get_pending_prompt(),
+                cdm_call=cdm_ask.cdm_call,
+                ask_id=cdm_ask.id,
+            )
         )
 
     if session.auth_status == AuthStatus.AUTHENTICATED:
@@ -3641,7 +3647,7 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
         return respond(PromptReply(status=AuthStatus.FAILED, error=session.auth_error or "unknown error"))
 
     if bridge and (ask := bridge.get_pending_ask()) and ask.prompt:
-        reply = PromptReply(status=AuthStatus.PENDING_INPUT, prompt=ask.prompt)
+        reply = PromptReply(status=AuthStatus.PENDING_INPUT, prompt=ask.prompt, ask_id=ask.id)
         if ask.qr:
             reply["qr"] = ask.qr
         return respond(reply)
@@ -3665,12 +3671,15 @@ async def session_prompt_post_handler(
     response_text = data.get("response")
     if response_text is None:
         raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
+    ask_id = data.get("ask_id")
+    if ask_id is not None and not isinstance(ask_id, str):
+        raise APIError(APIErrorCode.INVALID_INPUT, "ask_id must be a string")
 
     bridge = session.input_bridge
     if bridge is None or bridge.status != AuthStatus.PENDING_INPUT:
         raise APIError(APIErrorCode.INVALID_INPUT, "No prompt pending for this session")
 
-    if not bridge.submit_response(str(response_text)):
+    if not bridge.submit_response(str(response_text), ask_id):
         raise APIError(APIErrorCode.INVALID_INPUT, "No prompt pending for this session")
     return web.json_response({"status": "accepted"})
 

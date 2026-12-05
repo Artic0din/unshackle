@@ -86,9 +86,10 @@ class CustomDRM:
                 output.unlink(missing_ok=True)
 
     def decrypt_to(self, path: Path, output: Path) -> None:
-        """Decrypt ``path`` with the plugin into ``output``."""
+        """Decrypt ``path`` with the plugin into ``output``, which must then hold bytes this call wrote."""
+        output.unlink(missing_ok=True)
         self.plugin.decrypt(self, path, output)
-        if not output.is_file():
+        if not output.is_file() or not output.stat().st_size:
             raise ValueError(f"The {self.label} decrypter wrote no output for {path.name}")
 
     def finish(self, path: Path, track: Any) -> bool:

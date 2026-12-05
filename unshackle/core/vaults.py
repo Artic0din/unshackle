@@ -285,12 +285,17 @@ class Vaults:
         self.tally = (kids | content_keys.keys(), min(least, stored))
 
     def relicensed(
-        self, dropped: dict[UUID, str], content_keys: dict[UUID, str], sources: dict[UUID, KeySource]
+        self,
+        dropped: dict[UUID, str],
+        content_keys: dict[UUID, str],
+        sources: dict[UUID, KeySource],
+        store: bool = True,
     ) -> None:
         """A licence ran again for the ``dropped`` pairs and gave ``content_keys``; settle each dropped pair against its new key.
 
         The same key with no vault on record proves the decode check wrong: warn once, unflag and store it again.
         A new content key that no local vault holds goes to the vaults. The same key again from its vault in ``sources`` raises ValueError.
+        Without ``store``, no content key goes to the vaults: the caller stores the ones its decode check passes.
         """
         for kid, key in dropped.items():
             new = content_keys.get(kid)
@@ -302,7 +307,7 @@ class Vaults:
                     if self.first(("licence", kid, key), self.warned):
                         download_log.warning(f"Licence returned the same content key for KID {kid.hex}, keeping it")
                     self.unflag_bad_key(kid, key)
-                if new == key or not self.held_locally(kid, new):
+                if store and (new == key or not self.held_locally(kid, new)):
                     self.licensed({kid: new})
             elif new == key and source is sources.get(kid):
                 raise ValueError(f"{key} from {sources[kid].name} was bad and no other source has the key")

@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import shutil
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +34,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from unshackle.core.config import config
 from unshackle.core.drm import DRM_T, PlayReady, Widevine
-from unshackle.core.temp import resume_stash
+from unshackle.core.temp import STALE_GRACE, resume_stash
 
 if TYPE_CHECKING:
     from unshackle.core.tracks.track import Track
@@ -146,8 +147,9 @@ def _index(path: Path) -> int | None:
     return int(head) if head.isdigit() else None
 
 
-def _key_digest(key_args: Sequence[str]) -> str | None:
-    return hashlib.sha256("\n".join(sorted(key_args)).encode("utf-8")).hexdigest() if key_args else None
+def _key_digests(key_args: Sequence[str]) -> list[str]:
+    """A digest of each key argument, so the sidecar holds no content key."""
+    return sorted(hashlib.sha256(arg.encode("utf-8")).hexdigest() for arg in key_args)
 
 
 class SegmentStore:
@@ -208,15 +210,15 @@ class SegmentStore:
 
         Call it once the download mode is final. The segments of a prior run stay only when the mode is
         resumable and the sidecar records the same digest; otherwise the directory starts empty. Kept .clear
-        files stay only when this run decrypts segments with the same keys, and a kept rolling-merge output
-        only when this run also merges as it downloads.
+        files stay only when this run decrypts segments with no key the prior run lacked, and a kept rolling-merge
+        output only when this run also merges as it downloads.
         """
         self.mode = mode
         resumable = self.resumable(mode)
         digest = fingerprint(manifest_url, segments, extra)
         record = _sidecar_record(self.save_dir)
         reused = resumable and record.get("digest") == digest
-        keys = _key_digest(mode.segment_keys)
+        keys = _key_digests(mode.segment_keys)
         if reused:
             self._settle(record, keys)
         else:
@@ -327,15 +329,17 @@ class SegmentStore:
             if path.is_file() and not path.name.endswith(".!dev") and (index := _index(path)) is not None
         ]
 
-    def _settle(self, record: dict[str, Any], keys: str | None) -> None:
+    def _settle(self, record: dict[str, Any], keys: list[str]) -> None:
         """Keep the state of a prior run that this run can continue from, and read it into the store.
 
-        A .clear file made with other keys, or kept for a run that does not decrypt segments, goes, and the decrypt
+        A .clear file made without one of this run's keys, or kept for a run that does not decrypt segments, goes, and the decrypt
         runs again on a segment file that its decrypt left behind. merging() removes a segment file beside a kept
         .clear file. A checkpoint counts only when this run merges as it
-        downloads with the same keys, and the output is at least as long as the checkpoint records.
+        downloads with no key the prior run lacked, and the output is at least as long as the checkpoint records.
         """
-        same_keys = record.get("keys") == keys
+        kept = record.get("keys")
+        # fewer keys keep what the prior run decrypted, as a licence gives the keys of other tracks and a vault does not
+        keys_kept = set(keys) <= set(kept) if keys and isinstance(kept, list) else not keys and not kept
         try:
             cursor, length = map(int, record["merge"])
         except (KeyError, TypeError, ValueError):
@@ -343,14 +347,14 @@ class SegmentStore:
         output = _output(self.save_dir)
         if (
             self.mode.rolling_merge
-            and same_keys
+            and keys_kept
             and cursor > 0
             and output.is_file()
             and output.stat().st_size >= length
         ):
             self.cursor, self.length = cursor, length
         for index, path in self._segment_files():
-            if index < self.cursor or (path.suffix == CLEAR and not (same_keys and keys)):
+            if index < self.cursor or (path.suffix == CLEAR and not (keys_kept and keys)):
                 path.unlink(missing_ok=True)
             elif path.suffix == CLEAR:
                 self.clear[index] = path
@@ -403,19 +407,31 @@ def _stash_into(save_dir: Path, stash: Path) -> None:
     File by file, skipping a segment on an OS error: on Windows a worker that still writes a partial file after the
     failure blocks the rename of its directory (WinError 5), and the task directory removal then loses it all. A
     partial file, the segment it would replace and a symlinked output stay where they are.
+
+    The segments gather under an in-progress name that a restore never looks up, and the directory takes its
+    own name last, so a restore claims the entry only once its output and sidecar are in place. Each move
+    refreshes the in-progress directory, so one left past STALE_GRACE is from a stash that died part way.
     """
     target = stash / save_dir.name
     if target.exists():
         return
     merged = "merge" in _sidecar_record(save_dir)
-    target.mkdir(parents=True)
+    building = target.with_name(target.name + ".tmp")
+    with contextlib.suppress(OSError):
+        if time.time() - building.stat().st_mtime > STALE_GRACE:
+            shutil.rmtree(building)
+    building.mkdir(parents=True)
+    if target.exists():  # another stash of this directory finished before this one took the in-progress name
+        building.rmdir()
+        return
     for path in save_dir.rglob("*"):
         if not path.is_file() or path.name.endswith(".!dev") or path.with_name(path.name + ".!dev").exists():
             continue
-        moved = target / path.relative_to(save_dir)
+        moved = building / path.relative_to(save_dir)
         try:
             moved.parent.mkdir(parents=True, exist_ok=True)
             path.replace(moved)
+            os.utime(building)  # a move into a nested directory, as HLS makes, leaves its mtime alone
         except OSError as e:
             log.debug("Could not stash %s: %s", path, e)
     output = _output(save_dir)
@@ -427,9 +443,10 @@ def _stash_into(save_dir: Path, stash: Path) -> None:
     sidecar = _sidecar(target)
     _sidecar(save_dir).replace(sidecar)
     # replace keeps the old mtime, and the stash sweep ages entries by it
-    for path in (target, sidecar, _output(target)):
+    for path in (building, sidecar, _output(target)):
         with contextlib.suppress(OSError):
             os.utime(path)
+    building.rename(target)
 
 
 def stash_kept(task_dir: Path, stash: Path) -> None:

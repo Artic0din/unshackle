@@ -249,6 +249,16 @@ def test_task_dirs_share_the_slots_of_their_temp_root(temp_root: Path) -> None:
         assert held.is_set()
 
 
+def test_finished_claims_leave_no_waiter_files(temp_root: Path) -> None:
+    def take(_: int) -> None:
+        with processing_slot("mux", 2):
+            pass
+
+    for _ in range(4):
+        run_threads(1, take)
+    assert list((temp_root / "slots").glob("mux-want-*.lock")) == []
+
+
 def waits_for_slot(kind: str, limit: int | None) -> bool:
     """Whether a new holder of ``limit`` still waits for a slot after 0.3 seconds; it then takes one and leaves."""
     got = threading.Event()
@@ -310,6 +320,25 @@ def test_slots_cap_separate_job_processes(temp_root: Path, tmp_path: Path) -> No
         running += step
         peak = max(peak, running)
     assert peak <= limit
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="spawned children re-import the test package")
+def test_the_next_claim_removes_the_waiter_file_of_a_killed_job(temp_root: Path, tmp_path: Path) -> None:
+    slots = temp_root / "slots"
+    with processing_slot("mux", 1):
+        job = multiprocessing.get_context("spawn").Process(
+            target=hold_slot_in_job, args=(str(temp_root / "task_job"), 1, str(tmp_path / "job.log"))
+        )
+        job.start()
+        deadline = time.monotonic() + 30
+        while not list(slots.glob(f"mux-want-1-{job.pid}-*.lock")):
+            assert time.monotonic() < deadline, "the job never waited for the slot"
+            time.sleep(0.05)
+        job.kill()
+        job.join(10)
+    with processing_slot("mux", 1):
+        pass
+    assert list(slots.glob("mux-want-*.lock")) == []
 
 
 # decryptions at once

@@ -15,7 +15,7 @@ INK, PAPER = (20, 40, 120), (250, 240, 200)
 
 
 def segno_png(data: str = URL, **options) -> bytes:
-    make = {k: options.pop(k) for k in ("version", "error", "mask", "eci") if k in options}
+    make = {k: options.pop(k) for k in ("version", "error", "mask", "eci", "encoding") if k in options}
     buf = io.BytesIO()
     segno.make_qr(data, **make).save(buf, kind="png", **options)
     return buf.getvalue()
@@ -157,8 +157,20 @@ def test_each_data_mode_gives_its_text(text: str) -> None:
     assert read_qr_image(segno_png(text)) == text
 
 
-def test_an_eci_header_is_skipped() -> None:
-    assert read_qr_image(segno_png("\u20ac utf-8", eci=True)) == "\u20ac utf-8"
+@pytest.mark.parametrize(
+    ("text", "encoding"),
+    [("\u0141\u00f3d\u017a \u0105\u0119", "iso-8859-2"), ("\u20ac utf-8", "utf-8")],
+    ids=["iso-8859-2", "utf-8"],
+)
+def test_an_eci_header_selects_the_byte_encoding(text: str, encoding: str) -> None:
+    assert read_qr_image(segno_png(text, encoding=encoding, eci=True)) == text
+
+
+def test_an_unsupported_eci_designator_gives_none_not_wrong_text(monkeypatch) -> None:
+    from segno import consts
+
+    monkeypatch.setitem(consts.ECI_ASSIGNMENT_NUM, "iso8859-2", 19)  # 19 is reserved
+    assert read_qr_image(segno_png("\u0141\u00f3d\u017a", encoding="iso-8859-2", eci=True)) is None
 
 
 @pytest.mark.parametrize("name", ["qrcode_pypng.png", "qrcode_pillow_rgba.png"])
@@ -189,16 +201,27 @@ def test_a_caption_under_the_code_is_ignored() -> None:
     assert read_qr_image(encode_png((0,), (255,), colour=0, caption=True)) == URL
 
 
-def test_an_image_over_the_size_limit_is_not_decoded(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("width", "height", "depth", "colour", "channels"),
+    [
+        pytest.param(1500, 1500, 16, 6, 4, id="too-many-bytes"),
+        # a 1-bit PNG packs eight pixels a byte, so it passes the byte limit with millions of rows or pixels
+        pytest.param(1, 8_000_000, 1, 0, 1, id="tall-narrow"),
+        pytest.param(4100, 4100, 1, 0, 1, id="too-many-pixels"),
+    ],
+)
+def test_an_image_outside_the_size_limits_is_not_decoded(
+    monkeypatch, width: int, height: int, depth: int, colour: int, channels: int
+) -> None:
     from unshackle.core.utils import qr_read
 
     def no_unfilter(*args: object) -> None:
-        raise AssertionError("decoded an image over the limit")
+        raise AssertionError("built the rows of an image outside the size limits")
 
     monkeypatch.setattr(qr_read, "_unfilter", no_unfilter)
-    side = 2100
-    header = struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0)
-    assert read_qr_image(png_file(header, bytes((side * 4 + 1) * side))) is None
+    header = struct.pack(">IIBBBBB", width, height, depth, colour, 0, 0, 0)
+    stride = (width * channels * depth + 7) // 8
+    assert read_qr_image(png_file(header, bytes((stride + 1) * height))) is None
 
 
 def interlaced(png: bytes) -> bytes:

@@ -542,6 +542,36 @@ async def test_the_session_channel_relays_the_login_lifecycle_state():
     assert channel.failure.message == "Remote auth returned an invalid authentication observation"
 
 
+async def test_a_waiting_ask_is_never_prompted_twice_when_more_than_the_kept_answers_wait():
+    """The server sends each waiting ask again after a reconnect; the client must not ask the user a second time."""
+    from unshackle.core import remote_channel
+
+    count = remote_channel.KEPT_ANSWERS + 6
+
+    remote = approval_remote(SimpleNamespace(session=SimpleNamespace(headers={})))
+    remote.service_tag = "EXAMPLE"
+    messages = remote_channel.ServerMessages(remote)
+    channel = remote_channel.WebSocketChannel(messages, remote_channel.PollingChannel(messages))
+    asked: list[str] = []
+    release = threading.Event()
+
+    def ask_user(prompt: str, qr: object = None) -> str:
+        asked.append(prompt)
+        release.wait(5)
+        return "1234"
+
+    messages.ask_user = ask_user  # type: ignore[method-assign]
+    asks = [{"type": "prompt", "id": f"ask-{n}", "prompt": f"Code {n}?"} for n in range(count)]
+    try:
+        for ask in asks + asks:
+            await channel.receive(None, ask)  # type: ignore[arg-type]
+        _wait_for(lambda: len(asked) >= count)
+        time.sleep(0.1)
+        assert sorted(asked) == sorted(f"Code {n}?" for n in range(count))
+    finally:
+        release.set()
+
+
 def test_headless_remote_login_routes_approval_through_its_session_bridge(monkeypatch):
     from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge
@@ -655,6 +685,30 @@ def _wait_for(condition) -> None:
 
 def _pollers() -> int:
     return len([t for t in threading.enumerate() if t.name == "EXAMPLE-cdm"])
+
+
+@pytest.mark.parametrize(("reply", "sent"), [({"ask_id": "a1"}, {"ask_id": "a1"}), ({}, {})])
+def test_the_poller_answers_a_cdm_call_with_the_ask_id_it_came_with(monkeypatch, reply, sent):
+    """The server routes the answer by its ask id; an older server sends none, and the answer carries none."""
+    call = {"status": "authenticated", "cdm_call": {"op": "close", "session": "s1"}, **reply}
+    server = _PromptServer(_replies(call))
+    channel = _post_login_channel(monkeypatch, server)
+
+    _run_polls(channel, 1)
+
+    assert server.answers == [{"response": json.dumps({"error": "no local CDM is loaded"}), **sent}]
+
+
+def test_the_login_poller_answers_a_prompt_with_its_ask_id(monkeypatch):
+    server = _PromptServer(_replies({"status": "pending_input", "prompt": "Code?", "ask_id": "a2"}))
+    server.get = server.probe  # type: ignore[attr-defined]
+    channel = _post_login_channel(monkeypatch, server)
+    monkeypatch.setattr(channel, "drain_logs", lambda: None)
+    monkeypatch.setattr(channel.messages, "ask_user", lambda prompt, qr=None: "1234")
+
+    assert channel.auth_step() is False
+
+    assert server.answers == [{"response": "1234", "ask_id": "a2"}]
 
 
 def test_a_post_login_approval_is_shown_and_cleared_while_requests_run(monkeypatch):
@@ -777,6 +831,50 @@ def test_the_next_request_answers_a_cdm_call_while_the_previous_poll_is_still_ru
     second.join(5)
 
     assert server.answers[0] == {"response": json.dumps({"error": "unknown CDM call 'unknown'"})}
+
+
+def test_a_cdm_call_that_arrives_after_the_last_request_ends_is_refused(monkeypatch):
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    opened: list[bytes] = []
+    cdm = SimpleNamespace(is_playready=False, open=lambda: opened.append(b"sid") or b"sid", close=lambda sid: None)
+    call = {"status": "pending_input", "cdm_call": {"op": "challenge", "drm": "widevine", "init_data": "AAAA"}}
+    server = _PromptServer(lambda number: call, held=1)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=cdm)
+
+    request, done = _request(channel)
+    assert server.holding.wait(5)
+    done.set()
+    request.join(5)  # the request's cleanup has stopped the poller and closed its CDM sessions
+    server.release.set()
+    _wait_for(lambda: _pollers() == 0)
+
+    assert server.answers == [{"response": json.dumps({"error": "the CDM poller has stopped"})}]
+    assert opened == []
+    assert channel.messages.cdm_sessions == {}
+
+
+def test_a_stopped_poller_still_answers_a_cdm_call_while_the_next_request_runs(monkeypatch):
+    """The next request's cleanup closes the session the call opens, so the call is answered, not refused."""
+    from unshackle.core import remote_channel
+
+    monkeypatch.setattr(remote_channel, "CDM_POLL_INTERVAL", 0.01)
+    call = {"status": "pending_input", "cdm_call": {"op": "unknown"}}
+    server = _PromptServer(lambda number: call if number == 1 else {"status": "authenticated"}, held=1)
+    channel = _post_login_channel(monkeypatch, server, local_cdm=SimpleNamespace(is_playready=False))
+
+    first, first_done = _request(channel)
+    assert server.holding.wait(5)
+    first_done.set()
+    first.join(5)
+    second, second_done = _request(channel)
+    server.release.set()
+    _wait_for(lambda: server.answers)
+    second_done.set()
+    second.join(5)
+
+    assert server.answers == [{"response": json.dumps({"error": "unknown CDM call 'unknown'"})}]
 
 
 class _FakeLive:

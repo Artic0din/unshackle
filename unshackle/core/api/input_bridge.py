@@ -167,13 +167,17 @@ class InputBridge:
 
     def get_pending_cdm_call(self) -> dict[str, Any] | None:
         """Return the CDM call that service code waits on, if any, and mark it as fetched by a client."""
+        ask = self.get_pending_cdm_ask()
+        return ask.cdm_call if ask else None
+
+    def get_pending_cdm_ask(self) -> Ask | None:
+        """Return the ask of the CDM call that service code waits on, if any, and mark it as fetched by a client."""
         with self._lock:
             ask = next((a for a in self._pollable() if a.cdm_call is not None), None)
-            if ask is None:
-                return None
-            ask.owner = POLL
-            ask.picked_up.set()
-            return ask.cdm_call
+            if ask is not None:
+                ask.owner = POLL
+                ask.picked_up.set()
+            return ask
 
     def get_pending_prompt(self) -> str | None:
         """Return the prompt of the first ask the prompt routes can serve, and keep that ask on them."""
@@ -188,15 +192,21 @@ class InputBridge:
                 ask.owner = POLL
             return ask
 
-    def submit_response(self, response: str) -> bool:
-        """Answer the oldest ask that the prompt routes served, else the oldest one they can serve.
+    def submit_response(self, response: str, ask_id: str | None = None) -> bool:
+        """Answer the ask with ``ask_id`` that the prompt routes served.
+
+        Without ``ask_id``, as from an older client, answer the oldest ask the prompt routes served, else the oldest
+        one they can serve.
 
         Returns:
             ``True`` if an ask was pending and the bridge accepted the response, ``False`` otherwise.
         """
         with self._lock:
             pending = self._pollable()
-            ask = next((a for a in pending if a.owner == POLL), pending[0] if pending else None)
+            if ask_id is not None:
+                ask = next((a for a in pending if a.id == ask_id and a.owner == POLL), None)
+            else:
+                ask = next((a for a in pending if a.owner == POLL), pending[0] if pending else None)
             if ask is None:
                 return False
             self._answer(ask, response)

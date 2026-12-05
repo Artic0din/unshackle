@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from unshackle.core.api.events import bus, publish_service_event, put_latest
 from unshackle.core.api.job_channel import (
     PROGRESS_FIELDS,
+    WORKER_STDERR_LIMIT,
     JobPayload,
     JobProgress,
     ProgressSink,
@@ -119,7 +120,6 @@ class JobStatus(Enum):
     CANCELLED = "cancelled"
 
 
-WORKER_STDERR_LIMIT = 64 * 1024
 # Job fields for the job's owner alone: never in a dashboard event or the dashboard job list. Of these, the job
 # history keeps only a terminal authentication state.
 OWNER_ONLY_FIELDS = frozenset({"approval", "authentication"})

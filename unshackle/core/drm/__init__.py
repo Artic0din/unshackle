@@ -24,6 +24,11 @@ def device_licensed(drm: Any) -> TypeGuard[CustomDRM]:
     return isinstance(drm, CustomDRM) and drm.plugin.licensing == "local"
 
 
+def needs_decode_check(drm: Any) -> bool:
+    """True for a bridged DRM or a device-licensed plugin DRM: no vault gets its licence keys until a decode check passes."""
+    return bool(getattr(drm, "bridged", False)) or device_licensed(drm)
+
+
 def held_key(drm: Any) -> bool:
     """True for a plugin DRM that holds its content key from the start, so no licence step and no server key apply."""
     return isinstance(drm, CustomDRM) and drm.plugin.licensing == "held"
@@ -62,6 +67,7 @@ __all__ = (
     "own_cipher",
     "held_key",
     "device_licensed",
+    "needs_decode_check",
     "whole_file_cipher",
     "drop_null_keys",
     "is_null_key",

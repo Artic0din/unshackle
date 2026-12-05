@@ -73,6 +73,22 @@ def test_init_kid_skips_a_clear_piff_tenc() -> None:
     assert cenc.init_kid(init(clear, encv(OTHER_KID, piff=True))) == OTHER_KID
 
 
+TEST_PATTERN_KIDS = [UUID("00010203-0405-0607-0809-0a0b0c0d0e0f"), UUID("00010203-0405-0607-0809-101112131415")]
+
+
+@pytest.mark.parametrize("placeholder", TEST_PATTERN_KIDS)
+@pytest.mark.parametrize("piff", [False, True], ids=["tenc", "piff"])
+def test_init_kid_skips_a_test_pattern_kid(placeholder: UUID, piff: bool) -> None:
+    assert cenc.init_kid(init(encv(placeholder, piff=piff), encv(TRACK_KID, piff=piff))) == TRACK_KID
+
+
+@pytest.mark.parametrize("placeholder", [UUID(int=0), *TEST_PATTERN_KIDS])
+def test_init_kid_skips_a_placeholder_ffprobe_kid(monkeypatch: pytest.MonkeyPatch, placeholder: UUID) -> None:
+    enc_key_id = base64.b64encode(placeholder.bytes).decode()
+    monkeypatch.setattr(cenc, "ffprobe", lambda data: {"streams": [{"tags": {"enc_key_id": enc_key_id}}]})
+    assert cenc.init_kid(init(encv(TRACK_KID))) == TRACK_KID
+
+
 def test_init_kid_is_none_without_a_real_kid() -> None:
     assert cenc.init_kid(init(encv(UUID(int=0)))) is None
 

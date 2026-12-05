@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import mmap
 from collections.abc import Collection
-from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple, cast
 
@@ -58,10 +57,16 @@ class FragmentSamples(NamedTuple):
     trimmable: bool
 
 
-def senc_ends(data: bytes, start: int, end: int, iv_size: int) -> list[int] | None:
-    """The end offset of each sample entry of a senc box, or None when the entries do not fill it exactly."""
+def senc_ends(data: bytes, start: int, end: int, iv_size: int, count: int) -> list[int] | None:
+    """The end offset of each of the ``count`` sample entries of a senc box, or None when they do not fill it exactly.
+
+    It checks the declared count first: an entry with no IV and no subsamples takes no bytes, so the box cannot bound
+    its count.
+    """
+    if be32(data, start + 12) != count:
+        return None
     flags, pos, ends = be32(data, start + 8) & 0xFFFFFF, start + 16, []
-    for _ in range(be32(data, start + 12)):
+    for _ in range(count):
         pos += iv_size
         if flags & 0x2:
             if pos + 2 > end:
@@ -80,12 +85,11 @@ def cenc_entries(
     if not CENC <= named.keys() or iv_size < 0:
         return None
     (senc, senc_end), (saiz, saiz_end), (saio, _) = named[b"senc"], named[b"saiz"], named[b"saio"]
-    ends = senc_ends(data, senc, senc_end, iv_size)
+    ends = senc_ends(data, senc, senc_end, iv_size, count)
     sizes, offsets = aux_start(data, saiz), aux_start(data, saio)
     width = 8 if data[saio + 8] == 1 else 4
     fits = (
         ends is not None
-        and len(ends) == count
         and be32(data, sizes + 1) == count
         and bool(data[sizes] or sizes + 5 + count <= saiz_end)
         and be32(data, offsets) == 1
@@ -208,6 +212,16 @@ def rebuild_fragment(
     return bytes(out) + box(b"mdat", payload)
 
 
+def kept_samples(fragment: FragmentSamples, join: int) -> int:
+    """How many samples of ``fragment`` come before ``join``: a sample stays while its middle falls before it."""
+    kept, at = 0, fragment.decode_time
+    for duration in fragment.durations:
+        if at + duration / 2 >= join:
+            break
+        kept, at = kept + 1, at + duration
+    return kept
+
+
 def sample_iv_size(data: bytes, start: int, end: int) -> int:
     """The per-sample IV size in the first CENC tenc of a moov, or -1 when it has none."""
     for kind, body, box_end in walk(data, start, end):
@@ -252,35 +266,31 @@ def write_trimmed(data: bytes, temp: Path, joins: Collection[int]) -> int:
     defaults = (be32(data, trex + 12), be32(data, trex + 16)) if trex is not None else (0, 0)
     iv_size = sample_iv_size(data, moov[0] + 8, moov[1])
 
-    fragments: list[tuple[int, FragmentSamples]] = []
-    for i, (kind, start, end) in enumerate(top):
-        if kind == b"moof":
-            mdat = top[i + 1][1:] if i + 1 < len(top) and top[i + 1][0] == b"mdat" else None
-            if fragment := read_samples(data, (start, end), mdat, defaults, iv_size):
-                fragments.append((i, fragment))
-
-    keep: dict[int, int] = {}
+    # each fragment is judged against the next as the scan reaches it, so only the fragments it cuts stay parsed
+    keep: dict[int, tuple[int, FragmentSamples]] = {}
     untrimmable = 0
-    for (i, fragment), (_, following) in pairwise(fragments):
-        join = following.decode_time
-        if join not in joins or fragment.decode_time + sum(fragment.durations) <= join:
+    previous: tuple[int, FragmentSamples] | None = None
+    for i, (kind, start, end) in enumerate(top):
+        if kind != b"moof":
             continue
-        if not fragment.trimmable:
-            untrimmable += 1
+        mdat = top[i + 1][1:] if i + 1 < len(top) and top[i + 1][0] == b"mdat" else None
+        following = read_samples(data, (start, end), mdat, defaults, iv_size)
+        if following is None:
             continue
-        kept, at = 0, fragment.decode_time
-        for duration in fragment.durations:
-            if at + duration / 2 >= join:
-                break
-            kept, at = kept + 1, at + duration
-        if kept < len(fragment.durations):
-            keep[i] = kept
+        if previous:
+            moof_i, fragment = previous
+            join = following.decode_time
+            if join in joins and fragment.decode_time + sum(fragment.durations) > join:
+                if not fragment.trimmable:
+                    untrimmable += 1
+                elif (kept := kept_samples(fragment, join)) < len(fragment.durations):
+                    keep[moof_i] = (kept, fragment)
+        previous = (i, following)
     if untrimmable:
         log.debug(f"Left {untrimmable} overlapping audio fragments it cannot rewrite: {temp.stem}")
     if not keep:
         return 0
 
-    by_index = dict(fragments)
     with open(temp, "wb") as out:
         for i, (kind, start, end) in enumerate(top):
             if i - 1 in keep and kind == b"mdat":
@@ -288,8 +298,9 @@ def write_trimmed(data: bytes, temp: Path, joins: Collection[int]) -> int:
             if kind == b"sidx":
                 out.write(data[start : start + 4] + b"free" + data[start + 8 : end])
             elif i in keep:
-                if keep[i]:
-                    out.write(rebuild_fragment(data, (start, end), top[i + 1][1:], by_index[i], keep[i]))
+                kept, fragment = keep[i]
+                if kept:
+                    out.write(rebuild_fragment(data, (start, end), top[i + 1][1:], fragment, kept))
             else:
                 out.write(data[start:end])
-    return sum(len(by_index[i].durations) - kept for i, kept in keep.items())
+    return sum(len(fragment.durations) - kept for kept, fragment in keep.values())

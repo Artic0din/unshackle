@@ -242,6 +242,7 @@ def processing_slot(kind: str, limit: int | None) -> Iterator[None]:
                 slot = claim_slot(slots, kind, limit)
                 if slot and waiter is not None:
                     waiter.release()
+                    drop_lock_file(Path(waiter.lock_file))
                     waiter = None
             if slot:
                 try:
@@ -255,23 +256,32 @@ def processing_slot(kind: str, limit: int | None) -> Iterator[None]:
             waiter.release()
 
 
+def drop_lock_file(path: Path) -> None:
+    """Delete a released waiter's lock file. Only under the claim lock, the one place a waiter registers."""
+    with contextlib.suppress(OSError):  # filelock on Windows unlinks on release, or refuses while it is open elsewhere
+        path.unlink()
+
+
 def claim_slot(slots: Path, kind: str, limit: int | None) -> FileLock | None:
     """Lock a free ``<kind>-<limit>-<i>.lock`` slot, or None while the holders fill the strictest active or pending limit."""
     held_limits: list[float] = []
     pending_limits: list[float] = []
     for path in slots.glob(f"{kind}-*-*.lock"):
         parts = path.stem.split("-")
+        waiting = len(parts) >= 4 and parts[1] == "want"
         probe = FileLock(path)
         try:
             probe.acquire(timeout=0)
         except Timeout:
-            if len(parts) >= 4 and parts[1] == "want":
+            if waiting:
                 pending_limits.append(int(parts[2]))
             else:
                 held = parts[-2]
                 held_limits.append(math.inf if held == UNLIMITED else int(held))
         else:
             probe.release()
+            if waiting:  # its claimant got a slot, gave up or was killed
+                drop_lock_file(path)
     effective = min([math.inf if limit is None else limit, *held_limits, *pending_limits])
     if len(held_limits) >= effective:
         return None
