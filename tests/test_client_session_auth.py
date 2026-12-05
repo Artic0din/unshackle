@@ -1,4 +1,7 @@
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from urllib.parse import quote, unquote, urlsplit
 
 import pytest
 import requests
@@ -1136,3 +1139,86 @@ def test_login_restores_missing_dotted_ipv6_cookie(tmp_path, monkeypatch):
         ("::1", "/", "sid", "host"),
         (".::1", "/", "sid", "dot"),
     }
+
+
+class SetCookieHandler(BaseHTTPRequestHandler):
+    """Answers each GET with the Set-Cookie header that its query string spells."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.send_header("Set-Cookie", unquote(urlsplit(self.path).query))
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def cookie_server():
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), SetCookieHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}/"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.fixture
+def local_cookie_file(monkeypatch, tmp_path):
+    from unshackle.core.config import config
+
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    return tmp_path / "EXAMPLE.txt"
+
+
+def server_sign_in(backend, server, loads_file, *set_cookies):
+    """A server-side sign-in, saved as run_auth saves it, whose server answers with each of *set_cookies* in turn."""
+    from unshackle.core import login
+    from unshackle.core.service import Service
+    from unshackle.core.session import RnetSession
+
+    session = RnetSession() if backend == "rnet" else Service.get_session()
+    initial = login.get_cookie_jar("EXAMPLE", None)
+    baseline = login.snapshot_login_cookies(initial)
+    if loads_file:
+        session.cookies.update(initial)
+    for set_cookie in set_cookies:
+        session.get(f"{server}?{quote(set_cookie)}")
+    login.save_login_cookies("EXAMPLE", None, session.cookies, baseline)
+
+
+def saved_cookies():
+    from unshackle.core import login
+
+    return {(c.domain, c.name, c.value) for c in login.get_cookie_jar("EXAMPLE", None) or ()}
+
+
+@pytest.mark.parametrize("loads_file", [True, False])
+@pytest.mark.parametrize("expiry", ["Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_a_sign_in_drops_a_cookie_its_server_expired(local_cookie_file, cookie_server, backend, expiry, loads_file):
+    """A cookie the server expired leaves the file, also for a service that never loads the file."""
+    local_cookie_file.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\ta\t1\n")
+    server_sign_in(backend, cookie_server, loads_file, f"a=; {expiry}; Path=/")
+    assert saved_cookies() == set()
+    # a file with no cookies left fails to load, so it goes
+    assert not local_cookie_file.exists()
+
+
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_a_sign_in_keeps_the_cookies_its_server_did_not_expire(local_cookie_file, cookie_server, backend):
+    """Only a cookie the server left expired leaves the file: one it set again, or never touched, stays."""
+    local_cookie_file.write_text("".join(f"127.0.0.1\tFALSE\t/\tFALSE\t0\t{name}\t1\n" for name in ("a", "b", "keep")))
+    server_sign_in(backend, cookie_server, True, "a=; Max-Age=0; Path=/", "b=; Max-Age=0; Path=/", "b=1; Path=/")
+    assert saved_cookies() == {("127.0.0.1", "b", "1"), ("127.0.0.1", "keep", "1")}
+
+
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_a_sign_in_ignores_an_expiry_for_a_domain_its_server_may_not_set(local_cookie_file, cookie_server, backend):
+    local_cookie_file.write_text(".other.test\tTRUE\t/\tFALSE\t0\ta\t1\n")
+    server_sign_in(backend, cookie_server, False, "a=; Max-Age=0; Domain=other.test; Path=/")
+    assert saved_cookies() == {(".other.test", "a", "1")}

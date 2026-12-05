@@ -504,6 +504,11 @@ cache when the session ends, and saves the login's cookies to the profile's cook
 cookies the login changed, so two logins of one service that overlap each keep the other's refresh, and it replaces the
 file atomically under a per-service lock. An `RnetSession` saves the cookies it loaded from a jar, the ones set by name
 on a real domain, and the ones a server set over the wire that its HTTP client took.
+A row leaves the file only when a server expired its cookie during the login (`Max-Age` of zero or less, or a past
+`Expires`, for a domain the response host may set) and the login does not hold the cookie again. A row the login merely
+lacks stays, because some services never load the cookie file. The login sees those expiries on an `RnetSession` and on
+the `requests` session that the base `get_session()` makes; a `requests.Session` a service builds itself removes no row.
+A file left with no rows is deleted, because an empty cookie file fails to load.
 On a `--remote-only` server an `auth_only` login is the client's, like any other.
 
 `POST /api/session/create` also accepts `session_id` (the ID of the remote session,

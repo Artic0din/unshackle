@@ -152,16 +152,21 @@ def save_login_cookies(
 
     A cookie is written when the sign-in changed it from ``baseline`` (see :func:`snapshot_login_cookies`), or when
     the file lacks it and holds no other row for its host, so overlapping sign-ins each keep the other's refresh.
-    A written cookie replaces the rows for its host that the sign-in no longer holds. The file is replaced
-    atomically under a per-service lock, so a failed write leaves the old file.
+    A written cookie replaces the rows for its host that the sign-in no longer holds. A row goes when a server
+    expired its cookie during the sign-in (``server_expired`` on the cookie jar) and the sign-in does not hold it
+    again; a row the sign-in merely lacks stays, because some services never load the file. A file left with no
+    rows goes, because an empty one fails to load. The file is replaced atomically under a per-service lock, so a
+    failed write leaves the old file.
     """
-    if cookies is None or not (held := login_jar(cookies)):
+    held = [] if cookies is None else login_jar(cookies)
+    kept_keys = {cookie_key(c) for c in held}
+    expired = set(getattr(cookies, "server_expired", ())) - kept_keys
+    if not held and not expired:
         return
     baseline = baseline or {}
     with COOKIE_SAVE_LOCKS.setdefault(service, threading.Lock()):
         cookie_file = get_cookie_path(service, profile)
         target = load_cookie_file(cookie_file) if cookie_file else None
-        kept_keys = {cookie_key(c) for c in held}
         target_keys = {cookie_key(c) for c in target or ()}
         target_by_slot: dict[CookieKey, list[Cookie]] = {}
         for existing in target or ():
@@ -175,13 +180,16 @@ def save_login_cookies(
                 and all(cookie_key(existing) in kept_keys for existing in target_by_slot.get(cookie_slot(c), ()))
             )
         ]
-        if not updates:
+        dropped = [c for c in target or () if cookie_key(c) in expired]
+        if not updates and not dropped:
             return
         if cookie_file is None:
             cookie_file = config.directories.cookies / service / f"{profile or 'default'}.txt"
             cookie_file.parent.mkdir(parents=True, exist_ok=True)
         if target is None:
             target = MozillaCookieJar(cookie_file)
+        for cookie in dropped:
+            target.clear(cookie.domain, cookie.path, cookie.name)
         for slot in {cookie_slot(c) for c in updates}:
             for existing in target_by_slot.get(slot, ()):
                 if cookie_key(existing) not in kept_keys:
@@ -189,6 +197,9 @@ def save_login_cookies(
                         target.clear(existing.domain, existing.path, existing.name)
         for cookie in updates:
             target.set_cookie(cookie)
+        if not len(target):
+            cookie_file.unlink(missing_ok=True)
+            return
         with tempfile.NamedTemporaryFile(
             dir=cookie_file.parent, prefix=f".{cookie_file.name}.", suffix=".tmp", delete=False
         ) as tmp:

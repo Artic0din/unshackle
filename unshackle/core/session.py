@@ -10,6 +10,7 @@ import mimetypes
 import random
 import re
 import sys
+import threading
 import time
 from collections.abc import Iterator, MutableMapping
 from copy import copy
@@ -23,7 +24,7 @@ from urllib.parse import ParseResult, urlencode, urlparse, urlsplit, urlunparse
 import rnet
 from requests import HTTPError, PreparedRequest, Request, RequestException, Response, Session
 from requests.adapters import BaseAdapter, HTTPAdapter
-from requests.cookies import create_cookie
+from requests.cookies import RequestsCookieJar, create_cookie
 from requests.structures import CaseInsensitiveDict
 
 from unshackle.core.config import config
@@ -332,6 +333,34 @@ class RnetSessionHeaders(CaseInsensitiveDict):
         self.rebuild()
 
 
+class ServerExpiryJar(RequestsCookieJar):
+    """A requests cookie jar that also keeps, in :attr:`server_expired`, the key of each cookie a response expired.
+
+    It keeps only a cookie the response host may set. A server-side sign-in drops those rows from the profile's
+    cookie file, see ``login.save_login_cookies``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.server_expired: set[tuple[str, str, str]] = set()
+        self._reading: dict[int, str] = {}  # thread id: the effective host of the response that thread reads
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        thread = threading.get_ident()
+        self._reading[thread] = http.cookiejar.eff_request_host(request)[1]  # type: ignore[attr-defined]
+        try:
+            super().extract_cookies(response, request)
+        finally:
+            self._reading.pop(thread, None)
+
+    def clear(self, domain: str | None = None, path: str | None = None, name: str | None = None) -> None:
+        # while it reads a response, the stdlib clears a cookie only because that response expired it
+        host = self._reading.get(threading.get_ident())
+        if host and domain and path is not None and name is not None and f".{host}".endswith(domain):
+            self.server_expired.add((domain, path, name))
+        super().clear(domain, path, name)
+
+
 class RnetCookieAdapter(MutableMapping):
     """Cookie adapter that bridges requests-style cookie access to rnet.
 
@@ -347,6 +376,8 @@ class RnetCookieAdapter(MutableMapping):
         self._from_jar: set[tuple[str, str, str]] = set()
         # each cookie the server set and the client took, by its exact (domain, path, name): for a sign-in save only
         self._server_set: dict[tuple[str, str, str], Cookie] = {}
+        # each (domain, path, name) a server expired, for a sign-in save to drop from the cookie file
+        self.server_expired: set[tuple[str, str, str]] = set()
 
     @staticmethod
     def client_url(cookie: Cookie) -> str:
@@ -465,12 +496,15 @@ class RnetCookieAdapter(MutableMapping):
     def keep_server_cookie(self, url: ParseResult, server_cookie: Any, path: str, expired: bool) -> None:
         """Keep *server_cookie* in its exact slot, the response host or its Domain, once the client holds it.
 
-        An expired one leaves its slot. The client's check refuses a Domain the response host may not set.
+        An expired one leaves its slot and joins :attr:`server_expired` when the response host may set it. The
+        client's check refuses a Domain the response host may not set.
         """
         domain = (server_cookie.domain or "").lstrip(".").lower()
         slot = (f".{domain}" if domain else url.hostname or "", path, server_cookie.name)
         if expired:
             self._server_set.pop(slot, None)
+            if slot[0] and f".{url.hostname}".endswith(slot[0]):
+                self.server_expired.add(slot)
             return
         try:
             held = self._client.get_cookies(f"{url.scheme}://{url.netloc}{path}") if self._client else None

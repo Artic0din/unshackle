@@ -34,6 +34,7 @@ from unshackle.core.session import (
     POOL_MAX_SIZE,
     RETRY_METHODS,
     STATUS_FORCELIST,
+    ServerExpiryJar,
     TimeoutHTTPAdapter,
     network_timeout,
     record_requests,
@@ -68,6 +69,10 @@ class TimeoutSession(requests.Session):
     so there is no unbounded read, as with RnetSession where the client-level
     timeouts always apply. Pass a large timeout instead.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cookies = ServerExpiryJar()
 
     def request(self, *args: Any, **kwargs: Any) -> requests.Response:
         kwargs.setdefault("timeout", network_timeout())
