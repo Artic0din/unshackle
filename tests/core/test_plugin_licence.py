@@ -66,13 +66,15 @@ def test_a_vault_key_stands_in_for_the_licence_and_loads_no_device(example_plugi
     assert drm.content_keys == {KID: KEY} and loads == []
 
 
-def test_a_vault_miss_licenses_with_the_plugin_device_and_stores_the_key(example_plugins: None, device: Any) -> None:
+def test_a_vault_miss_licenses_with_the_plugin_device_and_holds_the_key_for_the_decode_check(
+    example_plugins: None, device: Any
+) -> None:
     loads: list = []
     vault = MemoryVault()
     drm = run_licence(plugin_track(), vault, device, loads)
 
     assert drm.content_keys == {KID: KEY} and loads == [("example", None)]
-    assert vault.asked == [KID] and vault.added == {KID: KEY}
+    assert vault.asked == [KID] and vault.added == {}
 
 
 def test_vaults_only_stops_a_miss_before_the_device(example_plugins: None, device: Any) -> None:

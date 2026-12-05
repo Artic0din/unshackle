@@ -167,7 +167,7 @@ def test_the_batch_licence_keys_the_client_copy_and_the_client_plugin_decrypts(
 
     assert download(track, tmp_path, keys.licence_for(track, title, key_table())) == b"".join(PLAIN)
     assert [post.get("track_ids") for post in posts] == [["vid"]]
-    assert vault.added == {KID: KEY}
+    assert vault.added == {}
     assert server.served_keys == {KID.hex: (KEY, "cdm")}
     assert FINISHED == [tmp_path / "video.ts"]
 

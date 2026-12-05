@@ -82,23 +82,25 @@ def test_embedded_audio_options_are_left_out_when_the_file_has_no_audio(tmp_path
 
 
 @pytest.mark.parametrize("own", [True, False])
-def test_a_video_with_own_stream_only_muxes_without_its_audio(tmp_path, mux_args, own):
+def test_a_video_with_own_stream_only_muxes_without_its_audio_and_subtitles(tmp_path, mux_args, own):
     args = mux_args(
         Tracks(downloaded(make_video("v1", audio_language="ko", own_stream_only=own), tmp_path)),
         {"video": 0, "audio": 1},
     )
     assert ("--no-audio" in args) == own
+    assert ("--no-subtitles" in args) == own
     assert ("--track-name" in args) != own
 
 
 @pytest.mark.parametrize("own", [True, False])
-def test_an_audio_track_with_own_stream_only_muxes_without_its_video(tmp_path, mux_args, own):
+def test_an_audio_track_with_own_stream_only_muxes_without_its_video_and_subtitles(tmp_path, mux_args, own):
     audio = Audio(url="https://example.test/a.m3u8", language="th", codec=Audio.Codec.AAC)
     audio.data["own_stream_only"] = own
     audio.path = tmp_path / "a.ts"
     audio.path.write_bytes(b"\x00" * 16)
     args = mux_args(Tracks(audio), {"video": 0, "audio": 1})
     assert ("--no-video" in args) == own
+    assert ("--no-subtitles" in args) == own
     assert args[args.index("--language") + 1] == ("1:th" if own else "0:th")
 
 
