@@ -7,12 +7,12 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-from appdirs import user_data_dir
+from unshackle.core.utils.user_paths import USER_DATA_DIR
 
 __shaka_platform = {"win32": "win", "darwin": "osx"}.get(sys.platform, sys.platform)
 
 package_binaries_dir = Path(__file__).resolve().parent.parent / "binaries"
-user_binaries_dir = Path(user_data_dir("unshackle", False)) / "binaries"
+user_binaries_dir = USER_DATA_DIR / "binaries"
 
 
 def find(*names: str, search_dirs: list[Path] | None = None) -> Path | None:

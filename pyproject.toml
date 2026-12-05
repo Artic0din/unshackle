@@ -26,7 +26,7 @@ classifiers = [
     "Topic :: Security :: Cryptography",
 ]
 dependencies = [
-    "appdirs>=1.4.4,<2",
+    "platformdirs>=4.4,<5",
     "Brotli>=1.1.0,<2",
     "click>=8.2,<9",
     "construct>=2.8.8,<3",
