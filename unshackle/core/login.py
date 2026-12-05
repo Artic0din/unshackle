@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import html
 import os
+import shutil
 import tempfile
-import threading
 from collections.abc import Iterable
 from contextlib import suppress
 from http.cookiejar import Cookie, CookieJar, MozillaCookieJar
 from io import StringIO
 from pathlib import Path
 from typing import Any
+
+from filelock import FileLock
 
 from unshackle.core.config import config
 from unshackle.core.credential import Credential
@@ -92,20 +94,40 @@ def parse_cookie_text(text: str, source: str) -> MozillaCookieJar:
     return cookie_jar
 
 
+def cookie_file_lock(path: Path) -> FileLock:
+    """The lock file beside a cookie file that every read-merge-write of it holds, across threads and processes."""
+    return FileLock(path.with_name(f".{path.name}.lock"))
+
+
+def write_cookie_file(cookie_jar: MozillaCookieJar, path: Path) -> None:
+    """Replace ``path`` with the jar through a temp file beside it: a reader never sees half a file, and a failed
+    write leaves the old one. A symlinked file is replaced at its target and keeps its mode, as an in-place save did.
+    """
+    path = path.resolve()
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        if path.exists():
+            shutil.copymode(path, tmp_path)
+        cookie_jar.save(filename=str(tmp_path), ignore_discard=True, ignore_expires=True)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def save_cookies(path: Path, cookies: CookieJar) -> None:
     if hasattr(cookies, "jar"):
         cookies = cookies.jar
 
-    cookie_jar = load_cookie_file(path) if path.exists() else MozillaCookieJar(path)
-    for cookie in cookies:
-        if not cookie.name or not cookie.domain:
-            continue
-        cookie_jar.set_cookie(cookie)
-    cookie_jar.save(ignore_discard=True, ignore_expires=True)
+    with cookie_file_lock(path):
+        cookie_jar = load_cookie_file(path) if path.exists() else MozillaCookieJar(path)
+        for cookie in cookies:
+            if not cookie.name or not cookie.domain:
+                continue
+            cookie_jar.set_cookie(cookie)
+        write_cookie_file(cookie_jar, path)
 
-
-COOKIE_SAVE_LOCKS: dict[str, threading.Lock] = {}
-"""One lock per service, so overlapping sign-ins of one service merge into its cookie file in turn."""
 
 CookieKey = tuple[str, str, str]
 
@@ -155,8 +177,8 @@ def save_login_cookies(
     A written cookie replaces the rows for its host that the sign-in no longer holds. A row goes when a server
     expired its cookie during the sign-in (``server_expired`` on the cookie jar) and the sign-in does not hold it
     again; a row the sign-in merely lacks stays, because some services never load the file. A file left with no
-    rows goes, because an empty one fails to load. The file is replaced atomically under a per-service lock, so a
-    failed write leaves the old file.
+    rows goes, because an empty one fails to load. The file is replaced atomically under :func:`cookie_file_lock`,
+    which :func:`save_cookies` also holds, so a failed write leaves the old file.
     """
     held = [] if cookies is None else login_jar(cookies)
     kept_keys = {cookie_key(c) for c in held}
@@ -164,9 +186,11 @@ def save_login_cookies(
     if not held and not expired:
         return
     baseline = baseline or {}
-    with COOKIE_SAVE_LOCKS.setdefault(service, threading.Lock()):
-        cookie_file = get_cookie_path(service, profile)
-        target = load_cookie_file(cookie_file) if cookie_file else None
+    cookie_file = (
+        get_cookie_path(service, profile) or config.directories.cookies / service / f"{profile or 'default'}.txt"
+    )
+    with cookie_file_lock(cookie_file):
+        target = load_cookie_file(cookie_file) if cookie_file.exists() else None
         target_keys = {cookie_key(c) for c in target or ()}
         target_by_slot: dict[CookieKey, list[Cookie]] = {}
         for existing in target or ():
@@ -183,9 +207,6 @@ def save_login_cookies(
         dropped = [c for c in target or () if cookie_key(c) in expired]
         if not updates and not dropped:
             return
-        if cookie_file is None:
-            cookie_file = config.directories.cookies / service / f"{profile or 'default'}.txt"
-            cookie_file.parent.mkdir(parents=True, exist_ok=True)
         if target is None:
             target = MozillaCookieJar(cookie_file)
         for cookie in dropped:
@@ -200,16 +221,7 @@ def save_login_cookies(
         if not len(target):
             cookie_file.unlink(missing_ok=True)
             return
-        with tempfile.NamedTemporaryFile(
-            dir=cookie_file.parent, prefix=f".{cookie_file.name}.", suffix=".tmp", delete=False
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-        try:
-            target.save(filename=str(tmp_path), ignore_discard=True, ignore_expires=True)
-            os.replace(tmp_path, cookie_file)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        write_cookie_file(target, cookie_file)
 
 
 def get_credentials(service: str, profile: str | None) -> Credential | None:

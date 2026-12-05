@@ -837,6 +837,8 @@ def test_overlapping_cookie_saves(monkeypatch, tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event, Lock
 
+    from filelock import Timeout
+
     from unshackle.core import login
     from unshackle.core.api import handlers
 
@@ -847,18 +849,23 @@ def test_overlapping_cookie_saves(monkeypatch, tmp_path):
     reading, contender, release = Event(), Event(), Event()
     active = peak = 0
     counting = Lock()
-    lock = Lock()
+    file_lock = login.cookie_file_lock
 
     class ObservedLock:
+        def __init__(self, path):
+            self.lock = file_lock(path)
+
         def __enter__(self):
-            if not lock.acquire(blocking=False):
+            try:
+                self.lock.acquire(timeout=0)
+            except Timeout:
                 contender.set()
-                assert lock.acquire(timeout=5)
+                self.lock.acquire(timeout=5)
 
         def __exit__(self, *args):
-            lock.release()
+            self.lock.release()
 
-    monkeypatch.setitem(login.COOKIE_SAVE_LOCKS, "EXAMPLE", ObservedLock())
+    monkeypatch.setattr(login, "cookie_file_lock", ObservedLock)
 
     def load(path):
         nonlocal active, peak
@@ -943,7 +950,7 @@ def test_failed_cookie_save_preserves_original(monkeypatch, tmp_path):
     with pytest.raises(OSError, match="write failed"):
         login.save_login_cookies("EXAMPLE", None, session.cookies)
     assert path.read_bytes() == original
-    assert list(tmp_path.iterdir()) == [path]
+    assert [p for p in tmp_path.iterdir() if p.suffix != ".lock"] == [path]
 
 
 @pytest.fixture

@@ -268,7 +268,8 @@ login signs in the server's own profile: its credentials, cookies and service ca
 cache when the session ends, and saves the login's cookies to the profile's cookie file before it reports
 `authenticated`. With no cookie file it makes `<cookies>/<service>/<profile or default>.txt`. It writes only the
 cookies the login changed, so two logins of one service that overlap each keep the other's refresh, and it replaces the
-file atomically under a per-service lock. An `RnetSession` saves the cookies it loaded from a jar, the ones set by name
+file atomically under a lock file beside it, which `dl` and `search` also take when they save cookies to that file, from
+any process. An `RnetSession` saves the cookies it loaded from a jar, the ones set by name
 on a real domain, and the ones a server set over the wire that its HTTP client took.
 
 A row leaves the file only when a server expired its cookie during the login (`Max-Age` of zero or less, or a past

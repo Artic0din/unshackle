@@ -1,13 +1,25 @@
-"""Cookie files load the way every caller expects: spaces or tabs, and the user's file never rewritten."""
+"""Cookie files load the way every caller expects: spaces or tabs, and the user's file never rewritten.
 
-from http.cookiejar import CookieJar
+Saves to one cookie file, from any thread or process, merge in turn and replace the file whole.
+"""
+
+import multiprocessing
+import stat
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
+from http.cookiejar import Cookie, CookieJar, MozillaCookieJar
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
 
 import pytest
+from requests.cookies import create_cookie
 
 from unshackle.core import login
+from unshackle.core.config import config
 
 HEADER = "# Netscape HTTP Cookie File\n"
+SAVES_PER_PROCESS = 100
 
 
 def _names(jar) -> dict:
@@ -143,3 +155,106 @@ def test_round_trip_keeps_httponly_and_blank_expiry(tmp_path: Path) -> None:
 
     assert _names(login.load_cookie_file(file)) == {"sid": "abc123"}
     assert "#HttpOnly_" in file.read_text("utf8")
+
+
+def _row(name: str, value: str) -> str:
+    return f".example.com\tTRUE\t/\tFALSE\t0\t{name}\t{value}\n"
+
+
+def _jar(**values: str) -> CookieJar:
+    jar = CookieJar()
+    for name, value in values.items():
+        cookie: Cookie = create_cookie(name, value, domain=".example.com")
+        jar.set_cookie(cookie)
+    return jar
+
+
+def test_a_sign_in_saved_while_dl_merges_keeps_its_cookie(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("a", "1"), "utf8")
+    merging, release = threading.Event(), threading.Event()
+    original_load = login.load_cookie_file
+
+    def load_then_hold(path: Path) -> MozillaCookieJar:
+        jar = original_load(path)
+        if not merging.is_set():
+            merging.set()
+            assert release.wait(5)
+        return jar
+
+    monkeypatch.setattr(login, "load_cookie_file", load_then_hold)
+    with ThreadPoolExecutor(2) as pool:
+        dl = pool.submit(login.save_cookies, file, _jar(a="2"))
+        assert merging.wait(5)
+        sign_in = pool.submit(login.save_login_cookies, "EXAMPLE", None, _jar(session="NEW"))
+        wait([sign_in], timeout=0.5)  # time for a sign-in that does not wait its turn to finish mid-merge
+        release.set()
+        dl.result(timeout=5)
+        sign_in.result(timeout=5)
+
+    assert _names(original_load(file)) == {"a": "2", "session": "NEW"}
+
+
+def test_a_failed_save_cookies_leaves_the_old_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    file = tmp_path / "cookies.txt"
+    original = HEADER + _row("sid", "old")
+    file.write_text(original, "utf8")
+
+    def fail(self: MozillaCookieJar, filename: str | None = None, **kwargs: bool) -> None:
+        Path(filename or self.filename).write_text("partial", "utf8")
+        raise OSError("write failed")
+
+    monkeypatch.setattr(MozillaCookieJar, "save", fail)
+    with pytest.raises(OSError, match="write failed"):
+        login.save_cookies(file, _jar(sid="new"))
+
+    assert [p.read_text("utf8") for p in tmp_path.iterdir() if p.suffix != ".lock"] == [original]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+def test_save_cookies_writes_through_a_symlink_and_keeps_the_mode(tmp_path: Path) -> None:
+    target = tmp_path / "synced.txt"
+    target.write_text(HEADER + _row("a", "1"), "utf8")
+    target.chmod(0o644)
+    link = tmp_path / "EXAMPLE.txt"
+    link.symlink_to(target)
+
+    login.save_cookies(link, _jar(b="2"))
+
+    assert link.is_symlink()
+    assert _names(login.load_cookie_file(target)) == {"a": "1", "b": "2"}
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def _save_new_cookies(path: str, prefix: str, start: Barrier) -> None:
+    """In a child process, save SAVES_PER_PROCESS new cookies to ``path`` one by one, as dl or a sign-in does."""
+    cookie_file = Path(path)
+    config.directories.cookies = cookie_file.parent
+    start.wait(30)
+    for i in range(SAVES_PER_PROCESS):
+        jar = _jar(**{f"{prefix}{i}": "v"})
+        if prefix == "dl":
+            login.save_cookies(cookie_file, jar)
+        else:
+            login.save_login_cookies("EXAMPLE", None, jar)
+
+
+def test_two_processes_saving_one_cookie_file_keep_every_cookie(tmp_path: Path) -> None:
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("seed", "v"), "utf8")
+    spawn = multiprocessing.get_context("spawn")
+    start = spawn.Barrier(2)
+    writers = [spawn.Process(target=_save_new_cookies, args=(str(file), prefix, start)) for prefix in ("dl", "signin")]
+    try:
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(60)
+    finally:
+        for writer in writers:
+            writer.kill()
+
+    assert [writer.exitcode for writer in writers] == [0, 0]
+    expected = {"seed"} | {f"{prefix}{i}" for prefix in ("dl", "signin") for i in range(SAVES_PER_PROCESS)}
+    assert {cookie.name for cookie in login.load_cookie_file(file)} == expected
