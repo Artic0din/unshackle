@@ -13,7 +13,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from unshackle.core.service import DEFAULT_TIMEOUT, TimeoutHTTPAdapter, grow_session_pool
+from unshackle.core.service import TimeoutHTTPAdapter, grow_session_pool
+from unshackle.core.session import network_timeout
 from unshackle.core.utils.sslciphers import SSLCiphers
 
 pytestmark = pytest.mark.unit
@@ -163,7 +164,7 @@ def test_copied_adapter_keeps_the_default_timeout() -> None:
     """default_timeout must survive copy(), which no_retry_session runs per segment.
 
     copy() runs HTTPAdapter.__getstate__/__setstate__, which carry only the names in
-    __attrs__. Without default_timeout there, the copy quietly falls back to DEFAULT_TIMEOUT
+    __attrs__. Without default_timeout there, the copy quietly falls back to network_timeout()
     on the segment path and drops the service timeout.
 
     The last two lines pin the getattr fallback in send(). A subclass that redefines
@@ -174,7 +175,7 @@ def test_copied_adapter_keeps_the_default_timeout() -> None:
     assert sent_timeout(twin) == (3, 300)
 
     del twin.default_timeout
-    assert sent_timeout(twin) == DEFAULT_TIMEOUT
+    assert sent_timeout(twin) == network_timeout()
 
 
 def test_growing_does_not_revert_a_custom_default_timeout() -> None:
