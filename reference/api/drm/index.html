@@ -2723,6 +2723,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#unshackle.core.drm.track_needs_decode_check" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;track_needs_decode_check
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#unshackle.core.drm.held_key" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3507,6 +3518,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;needs_decode_check
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#unshackle.core.drm.track_needs_decode_check" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-function"></code>&nbsp;track_needs_decode_check
       
     </span>
   </a>
@@ -5328,6 +5350,27 @@ the challenge and the session ID.</p>
     <div class="doc doc-contents ">
 
         <p>True for a bridged DRM or a device-licensed plugin DRM: no vault gets its licence keys until a decode check passes.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h2 id="unshackle.core.drm.track_needs_decode_check" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-function"></code>            <span class="doc doc-object-name doc-function-name">track_needs_decode_check</span>
+
+
+<a href="#unshackle.core.drm.track_needs_decode_check" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">track_needs_decode_check</span><span class="p">(</span><span class="n">track</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>True for a track with a <code>needs_decode_check</code> DRM: the server caches none of its licence keys.</p>
+<p>Only the client's decode check proves them.</p>
 
 
     </div>

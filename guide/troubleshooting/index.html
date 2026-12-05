@@ -2845,7 +2845,7 @@
 <div class="admonition example">
 <p class="admonition-title">A FairPlay-only track stops after its licence</p>
 <p><strong>Symptom:</strong> the download of a FairPlay-only track stops with <code>No content key for KID &lt;kid&gt; of track &lt;id&gt;</code>, <code>No Content Key for KID &lt;kid&gt; was returned by the server CDM</code>, or <code>The licence content key of KID &lt;kid&gt; does not decrypt track &lt;id&gt;</code>, and unshackle keeps no output file.</p>
-<p><strong>Inspect:</strong> the licence server gave no content key for a key ID of the init segments, or gave a PlayReady or Widevine content key that is not the FairPlay one. unshackle flags a content key that does not decode. The next licence of that key ID clears the flag, so each run licenses and checks the key again. Operate unshackle with <code>-d</code> and read the <code>Key check on</code> debug line for the result of each window. See <a href="../drm-and-cdm/">DRM &amp; CDM</a>.</p>
+<p><strong>Inspect:</strong> the licence server gave no content key for a key ID of the init segments, or gave a PlayReady or Widevine content key that is not the FairPlay one. unshackle flags a content key that does not decode. Each run licenses and checks the key again, and the flag clears only when that check passes. Operate unshackle with <code>-d</code> and read the <code>Key check on</code> debug line for the result of each window. See <a href="../drm-and-cdm/">DRM &amp; CDM</a>.</p>
 </div>
 <div class="admonition example">
 <p class="admonition-title">A plugin DRM track stops after its decryption</p>
