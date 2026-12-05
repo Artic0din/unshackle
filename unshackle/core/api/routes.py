@@ -2962,7 +2962,8 @@ async def session_channel(request: web.Request) -> web.StreamResponse:
       The client answers a prompt or a CDM call with {"type": "answer", "id": <id>, "response": <text>}.
       On attach the server first sends the log records after since, the drain state, the waiting prompts and
       CDM calls, then the login state. The remote session does not expire while the channel is open. When the
-      server removes the remote session, it closes the channel with code 4404.
+      server removes the remote session, it closes the channel with code 4404. A client more than 1000 log records
+      behind gets a close with code 1000, and reconnects with since for the records the log buffer still holds.
     parameters:
       - name: session_id
         in: path

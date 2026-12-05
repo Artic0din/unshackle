@@ -399,6 +399,9 @@ path only: the remote session channel, or the prompt route.
 The server closes the remote session channel with code `4404` when the remote session ends. The client then
 stops reconnecting, and its next request finds the remote session gone. The server sends a ping after
 20 seconds without data.
+A client that reads slower than the service logs gets at most 1000 queued log records.
+The server then closes the channel with code `1000`, and the client reconnects with `since`.
+It gets the records it missed that the session log buffer still holds, the last 500.
 
 The client uses the polling fallback (the prompt and logs routes, and a keep-alive request to the info
 route at a third of `expires_in`) in these cases:
