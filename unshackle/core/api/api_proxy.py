@@ -21,7 +21,7 @@ from unshackle.core.utils.redact import redact_text
 
 log = logging.getLogger("api")
 
-PROXY_URI = re.compile(r"^(https?://|socks)")
+PROXY_URI = re.compile(r"^(https?://|socks)", re.IGNORECASE)  # an HTTP client reads the scheme in any case
 Resolver = Callable[[str], Iterable[str]]
 
 

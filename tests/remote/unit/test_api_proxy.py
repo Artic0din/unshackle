@@ -277,12 +277,13 @@ class TestAdmit:
         """dl drops both proxies under no_proxy, so the server-account refusal does not read them either."""
         admit(grant, "EXAMPLE", {"no_proxy": True, key: "http://203.0.113.9:8080"}, answer("203.0.113.9"), lambda: True)
 
+    @pytest.mark.parametrize("uri", ["http://203.0.113.9:8080", "HTTP://203.0.113.9:8080"])
     @pytest.mark.parametrize("key", ["proxy", "proxy_download"])
     @pytest.mark.parametrize("grant", [PLAIN, SERVER_PROXY])
-    def test_a_server_account_service_refuses_a_proxy_uri(self, grant, key):
+    def test_a_server_account_service_refuses_a_proxy_uri(self, grant, key, uri):
         """A job gets the same server-account refusal as a session, whatever the key's server_proxy grant."""
         with pytest.raises(APIError) as exc_info:
-            admit(grant, "EXAMPLE", {key: "http://203.0.113.9:8080"}, answer("203.0.113.9"), lambda: True)
+            admit(grant, "EXAMPLE", {key: uri}, answer("203.0.113.9"), lambda: True)
         assert exc_info.value.error_code == APIErrorCode.FORBIDDEN
 
     def test_a_server_account_service_takes_a_country_code_with_server_proxy(self, no_providers):
