@@ -440,7 +440,9 @@ class Config:
             problems.append(f"Template '{label}' may contain filesystem-unsafe characters")
         if template_type is None and re.search(r"[{}\x00-\x1f\x7f]", text):
             problems.append("Filename template contains unmatched braces or control characters")
-        if not template_str.strip() or (template_type is None and not re.search(r"[^.\s-]", text)):
+        # optional fields can all render empty, which names the file "untitled"
+        required_text = re.sub(r"\{[^{}]+\?\}", "", template_str)
+        if not template_str.strip() or (template_type is None and not re.search(r"[^.\s-]", required_text)):
             problems.append(f"Template '{label}' is empty")
         return problems
 
