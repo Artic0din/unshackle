@@ -583,6 +583,7 @@ class DASH:
         check_later_encryption = False
         first_period_encrypted = False
         later_period_encrypted = False
+        encrypted_later_protections: list[Element] | None = None
         period_starts: dict[int, tuple[float, float, float]] = {}
         timed = True
 
@@ -635,12 +636,14 @@ class DASH:
                 track_kid = p_kid
                 segment_timescale = p_timescale
                 first_period_encrypted = init_is_encrypted(p_init)
-                # a clear first period with a PSSH: fetch later inits to prove they stay clear
-                check_later_encryption = bool(
-                    not track.drm and not first_period_encrypted and p_init and next(get_boxes(p_init, b"pssh"), None)
-                )
+                # a clear first period with no DRM: fetch later inits to prove they stay clear
+                check_later_encryption = not track.drm and not first_period_encrypted
             elif p_init:
                 later_period_encrypted |= init_is_encrypted(p_init)
+                if encrypted_later_protections is None and has_encrypted_entry(p_init):
+                    encrypted_later_protections = matched_rep.findall("ContentProtection") + matched_as.findall(
+                        "ContentProtection"
+                    )
 
             first_segment = len(segments)
             for seg in p_segments:
@@ -689,6 +692,8 @@ class DASH:
         unlicensable = not drm and not ctx.sample_decrypter
         if unlicensable and init_data and has_encrypted_entry(init_data):
             raise DASH.unsupported_systems(protections)
+        if unlicensable and encrypted_later_protections is not None:
+            raise DASH.unsupported_systems(encrypted_later_protections)
         license_drm(track, drm, ctx, track_kid, probe=lambda: track.get_key_id(url=segments[0][0], session=session))
 
         if DOWNLOAD_LICENCE_ONLY.is_set():
