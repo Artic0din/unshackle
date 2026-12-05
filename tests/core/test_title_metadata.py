@@ -259,6 +259,18 @@ def test_an_anilist_search_hit_keeps_its_anilist_id_for_the_tags(monkeypatch: py
     assert "Search -> The Show (ID 37854)" in captured.get()
 
 
+def test_a_tmdb_search_hit_leaves_the_anilist_id_to_the_season_of_each_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the series search has no season, so the AniList entry of season 1 that the map gives must not tag season 2
+    hit = MetadataResult(
+        title="The Show", external_ids=ExternalIds(tmdb_id=80, tmdb_kind="tv", anilist_id=800), source="tmdb"
+    )
+    Providers(monkeypatch, hit)
+    monkeypatch.setattr(providers, "result_matches", lambda result, title, year=None: result.title == title)
+    metadata = TitleMetadata()
+    metadata.search(episode(2, 1))
+    assert (metadata.tmdb_id, metadata.anilist_id) == (80, None)
+
+
 def test_a_listing_with_no_movie_match_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
     Providers(monkeypatch, None)
     with console.capture() as captured:
