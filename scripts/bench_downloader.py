@@ -40,13 +40,14 @@ import threading
 import time
 from pathlib import Path
 from shutil import rmtree
-from typing import Any, Optional
+from typing import Any
 
 import click
 import fault_server  # local sibling (scripts/): fault-injection server + payload verifier
 from rich.console import Console
 from rich.table import Table
 
+from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED
 from unshackle.core.downloaders.requests import requests as download_batch
 
@@ -57,6 +58,7 @@ dl_mod = importlib.import_module("unshackle.core.downloaders.requests")
 MIB = 1024 * 1024
 TAIL_FRACTION = 0.25  # last quarter of segments (by completion order)
 TAIL_SLOW_KIB = 256  # crawl rate forced onto --fault-tail-slow segments
+SLOW_CONN_KIB = 2048
 console = Console()
 
 
@@ -76,6 +78,7 @@ class SegmentServer(socketserver.ThreadingTCPServer):
         self.faults = faults
         self.total_segments = total_segments
         self.attempts: dict[int, int] = {}  # per-segment GET count, drives first-attempt faults
+        self.connections = 0
         self.lock = threading.Lock()
         self.stall_event = threading.Event()  # set at teardown to release stalled handlers
         super().__init__(("127.0.0.1", 0), SegmentHandler)
@@ -83,6 +86,7 @@ class SegmentServer(socketserver.ThreadingTCPServer):
     def reset(self) -> None:
         with self.lock:
             self.attempts.clear()
+            self.connections = 0
 
     def handle_error(self, request: Any, client_address: Any) -> None:  # silence expected fault noise
         pass
@@ -94,7 +98,14 @@ class SegmentHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_: Any) -> None:  # silence per-request logging
         pass
 
-    def _parse_range(self, total: int) -> Optional[tuple[int, int]]:
+    def setup(self) -> None:
+        super().setup()
+        server: SegmentServer = self.server  # type: ignore[assignment]
+        with server.lock:
+            server.connections += 1
+            self.slow_conn = server.connections <= server.faults["slow_conn"]
+
+    def _parse_range(self, total: int) -> tuple[int, int] | None:
         header = self.headers.get("Range")
         if not header or not header.startswith("bytes="):
             return None
@@ -137,6 +148,8 @@ class SegmentHandler(http.server.BaseHTTPRequestHandler):
         # first attempt only: models a bad CDN connection, so a hedge racer gets full speed
         if f["tail_slow_once"] and attempt == 1 and idx >= server.total_segments - f["tail_slow_once"]:
             rate = TAIL_SLOW_KIB
+        if self.slow_conn:
+            rate = SLOW_CONN_KIB
         self._serve(rate=rate)
 
     def _serve(self, rate: int = 0, stall: bool = False, reset: bool = False) -> None:
@@ -201,8 +214,8 @@ class SegmentHandler(http.server.BaseHTTPRequestHandler):
 
 
 def run_batch(
-    urls: list[str], out_dir: Path, workers: int, session: Optional[Any], adaptive: bool = False, procs: int = 1
-) -> tuple[float, list[float], Optional[BaseException]]:
+    urls: list[str], out_dir: Path, workers: int, session: Any | None, adaptive: bool = False, procs: int = 1
+) -> tuple[float, list[float], BaseException | None]:
     """Download one batch through the real code path.
 
     Returns (wall seconds, completion timestamps relative to start, error-or-None).
@@ -210,7 +223,7 @@ def run_batch(
     """
     DOWNLOAD_CANCELLED.clear()
     completions: list[float] = []
-    err: Optional[BaseException] = None
+    err: BaseException | None = None
     start = time.perf_counter()
     try:
         for event in download_batch(
@@ -245,7 +258,7 @@ def run_batch(
     return wall, completions, err, strays, locked, pool_threads
 
 
-def incomplete_segments(out_dir: Path, expected: int, expected_bytes: Optional[bytes]) -> list[int]:
+def incomplete_segments(out_dir: Path, expected: int, expected_bytes: bytes | None) -> list[int]:
     """Segment indexes that are missing, empty, or (synthetic mode) not byte-identical.
 
     Content compare (not just size) is required: on a mid-body interruption the downloader
@@ -318,9 +331,9 @@ def sweep(
     urls: list[str],
     workers: list[int],
     runs: int,
-    session: Optional[Any],
-    server: Optional[SegmentServer],
-    expected_bytes: Optional[bytes],
+    session: Any | None,
+    server: SegmentServer | None,
+    expected_bytes: bytes | None,
     adaptive: bool = False,
     procs: int = 1,
 ) -> list[Row]:
@@ -455,7 +468,7 @@ def print_fault_report(rows: list[FaultRow], runs: int, segments: int, profile: 
         )
 
 
-def _procs_notice(procs: int, n_urls: int, session: Optional[Any]) -> None:
+def _procs_notice(procs: int, n_urls: int, session: Any | None) -> None:
     """Warn loudly when --procs cannot engage, so a run is never mistaken for a multiprocess test."""
     if procs <= 1:
         return
@@ -477,7 +490,7 @@ def run_fault_mode(
     seg_size: int,
     worker_counts: list[int],
     runs: int,
-    session: Optional[Any],
+    session: Any | None,
     adaptive: bool,
     procs: int,
     seed: int,
@@ -588,6 +601,19 @@ def run_fault_mode(
     help=f"Last N segments throttled to {TAIL_SLOW_KIB} KiB/s on attempt 1 only; a hedge/retry runs full speed.",
 )
 @click.option(
+    "--fault-slow-conn",
+    default=0,
+    show_default=True,
+    help=f"First N accepted connections are throttled to {SLOW_CONN_KIB} KiB/s for their whole life.",
+)
+@click.option(
+    "--part-size-mib",
+    type=int,
+    default=0,
+    show_default=True,
+    help="Bench-only: override RANGE_PARALLEL_PART_SIZE (MiB); a very large value gives one part per worker.",
+)
+@click.option(
     "--fast-timeouts",
     is_flag=True,
     help="Bench-only: shrink READ_TIMEOUT/RETRY_WAIT/HEDGE_MIN_WAIT so fault runs finish fast.",
@@ -621,13 +647,15 @@ def main(
     fault_503: int,
     fault_tail_slow: int,
     fault_tail_slow_once: int,
+    fault_slow_conn: int,
+    part_size_mib: int,
     fast_timeouts: bool,
-    urls_file: Optional[str],
-    impersonate: Optional[str],
+    urls_file: str | None,
+    impersonate: str | None,
     adaptive: bool,
     procs: int,
     no_read1: bool,
-    fault_profile: Optional[str],
+    fault_profile: str | None,
     seed: int,
 ) -> None:
     """Benchmark downloader throughput vs worker count, with optional fault injection."""
@@ -638,20 +666,28 @@ def main(
         "http503": fault_503,
         "tail_slow": fault_tail_slow,
         "tail_slow_once": fault_tail_slow_once,
+        "slow_conn": fault_slow_conn,
     }
-    server: Optional[SegmentServer] = None
-    session: Optional[Any] = None
+    server: SegmentServer | None = None
+    session: Any | None = None
     saved: dict[str, Any] = {}
+    saved_network: dict | None = None
     total = segments
-    expected_bytes: Optional[bytes] = None  # synthetic reference buffer; None in real-URL mode
+    expected_bytes: bytes | None = None  # synthetic reference buffer; None in real-URL mode
 
     if fast_timeouts:  # bench-only: patched globals are read at call time inside download()
         fast = {"READ_TIMEOUT": 2, "RETRY_WAIT": 1, "HEDGE_MIN_WAIT": 1.0}
         saved = {k: getattr(dl_mod, k) for k in fast}
         for k, v in fast.items():
             setattr(dl_mod, k, v)
+        saved_network = config.network
+        config.network = {**config.network, "read_timeout": fast["READ_TIMEOUT"]}
         # --procs children are spawned fresh and would otherwise keep the real timeouts
         os.environ["UNSHACKLE_DL_TIMING_OVERRIDES"] = ",".join(f"{k}={v}" for k, v in fast.items())
+
+    if part_size_mib and hasattr(dl_mod, "RANGE_PARALLEL_PART_SIZE"):
+        saved["RANGE_PARALLEL_PART_SIZE"] = dl_mod.RANGE_PARALLEL_PART_SIZE
+        dl_mod.RANGE_PARALLEL_PART_SIZE = part_size_mib * MIB
 
     if no_read1:
         if hasattr(dl_mod, "RACER_READ1"):
@@ -716,6 +752,8 @@ def main(
             server.shutdown()
         for k, v in saved.items():
             setattr(dl_mod, k, v)
+        if saved_network is not None:
+            config.network = saved_network
         os.environ.pop("UNSHACKLE_DL_TIMING_OVERRIDES", None)
 
 

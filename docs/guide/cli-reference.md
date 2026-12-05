@@ -72,7 +72,7 @@ unshackle dl [OPTIONS] SERVICE [SERVICE ARGS...]
 | Flag | Default | Description |
 |---|---|---|
 | `-p`, `--profile` | - | Profile for credentials and cookies. |
-| `-q`, `--quality` | best | Resolution(s), comma-separated, e.g. `1080,720`. `-q 1080` also matches anamorphic tracks by 16:9 canvas. |
+| `-q`, `--quality` | best | Resolution(s), comma-separated, e.g. `1080,720`. `-q 1080` also matches anamorphic tracks by 16:9 canvas, and padded encodes by standard resolution. |
 | `-v`, `--vcodec` | any | Video codec(s). Accepts names or values: `AVC`/`H.264`/`H264`, `HEVC`/`H.265`/`H265`, `VVC`/`H.266`/`H266`, `VC1`/`VC-1`, `VP8`, `VP9`, `AV1`. |
 | `-a`, `--acodec` | any | Audio codec(s), comma-separated. Accepts `AAC`, `AC3`/`DD`, `EC3`/`DD+`/`eac3`/`ddp`, `AC4`/`AC-4`, `OPUS`, `OGG`/`VORB`/`vorbis`, `DTS`, `DTSX`/`DTS-X`, `ALAC`, `FLAC`, `MP3`. |
 | `-vb`, `--vbitrate` | highest | Exact video bitrate in kbps. |
@@ -83,19 +83,25 @@ unshackle dl [OPTIONS] SERVICE [SERVICE ARGS...]
 | `--generate-dv` | off | With `-r HYBRID`, make Dolby Vision from the HDR10+ metadata or the decoded video when a title has no Dolby Vision track. With `-r HDR10` or `-r HDR10P`, make it for that base and ignore a Dolby Vision track. See [Dolby Vision without a DV track](downloading.md#dolby-vision-without-a-dv-track). |
 | `-c`, `--channels` | - | Audio channels; matches sub-layouts (5.1 ≈ 6.0). |
 | `-naa`, `--noatmos` | off | Exclude Dolby Atmos audio tracks. |
+| `--range-priority` | `video.range_priority` | Ranges AUTO tries in order when no `-r` is set, e.g. `DV+HDR10+,DV,HDR10,SDR`. See [`video`](../reference/configuration/download.md#video). |
+| `--vcodec-priority` | `video.codec_priority` | Video codecs AUTO prefers in order when no `-v` is set, e.g. `HEVC,AVC,OTHER`. |
+| `--acodec-priority` | `audio.codec_priority` | Audio formats AUTO prefers in order, e.g. `ATMOS,EC3,AC3,AAC`. |
+| `--audio-quality-priority` | `audio.channel_priority` | Channel layouts AUTO prefers in order, e.g. `7.1,5.1,2.0`. Bitrate breaks ties. |
 | `--worst` | off | Pick the lowest-bitrate video at each requested resolution, or at the lowest resolution if none is set. |
 | `--best-available`, `--warn-only` | off | Warn and continue when a requested resolution, range, video language, or audio language is absent, instead of failing. With `--all-drm`, also when one DRM system does not license. |
 | `-rvb`, `--real-video-bitrate` | off | Probe real media size for true video bitrates, overriding the manifest. |
 | `-rab`, `--real-audio-bitrate` | off | Same for audio (slower). |
 
 !!! note "`HYBRID` range"
-    `-r HYBRID` fetches both HDR10/HDR10+ and Dolby Vision and merges them with `dovi_tool`. It requires the `dovi_tool` binary on your `PATH`.
+    `-r HYBRID` fetches both an HDR10/HDR10+/HDR Vivid base and Dolby Vision and merges them with `dovi_tool`. It requires the `dovi_tool` binary on your `PATH`.
 
 ### Language & subtitles
 
 | Flag | Default | Description |
 |---|---|---|
 | `-l`, `--lang` | `orig` | Language(s) for **both** video and audio. `orig` = the title's original language; e.g. `orig,en`. A `-` prefix excludes, e.g. `all,-es`. |
+| `--language` | `services.<TAG>.default_language` | Language the service uses, e.g. `en-GB`. Without `-l`, `-al` or `-sl` it also selects the tracks. |
+| `--country` | `services.<TAG>.default_country` | Country the service uses, a two-letter code such as `AU`. |
 | `-vl`, `--v-lang` | - | Video-only language (overrides `-l` for video). A `-` prefix excludes. |
 | `-al`, `--a-lang` | - | Audio-only language (overrides `-l` for audio). A `-` prefix excludes. |
 | `-sl`, `--s-lang` | `all` | Subtitle language(s). A `-` prefix excludes, e.g. `all,-es`. |
@@ -103,12 +109,17 @@ unshackle dl [OPTIONS] SERVICE [SERVICE ARGS...]
 | `--require-video` | - | Video langs that must exist. The title fails even with `--best-available`. Does not select tracks. |
 | `--require-subs` | - | Subtitle langs that must exist. Fails the title if one is missing. `--s-lang` still decides what to keep. |
 | `--skip-missing` | off | Skip a title that misses a required language or track, and continue with the next title. A run with one title, or a run that skips every title, still fails. |
+| `--skip-existing` | off | Skip a resolved video variant recorded in the completion archive. Does not verify that files still exist. |
+| `--force` | off | Bypass the completion archive check for this run; does not change overwrite behaviour. |
 | `-fs`, `--forced-subs` | off | Include forced subtitle tracks. |
 | `-fso`, `--forced-subs-only` | off | Keep only forced subtitle tracks; drop the other subtitles. Implies `-fs`. |
 | `-fsl`, `--forced-s-lang` | none | Language(s) wanted for forced subtitles; implies `-fs`. A `-` prefix excludes. |
+| `--sdh-mode` | `subtitle.sdh_mode`, else `in_addition` | SDH and CC subtitles: `off` drops them and skips Closed Caption extraction, `instead` keeps them in place of the plain track of their language, `in_addition` keeps both. |
 | `--exact-lang` | off | A tag without a region selects only the variant it means and never falls back to another: `-l es` does not select `es-419`. A tag with a region, such as `es-419`, is always exact. Applies to selection and to sort order. |
 | `--sub-format` | - | Output subtitle format (`SRT`/`srt`, `VTT`/`webvtt`, `ASS`/`ssa`, `TTML`, `SMI`, ...), or `original` to keep the source format. |
 | `--sub-font` | - | Font for subtitles converted to ASS, with the rest of the look from `subtitle.ass_style`. Implies `--sub-format ASS` and overrides a `sub_format` from the configuration file; a typed `--sub-format` of another format is an error. |
+| `--sub-track-name-template` | - | Template for muxed subtitle track names, such as `{name} [{variant}]`. Overrides `subtitle.track_name_template`; an empty value turns it off. See [name templates](subtitles.md#name-templates). |
+| `--sub-file-name-template` | - | Template for sidecar and `--no-mux` subtitle file names without the extension, such as `{base}.{tag}{flag}`. Overrides `subtitle.file_name_template`; an empty value turns it off. |
 
 !!! tip "These flags select languages, they do not order them"
     Naming languages with `-l` or `-sl` removes the others. To keep every language but put
@@ -122,10 +133,11 @@ unshackle honours the special language tokens `orig`, `all`, and `best` everywhe
 
 | Flag | Description |
 |---|---|
-| `-w`, `--wanted` | Wanted episodes, e.g. `S01-S05,S07`, `S01E01-S02E03`. Supports exclusions with a leading `-` (e.g. `-S03`). For a [split episode](downloading.md#split-episodes), `.N` picks one part (`S01E01.2`), a range must stay inside the episode (`S01E01.1-S01E01.3`), and `S01E01` on its own takes every part. For a [dated episode](downloading.md#daily-and-date-based-content), a token can also be an ISO air date (`2026-08-11`) or a date range with a colon (`2026-08-01:2026-08-31`). For a [music release](downloading.md#music-tracks), a token is a track number (`1-5`, `1,3,7`), or `{disc}x{track}` (`2x3`) when the release has more than one disc. |
+| `-w`, `--wanted` | Wanted episodes, e.g. `S01-S05,S07`, `S01E01-S02E03`. Supports exclusions with a leading `-` (e.g. `-S03`). For a [split episode](downloading.md#split-episodes), `.N` picks one part (`S01E01.2`), a range must stay inside the episode (`S01E01.1-S01E01.3`), and `S01E01` on its own takes every part. For a [dated episode](downloading.md#daily-and-date-based-content), a token can also be an ISO air date (`2026-08-11`) or a date range with a colon (`2026-08-01:2026-08-31`). For a [music release](downloading.md#music-tracks), a token is a number of the track list (`1-5`, `1,3,7`), or `{disc}x{track}` (`2x3`) when the release has more than one disc. |
 | `--select-titles` | Interactively select what to download: episodes of a series, or films when a title has more than one. **Cannot combine with `-w`.** |
 | `--latest-episode` | Download only the single most recent episode. |
 | `--latest-episodes N` | Download only the N most recent episodes. |
+| `--max-downloads N` | Stop after N titles have downloaded. A skipped title, or a title already in the completion archive, does not count. |
 | `--list-titles` | List titles only; do not download. |
 
 ### Track-type inclusion / exclusion
@@ -156,6 +168,11 @@ Keep only certain track types, or skip certain track types.
 | `--no-folder` | Disable folder creation for TV shows. |
 | `--no-source` | Remove the source tag from the filename/path. |
 | `--no-mux` | Do not mux; keep individual track files. |
+| `--mux-video` / `--no-mux-video` | Mux video tracks, or save them as separate files beside the muxed file. Defaults to config `muxing.mux_video`. |
+| `--mux-audio` / `--no-mux-audio` | Mux audio tracks, or save them as separate files beside the muxed file. Defaults to config `muxing.mux_audio`. |
+| `--mux-subtitles` / `--no-mux-subtitles` | Mux subtitle tracks, or save them as sidecar files. Defaults to config `muxing.mux_subtitles`. |
+| `--existing-file-policy` | When an output file already exists: `replace` it, `skip` the new one, or `keep_both` with a numbered name. Defaults to config `existing_file_policy` (`replace`). |
+| `--output-template TEXT` | Use this filename template for the current download. The template must use variables supported by the selected title kind. |
 | `--sample` | Download a short sample and write it with a `SAMPLE` tag on the filename in a `Sample` folder inside the output folder. Bare `--sample` = 60 seconds from 2 minutes in; `--sample 0-60` = a custom window in seconds. |
 | `--include-sample` | Download the full title, then also cut a 60 second sample from each muxed file into a `Sample` folder next to it. |
 | `--tag` | Group tag override. |
@@ -179,7 +196,7 @@ Keep only certain track types, or skip certain track types.
 !!! note "One ID at a time"
     You cannot combine `--tmdb`, `--imdb` and `--tvdb`. Give one and unshackle finds the
     others from it, and writes all three to the tags. `--anilist` is outside that rule and pairs
-    with one of them, which is how you attach a western ID to an anime title.
+    with one of them, which is how you set the western ID of an anime title yourself.
     An ID with no metadata provider that can find it, such as `--tmdb` with no `tmdb_api_key`,
     fails before the download starts. `--anilist` needs no API key, so it never fails this check.
 
@@ -236,6 +253,9 @@ order the service used, then renumbers the episodes into the order you asked for
 !!! warning "Some flags cannot be combined"
     `--select-titles` and `--wanted` are mutually exclusive. `--vbitrate` and `--vbitrate-range` (and the audio equivalents) are mutually exclusive.
 
+!!! info "Exit codes"
+    `dl` exits with code 1 when a track download or a mux fails, or when a missing track or language stops the run. A signal gives code 128 plus the signal number: 143 for SIGTERM. A run that ends without a failure, a `--list` run included, exits with code 0.
+
 ---
 
 ## `search`
@@ -256,6 +276,8 @@ unshackle logs in to the service before the search. A service that declares a se
 | `--proxy` | Proxy URI, country or location code, or `provider:region` (e.g. `controld:ca`). |
 | `--local-proxy` | With `--remote`, send the server's search requests through your machine's own connection, or through a `--proxy` that your machine connects to. |
 | `--no-proxy` | Force-disable all proxy use. |
+| `--language` | Language the service uses, e.g. `en-GB`. Default: `services.<TAG>.default_language`. |
+| `--country` | Country the service uses, e.g. `AU`. Default: `services.<TAG>.default_country`. |
 | `--remote` | Search on a remote unshackle server. The server logs in to the service. unshackle sends it your credentials, cookies and cache for the profile, and saves the cache that the server sends back. A service that searches with no login gets none of them. |
 | `--local` | Search with the local service code, also when the config sets `remote: true` for the service. |
 | `--server` | Name a remote server from the `remote_services` config. |
@@ -278,7 +300,7 @@ Reconstruct a download (download → decrypt → mux) from an `--export` JSON fi
 unshackle import EXPORT_FILE [DL_ARGS...]
 ```
 
-unshackle forwards any `dl` options after the file verbatim, so you can override quality, range, proxy, and so on.
+unshackle forwards any `dl` options after the file verbatim, so you can override quality, range, proxy, and so on. The import selects tracks with the `dl` defaults, not with the selection of the export. Give the selection options of the export again, for example `-r HYBRID` for an export of HDR tracks.
 
 !!! example
     ```shell
@@ -407,6 +429,7 @@ Prints a sample of every available CLI theme. Each sample has colour swatches, h
 ### `env clear`
 
 Clear an environment directory. unshackle empties the directory, makes it again, and reports the number of files and bytes it freed.
+It keeps what running downloads still use: their task directories and the processing slots.
 
 | Command | Description |
 |---|---|
@@ -494,7 +517,7 @@ unshackle wvd COMMAND [ARGS]...
 | `wvd add PATHS...` | Validate and move one or more `.wvd` files into the WVDs directory. |
 | `wvd delete NAMES...` | Delete `.wvd` files by name (without extension). Prompts for confirmation. |
 | `wvd parse PATH` | Parse a `.wvd` and print its System ID, security level, type, flags, and client info. Relative paths resolve against the WVDs directory. |
-| `wvd dump WVD_PATHS... OUT_DIR` | Extract a device's contents (metadata, private key, client ID, VMP) into `OUT_DIR/<name>/`. With no paths, dumps every WVD in the WVDs directory. |
+| `wvd dump WVD_PATHS... OUT_DIR` | Extract a device's contents (metadata, private key, client ID, VMP) into `OUT_DIR/<name>/`. With no paths, dumps every WVD in the WVDs directory. `dump` skips a device whose `OUT_DIR/<name>/` folder is not empty. |
 | `wvd new NAME PRIVATE_KEY CLIENT_ID [FILE_HASHES]` | Create a new `.wvd` from a PEM private key and a `ClientIdentification` blob, optionally with a VMP (`FileHashes`) blob. |
 
 `wvd new` options:
@@ -517,7 +540,7 @@ unshackle wvd COMMAND [ARGS]...
 
 ## `prd`
 
-Manage PlayReady Device (`.prd`) files. Devices live in the configured PRDs directory. Built on `pyplayready`.
+Manage PlayReady Device (`.prd`) files. Devices live in the configured PRDs directory. Each command runs the matching `pyplayready` command.
 
 ```
 unshackle prd COMMAND [ARGS]...
@@ -525,19 +548,19 @@ unshackle prd COMMAND [ARGS]...
 
 ### `prd new PATHS...`
 
-Make a new `.prd`. Give either a single folder that contains `zgpriv.dat` (group key) and `bgroupcert.dat` (group certificate), or two file paths (group key, then group certificate).
+Make a new `.prd`. Give either a single folder that contains `zgpriv.dat` (group key) and `bgroupcert.dat` (group certificate), or two file paths (group key, then group certificate). `prd new` refuses a certificate chain that has a device certificate already or that has expired.
 
 | Option | Description |
 |---|---|
 | `-e`, `--encryption_key` | Optional device ECC private encryption key (generated if omitted). |
 | `-s`, `--signing_key` | Optional device ECC private signing key (generated if omitted). |
-| `-o`, `--output` | Output directory or `.prd` file path. |
+| `-o`, `--output` | Output directory or `.prd` file path. The default is the folder that you give, else the PRDs directory. |
 
-`prd new` will not overwrite an existing file.
+`prd new` does not overwrite an existing file.
 
 ### `prd reprovision PRD_PATH`
 
-Reprovision an existing device by replacing its leaf certificate and keys. Only a device of version 3 or higher can do reprovisioning. Accepts the same `-e` / `-s` / `-o` options. By default it overwrites the device in place.
+Reprovision an existing device by replacing its leaf certificate and keys. Only a provisioned device of version 3 or higher can do reprovisioning. Accepts the same `-e` / `-s` / `-o` options. By default it overwrites the device in place.
 
 ### `prd test DEVICE`
 
@@ -548,12 +571,24 @@ Do a test of a device against the Microsoft PlayReady demo server and print the 
 | `-c`, `--ckt` | `aesctr` | Content key encryption type: `aesctr` or `aescbc`. |
 | `-sl`, `--security-level` | `2000` | Minimum security level: `150`, `2000`, or `3000`. |
 
+If the server refuses the licence, `prd test` logs the server reply and exits with code 0.
+
+### `prd export PRD_PATH`
+
+Write the group key (`zgpriv.dat`) and the group certificate (`bgroupcert.dat`) of a device into `OUT_DIR/<name>/`. `-o` sets `OUT_DIR`; the default is the current directory. A version 2 device has no group key, so `export` writes only the certificate. If the folder is not empty, `export` writes nothing.
+
+### `prd inspect`
+
+Show each certificate of a certificate chain: type, security level, expiry date, name, features and keys. Give `-d` with a `.prd` file, or `-c` with a chain file such as `bgroupcert.dat`.
+
 !!! example
     ```shell
     unshackle prd new ./device_folder/
     unshackle prd new zgpriv.dat bgroupcert.dat -o /out/dir
     unshackle prd reprovision mydevice.prd
     unshackle prd test mydevice.prd -sl 3000 -c aescbc
+    unshackle prd export mydevice.prd -o ./out_dir
+    unshackle prd inspect -d mydevice.prd
     ```
 
 ---

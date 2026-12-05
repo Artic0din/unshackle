@@ -132,7 +132,7 @@ def test_sort_videos_unknown_bitrate_still_wins_on_resolution() -> None:
 # sort_audio: first track after sort is the "best" the dl layer picks
 
 
-def test_sort_audio_atmos_ranks_first() -> None:
+def test_sort_audio_atmos_ranks_first_without_a_codec_priority() -> None:
     tracks = Tracks()
     tracks.audio = [
         make_audio("ec3-320", codec=Audio.Codec.EC3, bitrate=320_000),
@@ -141,12 +141,14 @@ def test_sort_audio_atmos_ranks_first() -> None:
         make_audio("ec3-desc", codec=Audio.Codec.EC3, bitrate=768_000, descriptive=True),
     ]
 
-    tracks.sort_audio(codec_priority=["EC3", "AC3"])
-
-    best = Tracks.by_language(tracks.audio, ["en"])[0]
-    assert best.id == "ec3-atmos"
+    tracks.sort_audio()
+    assert Tracks.by_language(tracks.audio, ["en"])[0].id == "ec3-atmos"
     # descriptive always sorts last
     assert tracks.audio[-1].id == "ec3-desc"
+
+    # a codec_priority that leaves ATMOS out ranks Atmos as unlisted
+    tracks.sort_audio(codec_priority=["EC3", "AC3"])
+    assert [t.id for t in tracks.audio] == ["ec3-320", "ac3-640", "ec3-atmos", "ec3-desc"]
 
 
 def test_sort_audio_codec_priority_beats_bitrate() -> None:
