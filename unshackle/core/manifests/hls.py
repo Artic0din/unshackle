@@ -982,18 +982,18 @@ class HLS:
                 key = plan.keys.get(i)
                 key_changed = bool(new_span and i and encryption_data and encryption_data[0] != key)
 
-                if isinstance(track, Subtitle):
+                # binary fVTT/fTTML segments stay as sent, or as the segment decrypter wrote them
+                if isinstance(track, Subtitle) and track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML):
                     segment_file_ext = get_extension(segment.uri) or ""
                     segment_file_path = segment_save_dir / f"{str(i).zfill(name_len)}{segment_file_ext}"
                     original_data = segment_file_path.read_bytes()
-                    segment_data = try_ensure_utf8(original_data)
-                    if track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML):
-                        segment_data = (
-                            segment_data.decode("utf8")
-                            .replace("&lrm;", html.unescape("&lrm;"))
-                            .replace("&rlm;", html.unescape("&rlm;"))
-                            .encode("utf8")
-                        )
+                    segment_data = (
+                        try_ensure_utf8(original_data)
+                        .decode("utf8")
+                        .replace("&lrm;", html.unescape("&lrm;"))
+                        .replace("&rlm;", html.unescape("&rlm;"))
+                        .encode("utf8")
+                    )
                     if segment_data != original_data:
                         store.rewriting()
                         segment_file_path.write_bytes(segment_data)
