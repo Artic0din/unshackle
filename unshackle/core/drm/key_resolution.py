@@ -1038,14 +1038,14 @@ class ContentKeyResolver:
         licence = partial(self._service_licence, title=title, track=track, drm_system=drm_system)
 
         if not server_cdm and isinstance(drm, (Widevine, PlayReady)):
-            if cdm_system(self.cdms.cdm) != drm_system:
+            if cdm_system(track_cdm) != drm_system:
                 name, other = ("PlayReady", "Widevine") if drm_system == "playready" else ("Widevine", "PlayReady")
                 system_cdm = self.cdms.cdm_for(drm_system, track_quality)
                 if cdm_system(system_cdm) == drm_system:
                     self.log.info(f"Switching to the {name} CDM")
                     self.cdms.cdm = system_cdm
                     track_cdm = system_cdm
-                elif self.cdms.cdm is None:
+                elif track_cdm is None:
                     raise click.ClickException(f"No CDM configured for {self.tag} and no default CDM")
                 else:
                     raise ValueError(f"Title needs a {name} CDM but {self.tag} is configured with {other}.")
