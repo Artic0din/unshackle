@@ -167,6 +167,17 @@ def test_header_removal_keeps_cookies_for_a_host_not_yet_visited(server: str) ->
     assert raw is not None and b"sid=abc123" in raw
 
 
+def test_header_removal_keeps_imported_origin_cookies(server: str) -> None:
+    """Cookies another process exported must outlive the rebuild, before the origin is requested."""
+    session = RnetSession()
+    session.headers["X-Auth"] = "secret"
+    session.import_origin_cookies({server: "sid=abc"})
+
+    session.headers.pop("X-Auth", None)
+    session.get(f"{server}/after")
+    assert Recorder.cookies_sent[-1] == "sid=abc"
+
+
 def test_rebuild_survives_an_origin_arriving_mid_rebuild(server: str, monkeypatch) -> None:
     """``request`` records origins from the download threads while the rebuild reads them.
 

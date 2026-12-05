@@ -1117,6 +1117,7 @@ class RnetSession:
         client = self.ensure_client()
         for origin, header in exported.items():
             self.set_cookie_header(client, origin, header)
+            self._origins.add(origin)
 
     def build_url(self, url: str, params: Any | None = None) -> str:
         """Encode params into the URL (rnet ignores the params kwarg).
