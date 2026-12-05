@@ -246,7 +246,7 @@ def fits(entry: dict, ids: ExternalIds, kind: str) -> bool:
     return not any(have and entry.get(key, have) != have for have, key in ((ids.imdb_id, "imdb"), *keys))
 
 
-def season_hits(hits: dict[str, dict], ids: ExternalIds, season: int | None) -> dict[str, dict]:
+def season_hits(hits: dict[str, dict], ids: ExternalIds, season: int) -> dict[str, dict]:
     """The series entries that the TMDB or the TVDB season numbering picks for ``season`` on its own.
 
     An entry without a season covers every season only when no entry of the series names a season past 0,
