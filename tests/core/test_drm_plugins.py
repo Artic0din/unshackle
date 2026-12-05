@@ -150,6 +150,18 @@ def test_a_zip_with_the_name_of_a_loaded_plugin_folder_is_skipped_before_it_impo
     assert sys.modules[f"{plugins.PACKAGE}.same_stem.helper"].__file__ == str(folder / "helper.py")
 
 
+def test_a_zip_loads_when_the_plugin_folder_of_its_name_failed(tmp_path: Path, caplog) -> None:
+    (tmp_path / "broken_stem").mkdir()
+    (tmp_path / "broken_stem" / "__init__.py").write_text("raise ValueError('broken')", encoding="utf-8")
+    plugin_zip(tmp_path, "broken_stem")
+
+    with caplog.at_level(logging.WARNING):
+        found = load_folder(tmp_path)
+
+    assert list(found) == ["example"]
+    assert caplog.messages == ["DRM plugin broken_stem failed to load: ValueError('broken')"]
+
+
 def test_a_missing_plugin_folder_loads_nothing(tmp_path: Path) -> None:
     assert load_folder(tmp_path / "absent") == {}
 
