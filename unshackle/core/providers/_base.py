@@ -123,7 +123,11 @@ def result_matches(result: MetadataResult, title: str, year: int | None = None) 
     """Return True if ``title``, or ``title`` without its trailing ``year``, matches ``result`` or one of its ``names``.
 
     A short title loses too much of its score to a year suffix, so "Lost (2010)" must also match "Lost",
-    but only a "Lost" whose year is unknown or is that year.
+    but only a "Lost" whose year is unknown or is that year. The title without its year must match exactly
+    once cleaned, because a short title is also close to its sequel: "Lost" is not "Lost 2".
     """
-    titles = {title, strip_year(title, year)} if year and result.year in (None, year) else {title}
-    return any(fuzzy_match(name, t) for name in (result.title, *result.names) if name for t in titles)
+    names = [name for name in (result.title, *result.names) if name]
+    if any(fuzzy_match(name, title) for name in names):
+        return True
+    short = strip_year(title, year) if year and result.year in (None, year) else title
+    return short != title and any(clean(name) == clean(short) for name in names)
