@@ -79,6 +79,18 @@ def check_filename_replacements(value: Any) -> dict[str, str]:
     return {unicodedata.normalize("NFC", k): v for k, v in value.items()}
 
 
+def renders_a_name(template: str) -> bool:
+    """Whether the file-name template gives a name with every optional field empty and every required one filled.
+
+    The renderer names the file "untitled" when nothing is left after its cleanup.
+    """
+    # imported here: the formatter imports utilities, which imports this module's config
+    from unshackle.core.utils.template_formatter import TemplateFormatter
+
+    formatter = TemplateFormatter(template)
+    return bool(formatter.render({name: "TEST" for name in formatter.variables if not name.endswith("?")}))
+
+
 def check_positive(key: str, value: Any) -> None:
     """Exit naming ``key`` unless ``value`` is a positive whole number that fits a C int."""
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 2_147_483_647:
@@ -440,9 +452,7 @@ class Config:
             problems.append(f"Template '{label}' may contain filesystem-unsafe characters")
         if template_type is None and re.search(r"[{}\x00-\x1f\x7f]", text):
             problems.append("Filename template contains unmatched braces or control characters")
-        # optional fields can all render empty, which names the file "untitled"
-        required_text = re.sub(r"\{[^{}]+\?\}", "", template_str)
-        if not template_str.strip() or (template_type is None and not re.search(r"[^.\s-]", required_text)):
+        if not template_str.strip() or (template_type is None and not renders_a_name(template_str)):
             problems.append(f"Template '{label}' is empty")
         return problems
 

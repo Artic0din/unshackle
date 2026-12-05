@@ -9,6 +9,7 @@ import pytest
 
 from tests.admission import refusal
 from unshackle.commands.dl import dl
+from unshackle.core.config import config
 from unshackle.core.dl_options import (
     DEFAULT_DOWNLOAD_PARAMS,
     DL_OPTION_ALIASES,
@@ -60,7 +61,19 @@ def test_api_defaults_cast_to_the_dl_defaults():
     assert cast_dl_params(dl.cli, {}) == {**expected, "wanted": []}
 
 
-@pytest.mark.parametrize("template", [None, "{title} - {year?}", "{title}.{edition?}", "Show.{edition?}"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        None,
+        "{title}",
+        "{title} - {year?}",
+        "{title}.{edition?}",
+        "Show.{edition?}",
+        "[{title}]",
+        "{title} ({year?})",
+        "{title}.{year?}.{quality?}-{tag?}",
+    ],
+)
 def test_job_filename_template_reaches_worker(template: str | None) -> None:
     data = {"output_template": template}
     assert refusal(data) is None
@@ -73,10 +86,21 @@ def test_invalid_job_filename_template_is_rejected_at_admission(template: object
     assert error is not None and "output_template" in error
 
 
-@pytest.mark.parametrize("template", ["{edition?}.{repack?}", "{title?}"])
-def test_an_all_optional_job_filename_template_is_refused_as_empty(template: str) -> None:
-    """Every optional field can render empty, which names the file ``untitled``."""
+@pytest.mark.parametrize(
+    "template", ["{edition?}.{repack?}", "{title?}", "()", "[{edition?}]", "({repack?})", "{edition?}!"]
+)
+def test_a_job_filename_template_that_renders_empty_is_refused_as_empty(template: str) -> None:
+    """Optional fields can all be empty, and empty brackets and characters a filename cannot hold are dropped,
+    which names the file ``untitled``."""
     assert refusal({"output_template": template}) == "Invalid output_template: Template 'filename' is empty"
+
+
+def test_a_job_filename_template_that_renders_only_a_wide_space_is_refused_as_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unicode file names keep the wide space, and a name of only spaces is named ``untitled``."""
+    monkeypatch.setattr(config, "unicode_filenames", True)
+    assert refusal({"output_template": "!\u3000!"}) == "Invalid output_template: Template 'filename' is empty"
 
 
 def test_an_empty_list_job_filename_template_is_refused() -> None:
