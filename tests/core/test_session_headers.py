@@ -8,9 +8,9 @@ server received, because the session dicts pass even with the leak in place.
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
 from http.cookiejar import Cookie, CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Iterator
 
 import pytest
 import rnet
@@ -41,6 +41,8 @@ class Recorder(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", f"{self.path[len('/scoped/set/') :]}; Path=/scoped")
         elif self.path.startswith("/scoped/expire/"):
             self.send_header("Set-Cookie", f"{self.path[len('/scoped/expire/') :]}=; Max-Age=0; Path=/scoped")
+        elif self.path == "/cross":
+            self.send_header("Set-Cookie", "planted=1; Domain=other.test; Path=/")
         self.end_headers()
         self.wfile.write(body)
 
@@ -243,7 +245,7 @@ def test_clear_by_name_drops_a_server_set_cookie(server: str) -> None:
 def test_clear_before_the_client_exists_empties_the_jar_and_sends_nothing(server: str) -> None:
     """``clear()`` on a session that has made no request must empty every cookie view.
 
-    ``dl.save_cookies`` writes ``cookies.jar`` back to the cookie file and only ever merges,
+    ``login.save_cookies`` writes ``cookies.jar`` back to the cookie file and only ever merges,
     so a cleared cookie left in the jar returns to disk.
     """
     session = RnetSession()
@@ -408,6 +410,24 @@ def test_a_server_expiry_drops_the_stored_cookie(server: str) -> None:
 
     assert Recorder.cookies_sent[-1] == ""
     assert "h" not in session.cookies
+
+
+def test_a_sign_in_saves_the_cookies_the_server_set(server: str) -> None:
+    """A fresh session's save holds each cookie the client took, in its own slot, and no cookie it refused."""
+    session = RnetSession()
+
+    session.get(f"{server}/login")
+    session.get(f"{server}/scoped/set/h=1")
+    session.get(f"{server}/cross")
+
+    def saved() -> set[tuple[str, str, str, str | None]]:
+        return {(c.domain, c.path, c.name, c.value) for c in session.cookies.persistable_jar()}
+
+    assert saved() == {("127.0.0.1", "/", "sid", "abc123"), ("127.0.0.1", "/scoped", "h", "1")}
+    session.get(f"{server}/scoped/expire/h")
+    assert saved() == {("127.0.0.1", "/", "sid", "abc123")}
+    session.cookies.clear(name="sid")
+    assert saved() == set()
 
 
 def test_only_a_leading_dot_widens_a_cookie_to_subdomains() -> None:

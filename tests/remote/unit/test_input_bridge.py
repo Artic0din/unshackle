@@ -9,9 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from unshackle.core.api.input_bridge import AuthStatus, InputBridge
+from unshackle.core.api.input_bridge import NO_USER_MESSAGE, InputBridge, NoUserBridge
 from unshackle.core.approval import ApprovalNotice
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
+from unshackle.core.remote_protocol import AuthStatus
 
 pytestmark = pytest.mark.unit
 
@@ -54,8 +55,25 @@ def test_request_input_times_out() -> None:
     bridge = InputBridge()
     with pytest.raises(TimeoutError, match="No client response"):
         bridge.request_input("hello", timeout=0.6)
-    assert bridge.status is AuthStatus.FAILED
+    assert bridge.status is AuthStatus.AUTHENTICATING
     assert bridge.get_authentication_observation() == AuthenticationObservation(AuthenticationState.TIMED_OUT)
+
+
+def test_a_prompt_after_a_timed_out_one_takes_its_answer() -> None:
+    """A login that catches the timeout and asks again gets the answer through the prompt routes."""
+    bridge = InputBridge()
+    with pytest.raises(TimeoutError):
+        bridge.request_input("Code?", timeout=0.01)
+    offered = threading.Event()
+    bridge.channel = SimpleNamespace(offer=lambda ask: offered.set() or False, attached=False)  # type: ignore[assignment]
+    answers: list[str] = []
+    worker = threading.Thread(target=lambda: answers.append(bridge.request_input("Code again?", timeout=5)))
+    worker.start()
+    assert offered.wait(5)
+    assert bridge.status is AuthStatus.PENDING_INPUT
+    assert bridge.submit_response("1234")
+    worker.join(5)
+    assert answers == ["1234"]
 
 
 def test_cancel_before_request_raises_immediately() -> None:
@@ -63,7 +81,7 @@ def test_cancel_before_request_raises_immediately() -> None:
     bridge.cancel()
     with pytest.raises(RuntimeError, match="cancelled"):
         bridge.request_input("hello", timeout=5)
-    assert bridge.status is AuthStatus.FAILED
+    assert bridge.status is AuthStatus.AUTHENTICATING  # ending a session leaves its login state as it was
 
 
 def test_cancel_unblocks_pending_request() -> None:
@@ -86,24 +104,50 @@ def test_cancel_unblocks_pending_request() -> None:
     bridge.cancel()
     t.join(timeout=2)
     assert exc and isinstance(exc[0], RuntimeError)
-    assert bridge.status is AuthStatus.FAILED
+    assert bridge.status is AuthStatus.AUTHENTICATING
 
 
 def test_get_pending_prompt_returns_none_outside_pending_state() -> None:
     bridge = InputBridge()
-    bridge.status = AuthStatus.AUTHENTICATED
+    bridge.login_status = AuthStatus.AUTHENTICATED
     assert bridge.get_pending_prompt() is None
 
 
-def test_status_setter() -> None:
+def test_login_status_setter() -> None:
     bridge = InputBridge()
     bridge.set_authentication_observation(AuthenticationObservation(AuthenticationState.RENEWING, method="pairing"))
-    bridge.status = AuthStatus.AUTHENTICATED
+    bridge.login_status = AuthStatus.AUTHENTICATED
     assert bridge.status is AuthStatus.AUTHENTICATED
     assert bridge.get_authentication_observation() == AuthenticationObservation(
         AuthenticationState.AUTHENTICATED,
         method="pairing",
     )
+
+
+@pytest.mark.parametrize(
+    "before, failure",
+    [
+        ("session_rejected", "authentication_rejected"),
+        ("session_expired", "authentication_rejected"),
+        ("renewing", "application"),
+    ],
+)
+def test_a_failed_login_ends_its_observation_with_a_classified_failure(before: str, failure: str) -> None:
+    bridge = InputBridge()
+    bridge.set_authentication_observation(AuthenticationObservation(AuthenticationState(before), method="cookies"))
+    bridge.login_status = AuthStatus.FAILED
+    observation = bridge.get_authentication_observation()
+    assert observation is not None
+    assert observation.to_dict() == {"state": "error", "method": "cookies", "failure": failure}
+
+
+def test_request_input_after_authentication_fails_fast() -> None:
+    """The client stops polling for prompts once authenticated, so a later prompt must not wait for an answer."""
+    bridge = InputBridge()
+    bridge.login_status = AuthStatus.AUTHENTICATED
+    with pytest.raises(RuntimeError, match="after authentication"):
+        bridge.request_input("Pick a profile", timeout=5)
+    assert bridge.status is AuthStatus.AUTHENTICATED
 
 
 def test_approval_is_structured_and_cleared_on_terminal_state() -> None:
@@ -112,7 +156,7 @@ def test_approval_is_structured_and_cleared_on_terminal_state() -> None:
     bridge.set_approval(approval)
     assert bridge.get_pending_approval() == approval
 
-    bridge.status = AuthStatus.AUTHENTICATED
+    bridge.login_status = AuthStatus.AUTHENTICATED
     assert bridge.get_pending_approval() is None
 
 
@@ -126,7 +170,7 @@ def test_cancel_clears_approval() -> None:
 def test_observation_after_authentication_replaces_the_final_one() -> None:
     """Services report mid-run recovery after login, so an authenticated session must still take it."""
     bridge = InputBridge()
-    bridge.status = AuthStatus.AUTHENTICATED
+    bridge.login_status = AuthStatus.AUTHENTICATED
     repairing = AuthenticationObservation(AuthenticationState.REPAIRING, method="pairing")
 
     bridge.set_authentication_observation(repairing)
@@ -137,7 +181,7 @@ def test_observation_after_authentication_replaces_the_final_one() -> None:
 
 def test_approval_after_authentication_is_shown_and_cleared() -> None:
     bridge = InputBridge()
-    bridge.status = AuthStatus.AUTHENTICATED
+    bridge.login_status = AuthStatus.AUTHENTICATED
     approval = ApprovalNotice("Approve this device again")
 
     bridge.set_approval(approval)
@@ -153,7 +197,7 @@ def test_observation_and_approval_are_refused_once_the_session_has_ended(end: st
     if end == "cancelled":
         bridge.cancel()
     else:
-        bridge.status = AuthStatus.FAILED
+        bridge.login_status = AuthStatus.FAILED
 
     with pytest.raises(RuntimeError, match="no longer active"):
         bridge.set_authentication_observation(
@@ -179,6 +223,52 @@ def test_authentication_observation_is_owned_and_terminal_cleanup_is_classified(
     )
 
 
+def test_bridge_rejects_an_untyped_authentication_observation() -> None:
+    with pytest.raises(TypeError, match="AuthenticationObservation"):
+        InputBridge().set_authentication_observation({"state": "waiting"})  # type: ignore[arg-type]
+
+
+def test_an_ended_session_refuses_a_new_approval() -> None:
+    bridge = InputBridge()
+    bridge.cancel()
+    with pytest.raises(RuntimeError, match="no longer active"):
+        bridge.set_approval(ApprovalNotice("Approve this device"))
+    bridge.set_approval(None)
+
+
+def test_no_user_bridge_refuses_an_approval() -> None:
+    bridge = NoUserBridge()
+    with pytest.raises(RuntimeError, match=NO_USER_MESSAGE):
+        bridge.set_approval(ApprovalNotice("Approve this device"))
+    bridge.set_approval(None)
+
+
+def test_each_approval_change_goes_to_the_attached_channel() -> None:
+    bridge = InputBridge()
+    sent: list[ApprovalNotice | None] = []
+    bridge.channel = SimpleNamespace(approval=sent.append, authentication=lambda observation: None)  # type: ignore[assignment]
+    approval = ApprovalNotice("Approve this device", code="AB")
+
+    bridge.set_approval(approval)
+    bridge.set_approval(approval)
+    bridge.login_status = AuthStatus.AUTHENTICATED
+
+    assert sent == [approval, None]
+
+
+def test_each_authentication_change_goes_to_the_attached_channel() -> None:
+    bridge = InputBridge()
+    sent: list[AuthenticationObservation | None] = []
+    bridge.channel = SimpleNamespace(approval=lambda approval: None, authentication=sent.append)  # type: ignore[assignment]
+    waiting = AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
+
+    bridge.set_authentication_observation(waiting)
+    bridge.set_authentication_observation(waiting)
+    bridge.login_status = AuthStatus.AUTHENTICATED
+
+    assert sent == [waiting, AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="pairing")]
+
+
 async def test_prompt_handler_returns_session_owned_approval(monkeypatch: pytest.MonkeyPatch) -> None:
     from unshackle.core.api import handlers
 
@@ -196,6 +286,27 @@ async def test_prompt_handler_returns_session_owned_approval(monkeypatch: pytest
         "status": "authenticating",
         "approval": {"message": "Approve this device"},
     }
+
+
+async def test_prompt_handler_returns_the_approval_of_an_authenticated_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A service can ask for a device approval after login, which the polling client must still see."""
+    from unshackle.core.api import handlers
+
+    bridge = InputBridge()
+    bridge.login_status = AuthStatus.AUTHENTICATED
+    bridge.set_approval(ApprovalNotice("Approve this device again"))
+    session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATED, auth_error=None)
+
+    async def get_session(session_id: str, request=None):
+        return session
+
+    monkeypatch.setattr(handlers, "get_validated_session", get_session)
+    response = await handlers.session_prompt_get_handler("session-a")
+    assert loads(response.text)["approval"] == {"message": "Approve this device again"}
+
+    bridge.set_approval(None)
+    response = await handlers.session_prompt_get_handler("session-a")
+    assert "approval" not in loads(response.text)
 
 
 async def test_prompt_handler_returns_only_the_session_owned_authentication_observation(
@@ -221,32 +332,16 @@ async def test_prompt_handler_returns_only_the_session_owned_authentication_obse
     }
 
 
-def test_request_input_after_authentication_fails_fast() -> None:
-    """The client stops polling for prompts once authenticated, so a later prompt must not wait for an answer."""
+def test_bridge_rejects_untyped_approval() -> None:
     bridge = InputBridge()
-    bridge.status = AuthStatus.AUTHENTICATED
-    with pytest.raises(RuntimeError, match="after authentication"):
-        bridge.request_input("Pick a profile", timeout=5)
-    assert bridge.status is AuthStatus.AUTHENTICATED
+    with pytest.raises(TypeError, match="^Expected an ApprovalNotice$"):
+        bridge.set_approval({"message": "Pair"})  # type: ignore[arg-type]
+    assert bridge.get_pending_approval() is None
 
 
-async def test_prompt_handler_returns_the_approval_of_an_authenticated_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A service can ask for a device approval after login, and the client polls to show it."""
+def test_approval_serializer_checks_bridge_payloads() -> None:
     from unshackle.core.api import handlers
 
-    bridge = InputBridge()
-    bridge.status = AuthStatus.AUTHENTICATED
-    bridge.set_approval(ApprovalNotice("Approve this device again"))
-    session = SimpleNamespace(input_bridge=bridge, auth_status=AuthStatus.AUTHENTICATED, auth_error=None)
-
-    async def get_session(session_id: str, request=None):
-        return session
-
-    monkeypatch.setattr(handlers, "get_validated_session", get_session)
-    body = loads((await handlers.session_prompt_get_handler("session-a")).text)
-
-    assert body["status"] == "authenticated"
-    assert body["approval"] == {"message": "Approve this device again"}
-
-    bridge.set_approval(None)
-    assert "approval" not in loads((await handlers.session_prompt_get_handler("session-a")).text)
+    assert handlers.serialize_approval({"message": "Pair", "code": " AB "}) == {"message": "Pair", "code": "AB"}
+    with pytest.raises(handlers.APIError, match="Invalid approval payload"):
+        handlers.serialize_approval({})

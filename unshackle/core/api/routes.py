@@ -4,7 +4,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, Optional
+from typing import Any
 
 import click
 from aiohttp import web
@@ -13,27 +13,21 @@ from aiohttp_swagger3 import SwaggerDocs, SwaggerInfo, SwaggerUiSettings
 
 from unshackle.core import __code_hash__, __version__
 from unshackle.core import services as services_module
-from unshackle.core.api.cdm_devices import (
-    list_cdm_devices,
-    reprovision_cdm_device,
-    test_cdm_device,
-)
-from unshackle.core.api.errors import (
-    APIError,
-    APIErrorCode,
-    build_error_response,
-    categorize_exception,
-    handle_api_exception,
-)
+from unshackle.core.api.cdm_devices import list_cdm_devices, reprovision_cdm_device, test_cdm_device
+from unshackle.core.api.download_manager import shutdown_download_manager
+from unshackle.core.api.errors import APIError, build_error_response, categorize_exception, handle_api_exception
+from unshackle.core.api.events import close_event_streams
 from unshackle.core.api.handlers import (
     CORS_HEADERS,
     DASHBOARD_EVENTS_ROUTE,
     DASHBOARD_PREFIX,
     JOB_EVENTS_ROUTE,
+    RelayStop,
     cancel_download_job_handler,
     clear_cache_handler,
     clear_finished_download_jobs_handler,
     clear_temp_handler,
+    close_remote_pool,
     dashboard_cdm_logs_handler,
     dashboard_drain_start_handler,
     dashboard_drain_stop_handler,
@@ -51,11 +45,9 @@ from unshackle.core.api.handlers import (
     download_history_handler,
     download_job_events_handler,
     download_job_input_handler,
-    enum_name,
+    end_remote_pool,
     env_check_handler,
-    get_allowed_services,
     get_download_job_handler,
-    is_admin,
     list_download_jobs_handler,
     list_titles_handler,
     list_tracks_handler,
@@ -65,15 +57,17 @@ from unshackle.core.api.handlers import (
     remote_login_input_handler,
     remote_logins_handler,
     remote_services_info,
+    request_policy,
     retry_download_job_handler,
     search_handler,
     server_account_regions,
-    server_accounts_allowed,
     server_config_handler,
     session_bad_key_handler,
+    session_channel_handler,
     session_create_handler,
     session_delete_handler,
     session_info_handler,
+    session_keys_handler,
     session_license_handler,
     session_logs_handler,
     session_prompt_get_handler,
@@ -87,13 +81,34 @@ from unshackle.core.api.handlers import (
     tunnel_handler,
 )
 from unshackle.core.api.sanitize import sanitize_log
+from unshackle.core.api.session_channel import close_channels
 from unshackle.core.drm import cbcs
+from unshackle.core.remote_protocol import (
+    BAD_KEY_ROUTE,
+    CHANNEL_ROUTE,
+    HEALTH_ROUTE,
+    KEYS_ROUTE,
+    LICENSE_ROUTE,
+    LOGS_ROUTE,
+    PROMPT_ROUTE,
+    SAMPLES_ROUTE,
+    SEARCH_ROUTE,
+    SEGMENT_FILTER_ROUTE,
+    SEGMENTS_ROUTE,
+    SERVICES_ROUTE,
+    SESSION_CREATE_ROUTE,
+    SESSION_ROUTE,
+    TITLES_ROUTE,
+    TRACKS_ROUTE,
+    APIErrorCode,
+)
 from unshackle.core.services import Services
 from unshackle.core.tunnel import CHECK_ROUTE as TUNNEL_CHECK_ROUTE
 from unshackle.core.tunnel import ROUTE as TUNNEL_ROUTE
 from unshackle.core.tunnel import close_tunnels
 from unshackle.core.update_checker import UpdateChecker
 from unshackle.core.utils.redact import redact_path
+from unshackle.core.wire import enum_name
 
 
 @web.middleware
@@ -150,12 +165,42 @@ def api_handler(handler: Handler) -> Handler:
     return wrapper
 
 
-async def json_body(request: web.Request) -> Any:
-    """The request's JSON body; raises INVALID_INPUT when it does not parse."""
+def categorized(handler: Handler) -> Handler:
+    """Answer an exception that is not an APIError as its category, with the route name as the operation."""
+    operation = handler.__name__
+    label = f"Error in {operation.replace('_', ' ')}"
+
+    @functools.wraps(handler)
+    async def wrapper(request: web.Request) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        except APIError:
+            raise
+        except Exception as e:
+            log.exception(label)
+            return handle_api_exception(
+                e, context={"operation": operation}, debug_mode=request.app.get("debug_api", False)
+            )
+
+    return wrapper
+
+
+MAX_LOGIN_BODY_BYTES = 8 * 1024 * 1024
+
+
+async def json_body(request: web.Request, max_size: int | None = None) -> Any:
+    """The request's JSON object; raises INVALID_INPUT when it does not parse or is not an object.
+
+    ``max_size`` replaces the body limit of the application for this read.
+    """
     try:
-        return await request.json()
+        data = await (request.clone(client_max_size=max_size) if max_size else request).json()
     except Exception as e:
         raise APIError(APIErrorCode.INVALID_INPUT, "Invalid JSON request body", details={"error": str(e)}) from e
+    if not isinstance(data, dict):
+        raise APIError(APIErrorCode.INVALID_INPUT, "The request body must be a JSON object")
+    request["json_body"] = data
+    return data
 
 
 HEARTBEAT_INTERVAL = 30.0
@@ -215,10 +260,10 @@ def heartbeat(handler: Handler) -> Handler:
 
 
 UPDATE_CHECK_TTL = 300.0
-UPDATE_CHECK: list[tuple[float, Optional[str]]] = []
+UPDATE_CHECK: list[tuple[float, str | None]] = []
 
 
-async def latest_release() -> Optional[str]:
+async def latest_release() -> str | None:
     """The newer release the update check reports, kept for ``UPDATE_CHECK_TTL`` seconds: clients poll health."""
     if UPDATE_CHECK and time.monotonic() - UPDATE_CHECK[0][0] < UPDATE_CHECK_TTL:
         return UPDATE_CHECK[0][1]
@@ -362,6 +407,7 @@ def service_details(tag: str) -> dict[str, Any]:
             else:
                 param_info["kind"] = "option"
                 param_info["opts"] = list(param.opts) if hasattr(param, "opts") else []
+                param_info["secondary_opts"] = list(getattr(param, "secondary_opts", []))
                 param_info["is_flag"] = getattr(param, "is_flag", False)
                 default = param.default
                 if callable(default) or type(default).__name__ == "Sentinel":
@@ -394,6 +440,7 @@ def service_details(tag: str) -> dict[str, Any]:
     service_data["has_drm"] = (
         getattr(service_module, "get_widevine_license", None) is not _BaseService.get_widevine_license
         or getattr(service_module, "get_playready_license", None) is not _BaseService.get_playready_license
+        or hasattr(service_module, "get_fairplay_bridge_license")
     )
 
     # Prefer the service's explicit AUTH_METHODS; otherwise infer from authenticate().
@@ -527,7 +574,8 @@ async def services(request: web.Request) -> web.Response:
     """
     try:
         service_tags = Services.get_tags()
-        allowed = get_allowed_services(request)
+        policy = request_policy(request)
+        allowed = policy.services
         if allowed is not None:
             service_tags = [t for t in service_tags if t in allowed]
         if remote := request.query.get("remote"):
@@ -540,7 +588,7 @@ async def services(request: web.Request) -> web.Response:
             service_data: dict[str, Any] = {**catalogue[tag]}
             if tag in services_module.PENDING:
                 service_data["pending_update"] = True
-            if server_accounts_allowed(request, tag) and (server_accounts := server_account_regions(tag)) is not None:
+            if policy.allows("server_accounts", tag) and (server_accounts := server_account_regions(tag)) is not None:
                 service_data["server_accounts"] = server_accounts
 
             services_info.append(service_data)
@@ -548,7 +596,7 @@ async def services(request: web.Request) -> web.Response:
         # an import error names services outside the caller's allowlist
         load_errors = (
             [redact_path(re.sub(r" \([^()]*\)$", "", err)) for err in services_module.LOAD_ERRORS]
-            if is_admin(request)
+            if policy.admin
             else []
         )
         return web.json_response({"services": services_info, "load_errors": load_errors})
@@ -559,6 +607,7 @@ async def services(request: web.Request) -> web.Response:
 
 
 @api_handler
+@categorized
 async def search(request: web.Request) -> web.Response:
     """
     Find titles from a service.
@@ -598,6 +647,9 @@ async def search(request: web.Request) -> web.Response:
               no_proxy:
                 type: boolean
                 description: Force disable all proxy use (default - false)
+              dl_params:
+                type: object
+                description: The dl track selection, in the same form as on `/api/session/create`.
               credentials:
                 type: object
                 additionalProperties: true
@@ -641,6 +693,15 @@ async def search(request: web.Request) -> web.Response:
                       url:
                         type: string
                         description: URL to the title page
+                      image:
+                        type: string
+                        description: Optional URL to artwork or a poster image for the search result
+                      entitlement:
+                        type: string
+                        description: Optional description of whether the viewer's plan includes the title
+                      channel:
+                        type: string
+                        description: Optional partner channel carrying the title
                 count:
                   type: integer
                   description: Number of results returned
@@ -655,14 +716,8 @@ async def search(request: web.Request) -> web.Response:
       '400':
         description: Invalid request
     """
-    data = await json_body(request)
-
-    try:
-        return await search_handler(data, request)
-    except Exception as e:
-        log.exception("Error in search")
-        debug_mode = request.app.get("debug_api", False)
-        return handle_api_exception(e, context={"operation": "search"}, debug_mode=debug_mode)
+    data = await json_body(request, MAX_LOGIN_BODY_BYTES)
+    return await search_handler(data, request)
 
 
 @api_handler
@@ -792,6 +847,8 @@ async def list_titles(request: web.Request) -> web.Response:
                 timestamp:
                   type: string
                   format: date-time
+      '409':
+        description: The server stops, so it ends or does not start the remote login of the request (SERVER_DRAINING)
       '422':
         description: Server error
         content:
@@ -851,7 +908,7 @@ async def list_tracks(request: web.Request) -> web.Response:
                 description: Title identifier
               wanted:
                 type: string
-                description: Specific episode/season, or song ("1-5", "2x3" for disc 2 track 3) (optional)
+                description: Specific episode/season, or song by its number in the track list ("1-5", "2x3" for disc 2 track 3) (optional)
               proxy:
                 type: string
                 description: Full proxy URI on a public host, a Control D resolver as controld://<resolver>@dns.controld.com, or a country code when the API key has server_proxy (default - None)
@@ -894,6 +951,8 @@ async def list_tracks(request: web.Request) -> web.Response:
                     cookies or cache.
       '400':
         description: Invalid request
+      '409':
+        description: The server stops, so it ends or does not start the remote login of the request (SERVER_DRAINING)
     """
     data = await json_body(request)
 
@@ -964,6 +1023,16 @@ async def download(request: web.Request) -> web.Response:
               abitrate:
                 type: integer
                 description: Audio bitrate in kbps (default - None)
+              vbitrate_range:
+                type: string
+                description: >-
+                  Video bitrate range in kbps as "MIN-MAX" (e.g., "6000-7000"). Selects the highest bitrate in the
+                  range. Cannot be used with vbitrate (default - None)
+              abitrate_range:
+                type: string
+                description: >-
+                  Audio bitrate range in kbps as "MIN-MAX" (e.g., "128-256"). Selects the highest bitrate in the
+                  range. Cannot be used with abitrate (default - None)
               range:
                 type: array
                 items:
@@ -977,11 +1046,40 @@ async def download(request: web.Request) -> web.Response:
               no_atmos:
                 type: boolean
                 description: Exclude Atmos audio tracks (default - false)
+              range_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Ranges AUTO tries in order when range is not sent: DV+HDR10+, DV+HDR10, DV, HDR10+, HDR10, VIVID,
+                  HLG, SDR. The service is asked for each, and the best one the title has wins at each resolution
+                  (default - the server's video.range_priority; [] clears it)
+              vcodec_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Video codecs AUTO prefers in order when vcodec is not sent, e.g. ["HEVC", "AVC", "OTHER"]; OTHER
+                  ranks every unlisted codec (default - the server's video.codec_priority; [] clears it)
+              acodec_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Audio formats AUTO prefers in order: ATMOS and the acodec names, e.g. ["ATMOS", "EAC3", "AAC"]
+                  (default - the server's audio.codec_priority; [] clears it)
+              audio_quality_priority:
+                type: array
+                items:
+                  type: string
+                description: >-
+                  Channel layouts AUTO prefers in order, bitrate breaking ties, e.g. ["7.1", "5.1", "2.0", "1.0"]
+                  (default - the server's audio.channel_priority; [] clears it)
               wanted:
                 type: array
                 items:
                   type: string
-                description: Wanted episodes (e.g., ["S01E01", "S01E02"]) or music tracks (e.g., ["1-5"], ["2x3"] for disc 2 track 3) (default - all)
+                description: Wanted episodes (e.g., ["S01E01", "S01E02"]) or music tracks by their number in the track list (e.g., ["1-5"], ["2x3"] for disc 2 track 3) (default - all)
               latest_episode:
                 type: boolean
                 description: Download only the single most recent episode (default - false)
@@ -989,11 +1087,27 @@ async def download(request: web.Request) -> web.Response:
                 type: integer
                 minimum: 1
                 description: Download only the N most recent episodes; overrides latest_episode (default - null)
+              max_downloads:
+                type: integer
+                minimum: 1
+                description: >-
+                  Stop after N titles have downloaded. A skipped title, or a title already in the completion archive,
+                  does not count (default - null)
               lang:
                 type: array
                 items:
                   type: string
                 description: Language for video and audio (use 'orig' for original; a '-' prefix excludes, e.g. ["all", "-es"]) (default - ["orig"])
+              language:
+                type: string
+                nullable: true
+                description: >-
+                  Language tag the service uses, such as en-GB. Without lang, a_lang or s_lang it also selects the
+                  tracks (default - services.<TAG>.default_language)
+              country:
+                type: string
+                nullable: true
+                description: Two-letter country code the service uses, such as AU (default - services.<TAG>.default_country)
               v_lang:
                 type: array
                 items:
@@ -1038,6 +1152,10 @@ async def download(request: web.Request) -> web.Response:
                 items:
                   type: string
                 description: Languages wanted for forced subtitles, implies forced_subs (a '-' prefix excludes) (default - [])
+              sdh_mode:
+                type: string
+                enum: ["off", "instead", "in_addition"]
+                description: SDH and CC subtitles; off drops them and skips Closed Caption extraction, instead keeps them in place of the plain track of their language, in_addition keeps both (default - subtitle.sdh_mode, else in_addition)
               exact_lang:
                 type: boolean
                 description: A language tag without a region never falls back to another variant; a tag with a region is always exact (default - false)
@@ -1047,6 +1165,12 @@ async def download(request: web.Request) -> web.Response:
               sub_font:
                 type: string
                 description: Font for subtitles converted to ASS, implies sub_format ASS (default - None)
+              subtitle_track_name_template:
+                type: string
+                description: Template for muxed subtitle track names, such as "{name} [{variant}]"; "" turns off subtitle.track_name_template (default - None)
+              subtitle_file_name_template:
+                type: string
+                description: Template for sidecar and no-mux subtitle file names without the extension, such as "{base}.{tag}{flag}"; "" turns off subtitle.file_name_template (default - None)
               video_only:
                 type: boolean
                 description: Only download video tracks (default - false)
@@ -1091,6 +1215,12 @@ async def download(request: web.Request) -> web.Response:
               split_audio:
                 type: boolean
                 description: Make separate output files per audio codec instead of merging all audio (default - null)
+              skip_existing:
+                type: boolean
+                description: Skip resolved variants in the caller completion archive without checking files on disk (default - false)
+              force:
+                type: boolean
+                description: Bypass the completion archive check without changing overwrite behaviour (default - false)
               skip_dl:
                 type: boolean
                 description: Skip downloading, only retrieve decryption keys (default - false)
@@ -1102,7 +1232,7 @@ async def download(request: web.Request) -> web.Response:
                 description: Export manifest, DRM init data, keys, and track info to a JSON file in the exports directory (default - false)
               cdm_only:
                 type: boolean
-                description: Only use CDM for content key retrieval (true) or only vaults (false) (default - None)
+                description: Only use CDM for content key retrieval (true) or only vaults (false). With `remote`, true licenses every track with the CDM of this server and uses no CDM or vault of the remote server (default - None)
               cdm:
                 type: string
                 description: CDM device name on the server to license with, overriding the cdm config mapping. Requires serve.cdm_overrides to allow it (default - None)
@@ -1128,7 +1258,7 @@ async def download(request: web.Request) -> web.Response:
                 oneOf:
                   - type: integer
                   - type: string
-                description: AniList ID for tagging instead of a title search, or a MyAnimeList ID as the string mal:21. Combines with one of tmdb_id, imdb_id and tvdb_id, which AniList does not know (default - None)
+                description: AniList ID for tagging instead of a title search, or a MyAnimeList ID as the string mal:21. Combines with one of tmdb_id, imdb_id and tvdb_id, which wins over the IDs mapped from AniList (default - None)
               enrich:
                 type: boolean
                 description: Overwrite show title, year and original language with the external source's. Requires one of tmdb_id, imdb_id, tvdb_id or anilist_id (default - false)
@@ -1144,6 +1274,22 @@ async def download(request: web.Request) -> web.Response:
               no_mux:
                 type: boolean
                 description: Do not mux tracks into a container file (default - false)
+              mux_video:
+                type: boolean
+                description: Mux video tracks, or save them as separate files beside the muxed file (default - muxing.mux_video, else true)
+              mux_audio:
+                type: boolean
+                description: Mux audio tracks, or save them as separate files beside the muxed file (default - muxing.mux_audio, else true)
+              mux_subtitles:
+                type: boolean
+                description: Mux subtitle tracks, or save them as sidecar files (default - muxing.mux_subtitles, else true)
+              existing_file_policy:
+                type: string
+                nullable: true
+                enum: [replace, skip, keep_both, null]
+                description: >-
+                  When an output file already exists, replace it, skip the new one, or keep both with a numbered name
+                  (default - config existing_file_policy, replace)
               include_sample:
                 type: boolean
                 description: Also cut a 60 second sample from each muxed file into a Sample folder next to it (default - false)
@@ -1205,6 +1351,10 @@ async def download(request: web.Request) -> web.Response:
                 description: >
                   Output directory for this download, relative to the server's downloads
                   directory. A path resolving outside it is rejected (default - None).
+              output_template:
+                type: string
+                nullable: true
+                description: Filename template for this job. Omitting it uses the configured template for each title kind.
               no_cache:
                 type: boolean
                 description: Bypass title cache for this download (default - false)
@@ -1448,7 +1598,7 @@ async def retry_download_job(request: web.Request) -> web.Response:
     Retry download job.
     ---
     summary: Retry download job
-    description: Enqueue a new job reusing a completed, failed, or cancelled job's service, title, and parameters
+    description: Enqueue a new job from the request that made a completed, failed, or cancelled job, checked as a new submission
     parameters:
       - name: job_id
         in: path
@@ -1469,6 +1619,10 @@ async def retry_download_job(request: web.Request) -> web.Response:
                   type: string
                 created_time:
                   type: string
+      '400':
+        description: The service or a parameter no longer passes the checks of a new submission
+      '403':
+        description: The API key may no longer run this job
       '404':
         description: Job not found
       '409':
@@ -1527,7 +1681,8 @@ async def download_job_input(request: web.Request) -> web.Response:
       Submit the answer to the prompt a running job waits on (an OTP code, a PIN, a device-code
       confirmation). The job shows the prompt in its `input_prompt` field and in its SSE `progress`
       events. The job fails if nobody answers within the prompt timeout. A job that waits for an
-      approval on another device shows a transient object in its `approval` field, which takes no answer.
+      approval on another device shows a transient object in its `approval` field, which takes no answer
+      and which a client must not keep. A login to scan with a phone also sets `qr` to the text of the QR code.
       Its owner-only `authentication` field reports redacted lifecycle states and fixed failure classes.
     parameters:
       - name: job_id
@@ -1904,12 +2059,13 @@ async def env_check(request: web.Request) -> web.Response:
 
 
 @api_handler
+@categorized
 async def session_create(request: web.Request) -> web.Response:
     """
     Make a remote session.
     ---
     summary: Make remote session
-    description: Authenticate with a service, get titles, tracks, and chapters in one call
+    description: Start provider authentication for a title, or for a sign-in-only (auth_only) session
     requestBody:
       required: true
       content:
@@ -1919,12 +2075,26 @@ async def session_create(request: web.Request) -> web.Response:
             additionalProperties: true
             required:
               - service
-              - title_id
             properties:
               service:
                 type: string
+              auth_only:
+                type: boolean
+                default: false
+                description: Start authentication without a title; the titles and tracks routes then answer 400
               title_id:
                 type: string
+                nullable: true
+                description: Required unless `auth_only` is true, and then absent or blank
+              session_id:
+                type: string
+                description: |
+                  The ID that the client gives the remote session, so that it can delete the session before
+                  this request answers. The canonical text of a version 4 UUID; the server answers any other value with
+                  INVALID_INPUT. A create of the same API key and IP with the same ID replaces the remote session of
+                  that ID. The server answers the ID of another API key or IP with FORBIDDEN. Without it the server
+                  makes the ID. A remote session with this ID ends when its client sends no request and opens no
+                  channel within 150 seconds.
               credentials:
                 type: object
                 additionalProperties: true
@@ -1950,8 +2120,8 @@ async def session_create(request: web.Request) -> web.Response:
                 type: object
                 description: |
                   The dl track selection. The service reads it from ctx.parent.params, never as
-                  service options. An absent or malformed value gets the dl default, and the
-                  server drops an unknown codec name.
+                  service options. An absent value gets the dl default; a malformed value or an
+                  unknown codec name is refused with INVALID_PARAMETERS.
                 properties:
                   lang:
                     type: array
@@ -1995,11 +2165,12 @@ async def session_create(request: web.Request) -> web.Response:
                   the request has no `service_params`
               cdm_type:
                 type: string
-                enum: [widevine, playready]
                 description: |
-                  DRM system of the client's local CDM; absent when the client has none.
+                  DRM system of the client's local CDM: `widevine`, `playready` or the id of a DRM plugin
+                  that both peers load; absent when the client has none.
                   A server CDM session loads the device of this system when the server's
-                  cdm entry for the service names both systems
+                  cdm entry for the service names both systems, unless the request sets one
+                  of the service's SERVER_DEVICE_OPTIONS: then the entry's first-listed device
               cdm_security_level:
                 type: integer
                 description: |
@@ -2009,7 +2180,7 @@ async def session_create(request: web.Request) -> web.Response:
                 type: boolean
                 description: |
                   True when the client answers CDM calls, so the service sees a stand-in for its
-                  device instead of the server's
+                  device instead of the server's. A plugin `cdm_type` gets no relay
               cdm_system_id:
                 type: integer
                 description: System ID of the client's Widevine device
@@ -2023,6 +2194,25 @@ async def session_create(request: web.Request) -> web.Response:
                 description: |
                   The client's own identity config for the service. The server takes only the keys
                   the service lists in `client_config`, and only when the client's device licenses.
+              plugins:
+                type: object
+                description: |
+                  The client's DRM plugins by id. A client that sends none gets no track list for a
+                  title with a plugin DRM track. A value over 16384 bytes of JSON, or of another
+                  shape, is INVALID_INPUT.
+                additionalProperties:
+                  type: object
+                  properties:
+                    version:
+                      type: string
+                    device:
+                      type: object
+                      additionalProperties: true
+                      description: |
+                        The plain values of the device attributes that the plugin names in
+                        `device_facts`, from the plugin device that the client licenses with.
+                        The server gives them to the service only in a remote session that the
+                        client's device licenses.
               client:
                 type: object
                 additionalProperties: true
@@ -2044,6 +2234,9 @@ async def session_create(request: web.Request) -> web.Response:
                   type: string
                 status:
                   type: string
+                auth_only:
+                  type: boolean
+                  description: Present and true for a sign-in-only session
                 server_account:
                   type: boolean
                   description: True when the server authenticated with one of its own accounts
@@ -2071,18 +2264,15 @@ async def session_create(request: web.Request) -> web.Response:
       '403':
         description: |
           SERVER_CDM_CAPPED when `quality` asks for more than the server CDM limit and the client
-          reported no local CDM
+          reported no local CDM; FORBIDDEN when another API key or IP has the `session_id`, or when a full-mode
+          `auth_only` session would sign in the server's own login without the `server_accounts` grant
+      '404':
+        description: SESSION_NOT_FOUND when a DELETE or a newer create ended the `session_id` first
       '401':
         description: Authentication failed
     """
-    data = await json_body(request)
-    try:
-        return await session_create_handler(data, request)
-    except Exception as e:
-        log.exception("Error in session create")
-        return handle_api_exception(
-            e, context={"operation": "session_create"}, debug_mode=request.app.get("debug_api", False)
-        )
+    data = await json_body(request, MAX_LOGIN_BODY_BYTES)
+    return await session_create_handler(data, request)
 
 
 @api_handler
@@ -2142,6 +2332,7 @@ async def tunnel_check(request: web.Request) -> web.Response:
 
 @api_handler
 @heartbeat
+@categorized
 async def session_titles(request: web.Request) -> web.Response:
     """
     Get titles for an authenticated remote session.
@@ -2157,24 +2348,22 @@ async def session_titles(request: web.Request) -> web.Response:
     responses:
       '200':
         description: >-
-          List of titles.
+          List of titles. For a music collection, `collection` holds the facts of the collection itself (kind,
+          title, artist, year, totals, artwork, owner and description), without those it does not have.
           After 30 s the route sends 200 and a newline every 30 s. A failure after that time
           arrives as the error body with status 200.
+      '400':
+        description: INVALID_INPUT for a sign-in-only (auth_only) session
       '404':
         description: Remote session not found
     """
     session_id = request.match_info["session_id"]
-    try:
-        return await session_titles_handler(session_id, request)
-    except Exception as e:
-        log.exception("Error in session titles")
-        return handle_api_exception(
-            e, context={"operation": "session_titles"}, debug_mode=request.app.get("debug_api", False)
-        )
+    return await session_titles_handler(session_id, request)
 
 
 @api_handler
 @heartbeat
+@categorized
 async def session_tracks(request: web.Request) -> web.Response:
     """
     Get tracks and chapters for a specific title.
@@ -2205,21 +2394,23 @@ async def session_tracks(request: web.Request) -> web.Response:
           Tracks and chapters for the title.
           After 30 s the route sends 200 and a newline every 30 s. A failure after that time
           arrives as the error body with status 200.
+      '400':
+        description: INVALID_INPUT for a sign-in-only (auth_only) session
       '404':
         description: Remote session or title not found
+      '422':
+        description: >-
+          DRM_ERROR when a track of the title needs a DRM plugin that the client did not list in
+          `plugins` when it created the remote session, or the client sent no `plugins` list.
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    try:
-        return await session_tracks_handler(data, session_id, request)
-    except Exception as e:
-        log.exception("Error in session tracks")
-        return handle_api_exception(
-            e, context={"operation": "session_tracks"}, debug_mode=request.app.get("debug_api", False)
-        )
+    return await session_tracks_handler(data, session_id, request)
 
 
 @api_handler
+@heartbeat
+@categorized
 async def session_segments(request: web.Request) -> web.Response:
     """
     Get segment URLs for selected tracks.
@@ -2248,22 +2439,20 @@ async def session_segments(request: web.Request) -> web.Response:
                 description: List of track IDs to get segment URLs for
     responses:
       '200':
-        description: Segment URLs and DRM info for each track
+        description: >-
+          Segment URLs and DRM info for each track.
+          After 30 s the route sends 200 and a newline every 30 s. A failure after that time
+          arrives as the error body with status 200.
       '404':
         description: Remote session or track not found
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    try:
-        return await session_segments_handler(data, session_id, request)
-    except Exception as e:
-        log.exception("Error in session segments")
-        return handle_api_exception(
-            e, context={"operation": "session_segments"}, debug_mode=request.app.get("debug_api", False)
-        )
+    return await session_segments_handler(data, session_id, request)
 
 
 @api_handler
+@categorized
 async def session_segment_filter(request: web.Request) -> web.Response:
     """
     Get the unwanted HLS segments for one track.
@@ -2299,13 +2488,7 @@ async def session_segment_filter(request: web.Request) -> web.Response:
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    try:
-        return await session_segment_filter_handler(data, session_id, request)
-    except Exception as e:
-        log.exception("Error in session segment filter")
-        return handle_api_exception(
-            e, context={"operation": "session_segment_filter"}, debug_mode=request.app.get("debug_api", False)
-        )
+    return await session_segment_filter_handler(data, session_id, request)
 
 
 @api_handler
@@ -2358,6 +2541,7 @@ async def session_samples(request: web.Request) -> web.Response:
 
 @api_handler
 @heartbeat
+@categorized
 async def session_license(request: web.Request) -> web.Response:
     """
     Proxy DRM license through authenticated service.
@@ -2388,8 +2572,8 @@ async def session_license(request: web.Request) -> web.Response:
                 description: Base64-encoded CDM challenge
               drm_type:
                 type: string
-                enum: [widevine, playready]
-                description: DRM type (default widevine)
+                pattern: "^[a-z][a-z0-9_]*$"
+                description: DRM type, `widevine` (default), `playready`, or the id of a DRM plugin both peers load
               is_certificate:
                 type: boolean
                 description: >-
@@ -2407,7 +2591,9 @@ async def session_license(request: web.Request) -> web.Response:
           track id the server refused to license live to the refusal details (`reason` and
           `max_height`); the client licenses those tracks with its own local CDM. A `reason` of
           `server_device` means the remote session runs on the server's device: the client reads
-          only its own vaults for that track and makes no licence.
+          only its own vaults for that track and makes no licence. `bridge_kids`, absent when empty, maps
+          each FairPlay-only track id that the server licensed through the FairPlay bridge to the KID hex
+          strings of its init segments; the client gets the content key of each of these KIDs or stops the track.
           After 30 s the route sends 200 and a newline every 30 s. A failure after that time
           arrives as the error body with status 200.
       '404':
@@ -2415,16 +2601,7 @@ async def session_license(request: web.Request) -> web.Response:
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    try:
-        return await session_license_handler(data, session_id, request)
-    except Exception as e:
-        if isinstance(e, APIError) and e.error_code is APIErrorCode.SERVER_CDM_CAPPED:
-            log.info(f"Session licence refused: {e.message}")
-        else:
-            log.exception("Error in session license")
-        return handle_api_exception(
-            e, context={"operation": "session_license"}, debug_mode=request.app.get("debug_api", False)
-        )
+    return await session_license_handler(data, session_id, request)
 
 
 @api_handler
@@ -2474,12 +2651,58 @@ async def session_bad_key(request: web.Request) -> web.Response:
 
 
 @api_handler
+async def session_keys(request: web.Request) -> web.Response:
+    """
+    Store the content keys a client proved on a track in the server vaults.
+    ---
+    summary: Store proven content keys
+    description: >-
+      The client decrypted a track and the output decoded. It sends the content keys that the server
+      did not serve to this remote session. The server stores a content key only for a KID that a
+      track of the remote session names and that no server vault holds a content key for, and never
+      a pair flagged bad. The reply is always empty.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - track_id
+              - keys
+            properties:
+              track_id:
+                type: string
+                description: The track the keys decrypted
+              keys:
+                type: object
+                description: Content key as hex, by KID as hex
+                additionalProperties:
+                  type: string
+    responses:
+      '200':
+        description: An empty object, whatever the server stored
+      '404':
+        description: Remote session not found
+    """
+    session_id = request.match_info["session_id"]
+    data = await json_body(request)
+    return await session_keys_handler(data, session_id, request)
+
+
+@api_handler
 async def session_info(request: web.Request) -> web.Response:
     """
     Get remote session info.
     ---
     summary: Remote session info
-    description: Make sure that the remote session is valid, and get metadata
+    description: Make sure that the remote session is valid, and get metadata; `auth_only` is present and true for a sign-in-only session
     parameters:
       - name: session_id
         in: path
@@ -2502,7 +2725,9 @@ async def session_delete(request: web.Request) -> web.Response:
     Delete a remote session.
     ---
     summary: Delete remote session
-    description: Clean up a remote session
+    description: >-
+      Clean up a remote session. A session that the same API key is still creating ends too, and its create request
+      then answers SESSION_NOT_FOUND.
     parameters:
       - name: session_id
         in: path
@@ -2520,12 +2745,50 @@ async def session_delete(request: web.Request) -> web.Response:
 
 
 @api_handler
+async def session_channel(request: web.Request) -> web.StreamResponse:
+    """
+    Open the remote session channel.
+    ---
+    summary: Open session channel
+    description: >-
+      A WebSocket that a --remote client holds open for its remote session. The server sends each message it
+      starts as a JSON text frame with a type field - prompt and cdm_call (each with an id), log, status, and drain
+      (with draining true or false).
+      The client answers a prompt or a CDM call with {"type": "answer", "id": <id>, "response": <text>}.
+      On attach the server first sends the log records after since, the drain state, the waiting prompts and
+      CDM calls, then the login state. The remote session does not expire while the channel is open. When the
+      server removes the remote session, it closes the channel with code 4404.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: since
+        in: query
+        required: false
+        description: Send the log records after this sequence number first (default - 0)
+        schema:
+          type: integer
+    responses:
+      '101':
+        description: WebSocket open
+      '403':
+        description: The remote session belongs to another API key
+      '404':
+        description: Remote session not found
+    """
+    return await session_channel_handler(request.match_info["session_id"], request)
+
+
+@api_handler
+@categorized
 async def session_prompt_get(request: web.Request) -> web.Response:
     """
     Poll for pending interactive prompts during authentication.
     ---
-    summary: Get auth prompt, approval, or lifecycle state
-    description: Poll for pending input, transient device approval, or redacted lifecycle state during authentication
+    summary: Get auth prompt
+    description: Poll for pending interactive prompts (OTP, device code, PIN) during remote session authentication
     parameters:
       - name: session_id
         in: path
@@ -2548,15 +2811,21 @@ async def session_prompt_get(request: web.Request) -> web.Response:
                   description: Prompt to display to the user (only when status is pending_input)
                 approval:
                   type: object
-                  nullable: true
-                  description: Transient device-approval data; never retain it in logs or history
+                  description: Transient device approval the service waits on, during or after login; never keep it in logs or history
                   properties:
                     message:
                       type: string
+                    url:
+                      type: string
+                    code:
+                      type: string
+                    expires_at:
+                      type: string
+                    qr:
+                      type: string
                 authentication:
                   type: object
-                  nullable: true
-                  description: Redacted authentication lifecycle snapshot with no free-text fields
+                  description: Redacted authentication lifecycle state with no free-text fields
                   properties:
                     state:
                       type: string
@@ -2590,16 +2859,11 @@ async def session_prompt_get(request: web.Request) -> web.Response:
         description: Remote session not found
     """
     session_id = request.match_info["session_id"]
-    try:
-        return await session_prompt_get_handler(session_id, request)
-    except Exception as e:
-        log.exception("Error in session prompt get")
-        return handle_api_exception(
-            e, context={"operation": "session_prompt_get"}, debug_mode=request.app.get("debug_api", False)
-        )
+    return await session_prompt_get_handler(session_id, request)
 
 
 @api_handler
+@categorized
 async def session_logs(request: web.Request) -> web.Response:
     """
     Drain the remote session's service log records.
@@ -2650,16 +2914,11 @@ async def session_logs(request: web.Request) -> web.Response:
         since = int(request.query.get("since", 0))
     except ValueError:
         since = 0
-    try:
-        return await session_logs_handler(session_id, since, request)
-    except Exception as e:
-        log.exception("Error in session logs")
-        return handle_api_exception(
-            e, context={"operation": "session_logs"}, debug_mode=request.app.get("debug_api", False)
-        )
+    return await session_logs_handler(session_id, since, request)
 
 
 @api_handler
+@categorized
 async def session_prompt_submit(request: web.Request) -> web.Response:
     """
     Submit a response to a pending interactive prompt.
@@ -2702,13 +2961,7 @@ async def session_prompt_submit(request: web.Request) -> web.Response:
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
-    try:
-        return await session_prompt_post_handler(data, session_id, request)
-    except Exception as e:
-        log.exception("Error in session prompt submit")
-        return handle_api_exception(
-            e, context={"operation": "session_prompt_submit"}, debug_mode=request.app.get("debug_api", False)
-        )
+    return await session_prompt_post_handler(data, session_id, request)
 
 
 @api_handler
@@ -3349,10 +3602,11 @@ async def remote_logins(request: web.Request) -> web.Response:
     summary: Remote logins in progress
     description: >
       The caller's list calls that wait on a remote_services server's login, each with the remote
-      server, service and title, and a transient `approval` object while it waits for device approval.
-      Poll it alongside a remote list-titles, list-tracks or search call; a download job exposes the
-      same transient object as `approval` and clients must not retain it. Each caller-owned login also
-      exposes a redacted `authentication` lifecycle snapshot with fixed methods and failure classes.
+      server, service and title, a transient `approval` object while it waits for a device approval,
+      and `notice`: the last lines the login logged while it waits on the user, or null. Poll it
+      alongside a remote list-titles, list-tracks or search call; a download job carries the same
+      approval as its `approval`. Clients must not keep an approval. Each login also has a redacted
+      `authentication` lifecycle state with fixed methods and failure classes, or null.
     responses:
       '200':
         description: Logins in progress
@@ -3379,16 +3633,32 @@ async def remote_logins(request: web.Request) -> web.Response:
                         type: string
                         nullable: true
                         description: What the login asks the user (an OTP, a PIN), or null
+                      notice:
+                        type: string
+                        nullable: true
+                      qr:
+                        type: string
+                        nullable: true
+                        description: The text of a QR code to scan with the prompt or notice, or null
                       approval:
                         type: object
                         nullable: true
+                        description: Transient device approval; never keep it in logs or history
                         properties:
                           message:
+                            type: string
+                          url:
+                            type: string
+                          code:
+                            type: string
+                          expires_at:
+                            type: string
+                          qr:
                             type: string
                       authentication:
                         type: object
                         nullable: true
-                        description: Redacted authentication lifecycle snapshot; see the session prompt response
+                        description: Redacted authentication lifecycle state; see the session prompt response
     """
     return await remote_logins_handler(request)
 
@@ -3432,9 +3702,9 @@ async def remote_login_input(request: web.Request) -> web.Response:
 # --remote-only server mode; full mode registers every route. setup_routes registers the
 # routes and their docs from this table, so the live routes and the docs cannot drift.
 ROUTES: list[tuple[str, str, Handler, bool]] = [
-    ("GET", "/api/health", health, True),
-    ("GET", "/api/services", services, True),
-    ("POST", "/api/search", search, True),
+    ("GET", HEALTH_ROUTE, health, True),
+    ("GET", SERVICES_ROUTE, services, True),
+    ("POST", SEARCH_ROUTE, search, True),
     ("POST", "/api/list-titles", list_titles, False),
     ("POST", "/api/list-tracks", list_tracks, False),
     ("POST", "/api/download", download, False),
@@ -3460,21 +3730,23 @@ ROUTES: list[tuple[str, str, Handler, bool]] = [
     ("POST", "/api/cdm/devices/reprovision", api_handler(reprovision_cdm_device), False),
     ("GET", "/api/remote/logins", remote_logins, False),
     ("POST", "/api/remote/logins/{login_id}/input", remote_login_input, False),
-    ("POST", "/api/session/create", session_create, True),
+    ("POST", SESSION_CREATE_ROUTE, session_create, True),
     ("GET", TUNNEL_ROUTE, tunnel, True),
     ("GET", TUNNEL_CHECK_ROUTE, tunnel_check, True),
-    ("GET", "/api/session/{session_id}/titles", session_titles, True),
-    ("POST", "/api/session/{session_id}/tracks", session_tracks, True),
-    ("POST", "/api/session/{session_id}/segments", session_segments, True),
-    ("POST", "/api/session/{session_id}/segment_filter", session_segment_filter, True),
-    ("POST", "/api/session/{session_id}/samples", session_samples, True),
-    ("POST", "/api/session/{session_id}/license", session_license, True),
-    ("POST", "/api/session/{session_id}/keys/bad", session_bad_key, True),
-    ("GET", "/api/session/{session_id}/logs", session_logs, True),
-    ("GET", "/api/session/{session_id}/prompt", session_prompt_get, True),
-    ("POST", "/api/session/{session_id}/prompt", session_prompt_submit, True),
-    ("GET", "/api/session/{session_id}", session_info, True),
-    ("DELETE", "/api/session/{session_id}", session_delete, True),
+    ("GET", TITLES_ROUTE, session_titles, True),
+    ("POST", TRACKS_ROUTE, session_tracks, True),
+    ("POST", SEGMENTS_ROUTE, session_segments, True),
+    ("POST", SEGMENT_FILTER_ROUTE, session_segment_filter, True),
+    ("POST", SAMPLES_ROUTE, session_samples, True),
+    ("POST", LICENSE_ROUTE, session_license, True),
+    ("POST", KEYS_ROUTE, session_keys, True),
+    ("POST", BAD_KEY_ROUTE, session_bad_key, True),
+    ("GET", LOGS_ROUTE, session_logs, True),
+    ("GET", PROMPT_ROUTE, session_prompt_get, True),
+    ("POST", PROMPT_ROUTE, session_prompt_submit, True),
+    ("GET", CHANNEL_ROUTE, session_channel, True),
+    ("GET", SESSION_ROUTE, session_info, True),
+    ("DELETE", SESSION_ROUTE, session_delete, True),
 ]
 
 DASHBOARD_ROUTES: list[tuple[str, str, Handler, bool]] = [
@@ -3510,13 +3782,19 @@ def setup_routes(
         "POST": router.add_post,
         "DELETE": router.add_delete,
     }
-    api_routes = [r for r in ROUTES if r[1] == "/api/health"] if cdm_only else ROUTES
+    api_routes = [r for r in ROUTES if r[1] == HEALTH_ROUTE] if cdm_only else ROUTES
     for method, path, handler, remote in api_routes + (DASHBOARD_ROUTES if dashboard else []):
         if remote_only and not remote:
             continue
         add[method](path, handler)
     app.on_response_prepare.append(generic_server_header)
     app.on_shutdown.append(close_tunnels)
+    app.on_shutdown.append(close_channels)
+    app["relay_stop"] = RelayStop()
+    app.on_shutdown.append(end_remote_pool)
+    app.on_shutdown.append(shutdown_download_manager)
+    app.on_shutdown.append(close_event_streams)
+    app.on_cleanup.append(close_remote_pool)
 
 
 async def generic_server_header(request: web.Request, response: web.StreamResponse) -> None:

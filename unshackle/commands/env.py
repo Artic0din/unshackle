@@ -3,7 +3,6 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional
 
 import click
 from rich.padding import Padding
@@ -14,7 +13,7 @@ from unshackle.core.config import POSSIBLE_CONFIG_PATHS, config, config_path
 from unshackle.core.console import console, listing_table, print_wide
 from unshackle.core.constants import context_settings
 from unshackle.core.services import Services, load_all
-from unshackle.core.temp import TASK_PREFIX, is_stale
+from unshackle.core.temp import SLOTS_DIR, TASK_PREFIX, is_stale
 
 
 def get_dependencies() -> list[dict]:
@@ -159,7 +158,8 @@ def get_dependencies() -> list[dict]:
 def clear_directory(path: Path) -> tuple[int, int]:
     """Delete a directory's contents, returning (files_removed, freed_bytes). Recreates the dir.
 
-    Skips task directories that belong to a running download.
+    Skips task directories that belong to a running download, and the processing slots: a slot's lock file only
+    holds its slot while the file is there.
     """
     files_count = 0
     freed_bytes = 0
@@ -167,6 +167,8 @@ def clear_directory(path: Path) -> tuple[int, int]:
         for entry in path.iterdir():
             is_real_dir = entry.is_dir() and not entry.is_symlink()
             if is_real_dir and entry.name.startswith(TASK_PREFIX) and not is_stale(entry):
+                continue
+            if is_real_dir and entry.name == SLOTS_DIR:
                 continue
             if is_real_dir:
                 for child in entry.glob("**/*"):
@@ -419,7 +421,7 @@ def clear() -> None:
 
 @clear.command()
 @click.argument("service", type=str, required=False)
-def cache(service: Optional[str]) -> None:
+def cache(service: str | None) -> None:
     """Clear the environment cache directory."""
     log = logging.getLogger("env")
     cache_dir = config.directories.cache
