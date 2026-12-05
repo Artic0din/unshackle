@@ -1,7 +1,9 @@
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from stat import S_IMODE
 from threading import Barrier, Event
 from typing import Any
 
@@ -56,7 +58,7 @@ def test_unix_timestamp_is_absolute_also_when_it_is_in_the_past(offset: int) -> 
 
 
 def test_iso_string_with_utc_offset_becomes_naive_local_time() -> None:
-    moment = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+    moment = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
     expected = datetime.fromtimestamp(moment.timestamp())
     assert Cacher.resolve_datetime(moment.isoformat()) == expected
     assert Cacher.resolve_datetime(moment.strftime("%Y-%m-%dT%H:%M:%SZ")) == expected
@@ -79,6 +81,14 @@ def test_expired_jwt_is_stored_as_expired(cache: Cacher) -> None:
     entry = cache.get("key")
     entry.set(jwt.encode({"exp": int(time.time()) - 60}, "k" * 32, algorithm="HS256"))
     assert entry.expired
+
+
+def test_jwt_without_exp_is_stored_with_no_expiration(cache: Cacher) -> None:
+    token = jwt.encode({"sub": "user"}, "k" * 32, algorithm="HS256")
+    cache.get("key").set(token)
+    stored = cache.get("key")
+    assert stored.data == token
+    assert stored.expiration is None
 
 
 def test_expiration_survives_a_change_of_time_zone(cache: Cacher, zone) -> None:  # type: ignore[no-untyped-def]
@@ -146,3 +156,25 @@ def test_concurrent_writes_leave_a_readable_cache(cache: Cacher, monkeypatch: py
         list(executor.map(lambda value: cache.get("key").set(value), values))
 
     assert cache.get("key").data in values
+
+
+def test_replacing_a_private_cache_keeps_it_private(tmp_path: Path) -> None:
+    target = tmp_path / "session.json"
+    target.write_bytes(b"old")
+    target.chmod(0o600)
+    previous = os.umask(0o022)
+    try:
+        cacher.write_cache_file(target, b"new")
+    finally:
+        os.umask(previous)
+
+    assert target.read_bytes() == b"new"
+    assert S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_a_cache_name_at_the_filesystem_limit_still_writes(tmp_path: Path) -> None:
+    target = tmp_path / ("k" * 255)
+
+    cacher.write_cache_file(target, b"data")
+
+    assert target.read_bytes() == b"data"

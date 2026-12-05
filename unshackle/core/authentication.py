@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import Enum
-from typing import Any, Literal, Mapping, Optional, get_args
+from enum import StrEnum
+from typing import Any, Literal, get_args
 
 AuthMethod = Literal["cookies", "credentials", "pairing"]
 AUTH_METHODS = frozenset(get_args(AuthMethod))
 
 
-class AuthenticationState(str, Enum):
+class AuthenticationState(StrEnum):
     """A provider authentication lifecycle state safe to expose to clients."""
 
     READY = "ready"
@@ -27,7 +28,7 @@ class AuthenticationState(str, Enum):
     ERROR = "error"
 
 
-class AuthenticationFailure(str, Enum):
+class AuthenticationFailure(StrEnum):
     """Coarse failure classes that never contain provider error text."""
 
     AUTHENTICATION_REJECTED = "authentication_rejected"
@@ -56,13 +57,13 @@ class AuthenticationObservation:
     """A structured lifecycle snapshot with no free-text or secret-bearing fields."""
 
     state: AuthenticationState
-    method: Optional[AuthMethod] = None
+    method: AuthMethod | None = None
     available_methods: tuple[AuthMethod, ...] = ()
-    next_method: Optional[AuthMethod] = None
-    failure: Optional[AuthenticationFailure] = None
+    next_method: AuthMethod | None = None
+    failure: AuthenticationFailure | None = None
 
     def __post_init__(self) -> None:
-        def valid_method(method: Optional[str]) -> bool:
+        def valid_method(method: str | None) -> bool:
             return method is None or method in AUTH_METHODS
 
         if not isinstance(self.state, AuthenticationState):
@@ -101,7 +102,7 @@ class AuthenticationObservation:
         return self.state in TERMINAL_AUTHENTICATION_STATES
 
     @property
-    def active_method(self) -> Optional[AuthMethod]:
+    def active_method(self) -> AuthMethod | None:
         return self.next_method or self.method
 
     def to_dict(self) -> dict[str, Any]:
@@ -138,3 +139,12 @@ class AuthenticationObservation:
             )
         except (KeyError, TypeError, ValueError):
             raise ValueError("Invalid authentication observation") from None
+
+
+def failure_after(previous: AuthenticationObservation | None) -> AuthenticationFailure:
+    """The failure class of a login that failed after *previous*: an expired or rejected session stays a rejection."""
+    rejected = previous is not None and previous.state in (
+        AuthenticationState.SESSION_EXPIRED,
+        AuthenticationState.SESSION_REJECTED,
+    )
+    return AuthenticationFailure.AUTHENTICATION_REJECTED if rejected else AuthenticationFailure.APPLICATION

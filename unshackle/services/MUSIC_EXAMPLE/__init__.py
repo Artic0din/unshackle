@@ -4,7 +4,7 @@ import re
 from collections.abc import Generator
 from datetime import datetime
 from http.cookiejar import CookieJar
-from typing import Any, Optional
+from typing import Any
 
 import click
 
@@ -70,8 +70,8 @@ class MUSIC_EXAMPLE(Service):
 
     # ALIASES: extra CLI tags that resolve to this service (e.g. `dl MUSICEX ...`).
     ALIASES = ("MUSICEX", "MUSICDOMAIN")
-    # GEOFENCE: regions required; the framework warns/blocks if proxy region mismatches.
-    GEOFENCE = ("US", "UK")
+    # GEOFENCE: regions required; the framework warns if the proxy exit region is not one of them.
+    GEOFENCE = ("US", "GB")
     # GEOBLOCK: the negative form; regions where the service refuses to work, all others allowed.
     # GEOBLOCK = ("GB",)
     # TITLE_RE: named groups (?P<...>) parsed in get_titles(). Accepts URL or bare id.
@@ -119,9 +119,9 @@ class MUSIC_EXAMPLE(Service):
         # the framework applies to whatever get_tracks() returns.
 
         if self.config is None:
-            raise EnvironmentError("config.yaml is missing for this service.")
+            raise OSError("config.yaml is missing for this service.")
 
-    def authenticate(self, cookies: Optional[CookieJar] = None, credential: Optional[Credential] = None) -> None:
+    def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
         # Loads the cookie jar into self.session and stores self.credential.
         super().authenticate(cookies, credential)
 
@@ -135,7 +135,7 @@ class MUSIC_EXAMPLE(Service):
             self.log.info(" + Using cached tokens")
         else:
             if not credential:
-                raise EnvironmentError("Service requires Credentials.")
+                raise OSError("Service requires Credentials.")
             token = self.session.post(
                 url=self.config["endpoints"]["login"],
                 data={"username": credential.username, "password": credential.password},
@@ -242,11 +242,9 @@ class MUSIC_EXAMPLE(Service):
             kind="discography",
             title=f"{artist['name']} Discography",
             artist=artist["name"],
-            # These are the header rows the helper would fill from the FIRST song,
-            # which is one album's answer and wrong for a discography. A None does not
-            # blank a row: the renderer falls back to the first song for the title,
-            # the artist and the year, so only the counts and the duration below are
-            # really the collection's to state.
+            # A discography has no year. The header reads a fact off the first song only
+            # when all songs share one album and album artist, so the None here means no
+            # Year row.
             year=None,
             total_tracks=len(discography),
             total_discs=1,
@@ -343,10 +341,12 @@ class MUSIC_EXAMPLE(Service):
             # each track, plus `unavailable_reason` for a "Skipped:" line in place of it.
             # The tagger takes `release_date`, `composer`, `service` and the id/url pairs.
             data={
-                # Audio has no bit_depth or sample_rate field, so the human-readable
-                # quality string lives here. The renderer parses "24-bit"/"96 kHz" out
-                # of it to decide the Hi-Res badge, and it becomes the COMMENT tag.
+                # The human-readable quality string; it becomes the COMMENT tag.
                 "quality": first_text(track.get("qualityLabel")),
+                # Bits per sample and Hz. The renderer decides the Hi-Res badge from
+                # these, and shows "24-bit / 96 kHz" when `quality` is empty.
+                "bit_depth": track.get("bitDepth"),
+                "sample_rate": track.get("sampleRate"),
                 # `duration_seconds` reads seconds or milliseconds, because an API that
                 # calls the field `durationMs` is as common as one that does not.
                 "duration": duration_seconds(track.get("durationMs")),
@@ -370,7 +370,7 @@ class MUSIC_EXAMPLE(Service):
             },
         )
 
-    def get_lyrics(self, track: dict) -> Optional[str]:
+    def get_lyrics(self, track: dict) -> str | None:
         response = self.session.get(
             url=self.config["endpoints"]["lyrics"].format(track_id=track["id"]),
             params={"token": self.token},
@@ -385,8 +385,8 @@ class MUSIC_EXAMPLE(Service):
         This is the whole music contract. Do not pick the best format here: hand the
         framework every option the account can fetch and let its normal audio
         selection (-a/--acodec, --abitrate, sort_audio, select_best_audio) choose.
-        Since Audio has no bit_depth or sample_rate, `bitrate` is what separates a
-        24-bit FLAC from a 16-bit FLAC, and it is what sort_audio ranks them by.
+        `bitrate` is what sort_audio ranks two FLAC options by; `bit_depth` and
+        `sample_rate` tell the user which is the 24-bit one.
 
         MIGRATING FROM THE OLD MODEL: a music service used to return exactly one Audio
         track and do its own quality fallback inside an overridden Audio.download().
@@ -429,10 +429,10 @@ class MUSIC_EXAMPLE(Service):
                     # constant-bitrate AAC; use `--abitrate-range` for a FLAC.
                     bitrate=stream["bitrate"],
                     channels=stream.get("channels", 2),
-                    # `name` is the human-readable quality label. Audio has no
-                    # bit_depth or sample_rate, so this is the only place a user reads
-                    # "24-bit / 96 kHz" in the Available Tracks listing.
-                    name=first_text(stream.get("qualityLabel")) or None,
+                    # Bits per sample and Hz, as ints. The Available Tracks listing shows them as
+                    # "24-bit / 96 kHz", so do not write that into `name` as well.
+                    bit_depth=stream.get("bitDepth"),
+                    sample_rate=stream.get("sampleRate"),
                     # A Track must have a language even where the catalogue gives none.
                     # build_song falls back to the BCP-47 "undetermined" tag for that
                     # reason, so mirror it here rather than guessing at English; a

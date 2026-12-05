@@ -20,6 +20,9 @@ serve:
 ```
 
 Without `dashboard.key` the server does not register the routes, and they answer `404`.
+A config reload that removes the dashboard key closes the dashboard: the routes answer `404` and
+an open `/api/dashboard/events` connection ends. To add a dashboard key to a server that started
+without one, restart it.
 `serve --no-key` turns off user authentication only; the dashboard key stays required.
 Once the dashboard key is set, every `/api/dashboard/` request must carry it in
 `X-Secret-Key`.
@@ -69,8 +72,8 @@ characters of the API key.
 ## Event stream
 
 `/api/dashboard/events` sends a `stats` event (the same body as `/status`) on connect and
-then every 5 seconds, so the connection stays alive and the counters stay current. Between
-those it sends:
+then every 5 seconds, so the connection stays alive and the counters stay current. The server
+closes the connection when it stops. Between those it sends:
 
 | Event | Data |
 |-------|------|
@@ -231,9 +234,10 @@ entry under `serve.tiers`, or a `rate_limit` that is not a positive whole number
 server at startup, because the alternative is an API key that silently gets no limit. The rate
 limit never applies to the dashboard key, and never to `/api/health`.
 
-A remote client polls `GET /api/session/<id>/prompt` while its requests run, and each poll counts
-against its key: every 0.5 seconds with a local CDM (CDM calls need it), every 15 seconds without
-one (device approvals only). Budget a `rate_limit` for the first case accordingly.
+A remote client without its remote session channel polls `GET /api/session/<id>/prompt` while its
+requests run, and each poll counts against its key: every 0.5 seconds with a local CDM (CDM calls
+need it), every 15 seconds without one (device approvals only). Budget a `rate_limit` for the first
+case accordingly.
 
 ## Services
 

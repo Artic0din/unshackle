@@ -5,6 +5,7 @@ for the hardcoded-message TypeError footgun), and tool_run logging."""
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,58 @@ def test_log_event_emits_with_level_message_and_context(debug_log: Path):
     assert e["level"] == "INFO"
     assert e["message"] == "did it"
     assert e["context"] == {"count": 3}
+
+
+def test_an_entry_masks_secret_values_and_local_paths(debug_log: Path):
+    values = {"url": "https://h/x?access_token=T1", "password": "P1", "key": "K1", "file": f"{Path.home()}/a.txt"}
+    log_event("masked_event", message="token=T1", context=values)
+
+    masked = find(read_entries(debug_log), "masked_event")
+    assert masked["message"] == "token=***"
+    assert masked["context"] == {"url": "redacted", "password": "[REDACTED]", "key": "[REDACTED]", "file": "~/a.txt"}
+
+
+def test_a_value_too_deep_for_the_log_never_raises(debug_log: Path):
+    deep: list = []
+    for _ in range(5000):
+        deep = [deep]
+    log_event("deep_event", context={"body": deep})
+    log_event("after_event")
+
+    assert find(read_entries(debug_log), "after_event")
+
+
+def test_a_body_after_close_writes_no_file(debug_log: Path):
+    logger = get_debug_logger()
+    assert logger.write_body(logger.body_number(), ["GET", "h", "a"], ".txt", b"first") == "0001_GET_h_a.txt"
+    close_debug_logger()
+
+    assert logger.write_body(logger.body_number(), ["GET", "h", "b"], ".txt", b"late") is None
+    assert [p.name for p in debug_log.with_suffix("").iterdir()] == ["0001_GET_h_a.txt"]
+
+
+def test_a_body_file_of_an_earlier_run_is_never_overwritten(debug_log: Path):
+    folder = debug_log.with_suffix("")
+    folder.mkdir()
+    (folder / "0001_GET_h_a.txt").write_bytes(b"earlier")
+    logger = get_debug_logger()
+
+    assert logger.write_body(logger.body_number(), ["GET", "h", "a"], ".txt", b"later") is None
+    assert (folder / "0001_GET_h_a.txt").read_bytes() == b"earlier"
+
+
+def test_body_numbers_stay_unique_across_threads(debug_log: Path):
+    logger = get_debug_logger()
+    numbers: list[int] = []
+    threads = [
+        threading.Thread(target=lambda: numbers.extend(logger.body_number() for _ in range(200))) for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(numbers) == list(range(1, 1601))
 
 
 def test_log_event_noop_when_disabled():
@@ -196,6 +249,25 @@ def test_logged_content_url_is_collapsed_on_disk(debug_log: Path):
         ("https://u:p@h/x", "https://***@h/x"),
         ("https://h/x?token=abc&q=1", "https://h/x?token=***&q=1"),
         ("https://h/x?password=p", "https://h/x?password=***"),
+        ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic ***"),
+        ('{"authorization": "Bearer abc.def"}', '{"authorization": "Bearer ***"}'),
+        (
+            'Authorization: Digest username="bob", realm="a, b", nonce="n1", qop=auth, response="6629fae4", cnonce="c1"',
+            "Authorization: Digest ***",
+        ),
+        (
+            "{'Authorization': 'Digest username=\"bob\", response=\"6629fae4\"'}",
+            "{'Authorization': 'Digest ***'}",
+        ),
+        (
+            '{"Authorization": "Digest username=\\"bob\\", response=\\"6629fae4\\""}',
+            '{"Authorization": "Digest ***"}',
+        ),
+        (
+            'Authorization: Digest username="CORP\\bob", response="6629fae4"',
+            "Authorization: Digest ***",
+        ),
+        ("Authorization: Bearer abc, then more", "Authorization: Bearer ***, then more"),
         ("nothing secret here", "nothing secret here"),
     ],
 )
