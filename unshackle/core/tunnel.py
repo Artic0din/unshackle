@@ -31,6 +31,7 @@ import certifi
 import requests
 from aiohttp import WSCloseCode, WSMsgType, web
 from multidict import CIMultiDict
+from yarl import URL
 
 log = logging.getLogger("tunnel")
 
@@ -451,6 +452,17 @@ def env_proxy(url: str) -> str | None:
     return requests.utils.prepend_scheme_if_needed(proxy, "http") if proxy else None
 
 
+async def env_proxy_hop(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType) -> aiohttp.ClientResponse:
+    """Session middleware that gives each request, and each redirect hop of it, the proxy ``env_proxy`` picks.
+
+    aiohttp keeps an explicit ``proxy=`` for every redirect hop, where requests picks the proxy again for each one.
+    Looked up on every attempt too, as a network or VPN change can change the system proxy.
+    """
+    proxy = await asyncio.to_thread(env_proxy, str(req.url))
+    req.update_proxy(URL(proxy) if proxy else None, None, None)
+    return await handler(req)
+
+
 @functools.cache
 def tls_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
@@ -593,12 +605,11 @@ class TunnelClient:
 
     async def connect(self) -> None:
         backoff = 1
-        async with aiohttp.ClientSession(headers=self.headers) as http:
+        async with aiohttp.ClientSession(headers=self.headers, middlewares=(env_proxy_hop,)) as http:
             while True:
                 try:
                     url = f"{self.url}?id={self.id}" if self.id else self.url
-                    proxy = await asyncio.to_thread(env_proxy, self.url)  # again on each attempt, like the channel
-                    async with http.ws_connect(url, heartbeat=HEARTBEAT, max_msg_size=MAX_MESSAGE, proxy=proxy) as ws:
+                    async with http.ws_connect(url, heartbeat=HEARTBEAT, max_msg_size=MAX_MESSAGE) as ws:
                         hello = await ws.receive_json(timeout=15)
                         self.id = hello["id"]
                         self.ready.set()

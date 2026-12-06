@@ -811,3 +811,56 @@ def test_a_proxy_without_a_scheme_carries_the_channel_and_the_tunnel(
             tunnel.stop()
     finally:
         service.close()
+
+
+def test_a_redirect_takes_the_proxy_of_its_own_target(
+    server: SimpleNamespace, proxy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each redirect hop gets the proxy for its own URL, as requests picks it, not the proxy of the first hop.
+
+    The server URL is a direct loopback redirector in NO_PROXY, and each request is sent on to the proxy-only host.
+    """
+    writers: list[asyncio.StreamWriter] = []
+
+    async def redirect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writers.append(writer)
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+            length = next(
+                (int(v) for k, _, v in (h.partition(":") for h in head.split("\r\n")) if k.lower() == "content-length"),
+                0,
+            )
+            await reader.readexactly(length)
+            target = head.split(" ", 2)[1]
+            writer.write(
+                f"HTTP/1.1 308 Permanent Redirect\r\nLocation: {proxy.server_url}{target}\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n".encode()
+            )
+            await writer.drain()
+        except (OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    redirector = on_loop(server, asyncio.start_server(redirect, "127.0.0.1", 0))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    service = make_client(f"http://127.0.0.1:{redirector.sockets[0].getsockname()[1]}")
+    try:
+        service.authenticate()
+        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
+        assert through(proxy, "GET", CHANNEL_ROUTE.format(session_id=service._session_id))
+        tunnel = start_tunnel(service.client)
+        try:
+            assert tunnel.id
+            assert through(proxy, "GET", TUNNEL_ROUTE)
+        finally:
+            tunnel.stop()
+    finally:
+        service.close()
+
+        async def stop() -> None:
+            redirector.close()
+            for w in writers:
+                w.close()
+
+        on_loop(server, stop())
