@@ -1481,6 +1481,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#nfo" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        nfo
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#hdr10plus_probe" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2477,6 +2488,17 @@
     <span class="md-ellipsis">
       
         existing_file_policy
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#nfo" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        nfo
       
     </span>
   </a>
@@ -3536,6 +3558,46 @@ A directory at the destination stops the run instead of being replaced.
 </table>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="nt">existing_file_policy</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">keep_both</span>
 </span></code></pre></div>
+<h2 id="nfo"><code>nfo</code><a class="headerlink" href="#nfo" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Type:</strong> <code>dict</code> &nbsp;·&nbsp; <strong>Default:</strong> every key <code>false</code></li>
+</ul>
+<p>Write Kodi, Jellyfin, Emby and Plex <code>.nfo</code> metadata files, and optionally artwork, beside each muxed movie and episode.
+Samples, <code>--no-mux</code> track files and songs get none.
+<code>--nfo</code> or <code>--no-nfo</code> overrides <code>enabled</code> for one run.</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Writes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>enabled</code></td>
+<td><code>&lt;video name&gt;.nfo</code>: a <code>&lt;movie&gt;</code> with the title, year, plot and the run's TMDB, IMDb and TVDB IDs, or an <code>&lt;episodedetails&gt;</code> with the episode title, show title, season, episode, air date and plot.</td>
+</tr>
+<tr>
+<td><code>tvshow_nfo</code></td>
+<td><code>tvshow.nfo</code> with the show title, year and IDs, in the show folder: the folder the series folder template names with <code>{title}</code>, or the title folder when no folder template is set. A template with no such folder, or one below a folder that holds a variable, writes none.</td>
+</tr>
+<tr>
+<td><code>artwork</code></td>
+<td>The image a service gives as <code>cover_url</code>: <code>&lt;video name&gt;-poster</code> for a movie, <code>&lt;video name&gt;-thumb</code> for an episode. A <code>series_cover_url</code> becomes <code>poster</code> in the show folder.</td>
+</tr>
+</tbody>
+</table>
+<p>The <code>.nfo</code> and the poster or thumb follow <a href="#existing_file_policy"><code>existing_file_policy</code></a>, also beside a video that <code>skip</code> left.
+Each file gets the read permissions of its video.
+<code>tvshow.nfo</code> and the show <code>poster</code> are only written when the show folder has none.
+Artwork comes from a new HTTPS request that carries no service cookies, headers, <code>.netrc</code> login or proxy.
+Only a JPEG, PNG or WebP image of at most 12 MiB, fetched within 60 seconds, is saved.
+A sidecar that cannot be fetched or written logs a warning, and the download still succeeds.</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="nt">nfo</span><span class="p">:</span>
+</span><span id="__span-16-2"><a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a><span class="w">  </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-16-3"><a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a><span class="w">  </span><span class="nt">tvshow_nfo</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-16-4"><a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a><span class="w">  </span><span class="nt">artwork</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span></code></pre></div>
 <h2 id="hdr10plus_probe"><code>hdr10plus_probe</code><a class="headerlink" href="#hdr10plus_probe" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Type:</strong> <code>bool</code> &nbsp;·&nbsp; <strong>Default:</strong> <code>true</code></li>
@@ -3587,7 +3649,7 @@ fragment, plus the playlist of an HLS track or the header of a one-file track. A
 saved as a local file needs no request. When a server sends the whole file for a request from byte 0, unshackle
 reads only the first 64 KiB and closes the connection. The probes run in
 parallel, with no more at a time than <code>--workers</code> (or <code>dl.workers</code>) sets for a track download.</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="nt">hdr10plus_probe</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="nt">hdr10plus_probe</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span></code></pre></div>
 <p>A remote server probes its tracks before it sends them, so the setting on the server applies to
 remote sessions and to the REST API.</p>
@@ -3620,7 +3682,7 @@ same peak and letterbox area. They differ in the scene average, which the TV use
 </tr>
 </tbody>
 </table>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="nt">generate_dv_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v29</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-18-1"><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a><span class="nt">generate_dv_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v29</span>
 </span></code></pre></div>
 <p>Dolby Vision that unshackle measures from the decoded video uses its measured average in all modes.
 <code>v40</code> raises the lowest average to about 10 nits, and <code>legacy</code> is the same as <code>v29</code>.</p>
