@@ -58,6 +58,7 @@ from unshackle.core.remote_protocol import (
     HEALTH_ROUTE,
     KEYS_ROUTE,
     LICENSE_ROUTE,
+    RELEASE_ROUTE,
     SAMPLES_ROUTE,
     SEARCH_ROUTE,
     SEGMENT_FILTER_ROUTE,
@@ -76,6 +77,7 @@ from unshackle.core.remote_protocol import (
     LicenseReply,
     LicenseRequest,
     LicensingMode,
+    PlaybackRelease,
     SegmentFilterReply,
     SegmentFilterRequest,
     SegmentsRequest,
@@ -92,7 +94,7 @@ from unshackle.core.remote_protocol import (
 from unshackle.core.run_plan import session_request
 from unshackle.core.search_result import OPTIONAL_SEARCH_FIELDS, SearchResult
 from unshackle.core.session import MAX_BACKOFF, record_requests
-from unshackle.core.title_source import HeldKeys, KeyArrival, KeyBatch, TitleSource
+from unshackle.core.title_source import HeldKeys, KeyArrival, KeyBatch, PlaybackOutcome, TitleSource
 from unshackle.core.titles import Title_T, Titles_T, remap_titles
 from unshackle.core.titles.episode import Episode, Series
 from unshackle.core.titles.movie import Movies
@@ -1986,6 +1988,22 @@ class RemoteService(TitleSource):
                 click.ClickException(f"The remote server sent no valid licence for track {track.id}"),
                 APIErrorCode.DRM_ERROR,
             ) from None
+
+    def release_playback(self, title: Title_T, outcome: PlaybackOutcome) -> None:
+        """Have the service on the server release the playback of ``title``.
+
+        A lost remote session or a server without the route released it already or cannot, so neither raises.
+        """
+        title_id = str(title.id)
+        session_id = self._session_id
+        if session_id is None or title_id not in self._tracks_by_title:
+            return
+        release = PlaybackRelease(title_id=self._title_alias.get(title_id, title_id), outcome=outcome)
+        try:
+            with quiet():
+                self.client.post(RELEASE_ROUTE.format(session_id=session_id), release)
+        except (Exception, RemoteError) as e:
+            self.log.debug(f"The server did not release the playback of {title}: {e}")
 
     def close(self) -> None:
         """End the remote session for good. dl, the job worker and the relay pool all end it here."""
