@@ -773,14 +773,41 @@ def test_a_tunnel_reaches_a_proxy_only_server_through_the_environment_proxy(prox
         tunnel.stop()
 
 
+@pytest.mark.parametrize("bypass", ["host", "host and port", "network"])
 def test_no_proxy_keeps_the_channel_off_the_environment_proxy(
-    server: SimpleNamespace, proxy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    server: SimpleNamespace, proxy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, bypass: str
 ) -> None:
-    monkeypatch.setenv("NO_PROXY", urlsplit(server.url).hostname or "")
-    service = make_client(server.url)
+    """NO_PROXY bypasses the proxy as requests reads it for the HTTP calls: by host, host and port, or IPv4 network."""
+    url = (
+        server.url.replace("127.0.0.1", "localhost") if bypass == "host and port" else server.url
+    )  # requests matches a port by name only
+    address = urlsplit(url)
+    monkeypatch.setenv(
+        "NO_PROXY", {"host": address.hostname, "host and port": address.netloc, "network": "127.0.0.0/8"}[bypass]
+    )
+    service = make_client(url)
     try:
         service.authenticate()
         assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
     finally:
         service.close()
     assert proxy.seen == []
+
+
+def test_a_proxy_without_a_scheme_carries_the_channel_and_the_tunnel(
+    proxy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """requests reads a bare host:port proxy as http://, so the WebSockets do too."""
+    monkeypatch.setenv("HTTP_PROXY", proxy.url.removeprefix("http://"))
+    service = make_client(proxy.server_url)
+    try:
+        service.authenticate()
+        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
+        tunnel = start_tunnel(service.client)
+        try:
+            assert tunnel.id
+            assert through(proxy, "GET", TUNNEL_ROUTE)
+        finally:
+            tunnel.stop()
+    finally:
+        service.close()

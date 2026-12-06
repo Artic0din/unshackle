@@ -28,6 +28,7 @@ from urllib.parse import unquote, urlsplit
 
 import aiohttp
 import certifi
+import requests
 from aiohttp import WSCloseCode, WSMsgType, web
 from multidict import CIMultiDict
 
@@ -440,6 +441,16 @@ async def connect_proxied(proxy: str, host: str, port: int) -> tuple[asyncio.Str
     return reader, writer
 
 
+def env_proxy(url: str) -> str | None:
+    """The environment proxy for a WebSocket to ``url``, as requests picks it for the HTTP calls to the same server.
+
+    requests matches NO_PROXY by host and port and by IPv4 network, and reads a bare host:port proxy as http://,
+    where aiohttp's own environment lookup does neither.
+    """
+    proxy = requests.utils.select_proxy(url, requests.utils.get_environ_proxies(url))
+    return requests.utils.prepend_scheme_if_needed(proxy, "http") if proxy else None
+
+
 @functools.cache
 def tls_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
@@ -582,12 +593,12 @@ class TunnelClient:
 
     async def connect(self) -> None:
         backoff = 1
-        # trust_env: the same HTTP(S)_PROXY and NO_PROXY as the requests session of the HTTP calls
-        async with aiohttp.ClientSession(headers=self.headers, trust_env=True) as http:
+        async with aiohttp.ClientSession(headers=self.headers) as http:
             while True:
                 try:
                     url = f"{self.url}?id={self.id}" if self.id else self.url
-                    async with http.ws_connect(url, heartbeat=HEARTBEAT, max_msg_size=MAX_MESSAGE) as ws:
+                    proxy = await asyncio.to_thread(env_proxy, self.url)  # again on each attempt, like the channel
+                    async with http.ws_connect(url, heartbeat=HEARTBEAT, max_msg_size=MAX_MESSAGE, proxy=proxy) as ws:
                         hello = await ws.receive_json(timeout=15)
                         self.id = hello["id"]
                         self.ready.set()

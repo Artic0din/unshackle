@@ -39,7 +39,7 @@ from unshackle.core.remote_protocol import (
     LogRecord,
 )
 from unshackle.core.remote_service import RemoteError, cancelled, pause, quiet, require_run, ws_headers
-from unshackle.core.tunnel import HEARTBEAT, refusal, retry_after, run_loop
+from unshackle.core.tunnel import HEARTBEAT, env_proxy, refusal, retry_after, run_loop
 from unshackle.core.utils.redact import safe_display_url
 
 if TYPE_CHECKING:
@@ -281,8 +281,7 @@ class WebSocketChannel:
     async def connect(self) -> None:
         backoff = RECONNECT_DELAY
         retried = False
-        # trust_env: the same HTTP(S)_PROXY and NO_PROXY as the requests session of the HTTP calls
-        async with aiohttp.ClientSession(headers=self.headers, trust_env=True) as http:
+        async with aiohttp.ClientSession(headers=self.headers) as http:
             while True:
                 code = None
                 url = (
@@ -291,7 +290,9 @@ class WebSocketChannel:
                     + f"?since={self.messages.log_seq}"
                 )
                 try:
-                    async with http.ws_connect(url, heartbeat=HEARTBEAT) as ws:
+                    # looked up again on each attempt, as a network or VPN change can change the system proxy
+                    proxy = await asyncio.to_thread(env_proxy, self.service.client.server_url)
+                    async with http.ws_connect(url, heartbeat=HEARTBEAT, proxy=proxy) as ws:
                         self.ws = ws
                         self.connected.set()
                         self.attempted.set()
