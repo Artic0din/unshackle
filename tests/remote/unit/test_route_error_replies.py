@@ -32,6 +32,7 @@ from unshackle.core.remote_protocol import (
     BAD_KEY_ROUTE,
     KEYS_ROUTE,
     LICENSE_ROUTE,
+    RELEASE_ROUTE,
     SAMPLES_ROUTE,
     SEARCH_ROUTE,
     SEGMENT_FILTER_ROUTE,
@@ -81,7 +82,7 @@ class Faulty:
             RELEASE.wait(5)
         raise_fault(self.kind)
 
-    get_titles = get_tracks = get_chapters = get_widevine_license = decrypts_samples = fail
+    get_titles = get_tracks = get_chapters = get_widevine_license = decrypts_samples = release_playback = fail
     get_pending_cdm_ask = submit_response = since = fail
     last_seq = 0
 
@@ -113,6 +114,7 @@ BODIES: dict[str, Any] = {
     SEGMENT_FILTER_ROUTE: {"track_id": "v1"},
     LICENSE_ROUTE: {"track_id": "v1", "challenge": "AAAA"},
     BAD_KEY_ROUTE: {"kid": "00" * 16, "key": "11" * 16},
+    RELEASE_ROUTE: {"title_id": "title-0001", "outcome": "completed"},
     KEYS_ROUTE: {"track_id": "v1", "keys": {"22" * 16: "33" * 16}},
     "/api/list-titles": {"service": "EXAMPLE", "title_id": "title-0001"},
     "/api/list-tracks": {"service": "EXAMPLE", "title_id": "title-0001"},
@@ -130,6 +132,7 @@ AUTHENTICATED_ROUTES = [
     LICENSE_ROUTE,
     BAD_KEY_ROUTE,
     KEYS_ROUTE,
+    RELEASE_ROUTE,
 ]
 SAMPLES = fill(SAMPLES_ROUTE) + "?track_id=v1&entry=1"
 
@@ -220,6 +223,7 @@ def fault_cases() -> dict[str, Case]:
             session=Faulty(),
             patch={"server_keys.load_server_vaults": Faulty(kind).fail},
         )
+        cases[f"release {kind}"] = Case("POST", fill(RELEASE_ROUTE), BODIES[RELEASE_ROUTE], session=Faulty(kind))
         cases[f"keys {kind}"] = Case(
             "POST",
             fill(KEYS_ROUTE),
@@ -242,6 +246,12 @@ def fault_cases() -> dict[str, Case]:
             BODIES[SESSION_CREATE_ROUTE],
             patch={"resolve_handler_proxy": lambda *args: (None, None), "launch_served": Faulty(kind).fail},
         )
+    cases["release unknown outcome"] = Case(
+        "POST", fill(RELEASE_ROUTE), {**BODIES[RELEASE_ROUTE], "outcome": "paused"}, session=Faulty()
+    )
+    cases["release unknown title"] = Case(
+        "POST", fill(RELEASE_ROUTE), {**BODIES[RELEASE_ROUTE], "title_id": "no-such-title"}, session=Faulty()
+    )
     cases["license unhashable track"] = Case(
         "POST", fill(LICENSE_ROUTE), {"track_id": ["v1"], "challenge": "AAAA"}, session=Faulty()
     )

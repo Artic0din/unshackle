@@ -15,6 +15,9 @@ from unshackle.core.utils.redact import redact_text
 
 RATE_LIMIT_RETRIES = 3
 
+# the table `kv add` writes without --service; a lookup reads it after the service table misses
+GENERIC = "generic"
+
 
 class RateLimited(Exception):
     """The vault still answered 429 after the retries."""
@@ -171,4 +174,4 @@ class Vault(metaclass=ABCMeta):
         raise NotImplementedError
 
 
-__all__ = ("Refused", "Vault", "brief", "json_body")
+__all__ = ("GENERIC", "Refused", "Vault", "brief", "json_body")

@@ -72,6 +72,7 @@ from unshackle.core.api.handlers import (
     session_license_handler,
     session_prompt_get_handler,
     session_prompt_post_handler,
+    session_release_handler,
     session_samples_handler,
     session_segment_filter_handler,
     session_segments_handler,
@@ -93,6 +94,7 @@ from unshackle.core.remote_protocol import (
     KEYS_ROUTE,
     LICENSE_ROUTE,
     PROMPT_ROUTE,
+    RELEASE_ROUTE,
     SAMPLES_ROUTE,
     SEARCH_ROUTE,
     SEGMENT_FILTER_ROUTE,
@@ -3009,6 +3011,54 @@ async def session_bad_key(request: web.Request) -> web.Response:
 
 
 @api_handler
+async def session_release(request: web.Request) -> web.Response:
+    """
+    Release the playback of a title the client ended.
+    ---
+    summary: Release the playback of a title
+    description: >-
+      The client sends it once per title it started, when the download of that title ends. The
+      service of the remote session then releases what it holds for that playback, such as a stream lease
+      or a heartbeat, before the client starts the next title.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - title_id
+              - outcome
+            properties:
+              title_id:
+                type: string
+                description: A title ID of the remote session
+              outcome:
+                type: string
+                enum: [completed, cancelled, failed]
+                description: How the download of the title ended
+    responses:
+      '200':
+        description: "released false when the service raised; the server logs the error"
+      '400':
+        description: An unknown outcome, or a title the remote session does not have
+      '404':
+        description: Remote session not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
+    """
+    session_id = request.match_info["session_id"]
+    data = await json_body(request)
+    return await session_release_handler(data, session_id, request)
+
+
+@api_handler
 async def session_keys(request: web.Request) -> web.Response:
     """
     Store the content keys a client proved on a track in the server vaults.
@@ -4060,6 +4110,7 @@ ROUTES: list[tuple[str, str, Handler, bool]] = [
     ("POST", LICENSE_ROUTE, session_license, True),
     ("POST", KEYS_ROUTE, session_keys, True),
     ("POST", BAD_KEY_ROUTE, session_bad_key, True),
+    ("POST", RELEASE_ROUTE, session_release, True),
     ("GET", CHANNEL_ROUTE, session_channel, True),
     ("GET", PROMPT_ROUTE, session_prompt_get, True),
     ("POST", PROMPT_ROUTE, session_prompt_submit, True),

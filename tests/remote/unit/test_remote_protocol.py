@@ -135,6 +135,7 @@ def test_the_wire_values_stay_pinned():
         "LICENSE_ROUTE": "/api/session/{session_id}/license",
         "KEYS_ROUTE": "/api/session/{session_id}/keys",
         "BAD_KEY_ROUTE": "/api/session/{session_id}/keys/bad",
+        "RELEASE_ROUTE": "/api/session/{session_id}/release",
         "PROMPT_ROUTE": "/api/session/{session_id}/prompt",
         "CHANNEL_ROUTE": "/api/session/{session_id}/channel",
     }
@@ -242,6 +243,7 @@ def properties(schema: dict | None) -> set[str]:
         ("POST", protocol.LICENSE_ROUTE, protocol.LicenseRequest, protocol.LicenseReply),
         ("POST", protocol.KEYS_ROUTE, protocol.TrackKeys, None),
         ("POST", protocol.BAD_KEY_ROUTE, protocol.BadKeyReport, None),
+        ("POST", protocol.RELEASE_ROUTE, protocol.PlaybackRelease, None),
         ("GET", protocol.SESSION_ROUTE, None, protocol.SessionInfo),
         ("GET", protocol.PROMPT_ROUTE, None, protocol.PromptReply),
         ("POST", protocol.PROMPT_ROUTE, protocol.PromptAnswer, None),

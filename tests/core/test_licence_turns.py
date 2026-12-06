@@ -173,7 +173,7 @@ def test_vaults_only_stops_at_the_first_kid_no_vault_holds(licences: Licences) -
     with pytest.raises(Widevine.Exceptions.CEKNotFound, match=KID_A.hex):
         prepare(resolver(vaults_of(empty), vaults_only=True), widevine(KID_A, KID_B), KID_A, key_table())
 
-    assert empty.asked == [KID_A]
+    assert empty.asked == [KID_A, KID_A]  # its service table, then its generic table
     assert licences == []
 
 

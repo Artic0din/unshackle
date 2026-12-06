@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 from unshackle.core.config import config
+from unshackle.core.downloaders.vod_renewal import keeps_segments
 from unshackle.core.drm import DRM_T, PlayReady, Widevine
 from unshackle.core.temp import STALE_GRACE, resume_stash
 
@@ -180,8 +181,14 @@ class SegmentStore:
 
     @property
     def keeps(self) -> bool:
-        """True when a failed download keeps its completed segments for the next run."""
-        return config.continue_downloads and self._owned
+        """True when a failed download keeps its completed segments for the next run or a URL renewal."""
+        # keeps_segments first: it registers the store, whose resumed checkpoint counts as progress for a renewal
+        return self._owned and (keeps_segments(self) or config.continue_downloads)
+
+    @property
+    def renewing(self) -> bool:
+        """True when a URL renewal retries this download in place and the merge output holds a checkpoint."""
+        return self._owned and keeps_segments(self) and "merge" in _sidecar_record(self.save_dir)
 
     def resumable(self, mode: DownloadMode) -> bool:
         """True when the segments of a download in this mode can cross a run boundary.
@@ -294,9 +301,11 @@ class SegmentStore:
         A partial file never crosses a run boundary. A completed segment does, and open() decides if the
         download uses it.
         """
-        if self.keeps:
+        keeps = self.keeps
+        # only a continued download takes a stashed directory: a URL renewal retries in place
+        if keeps and config.continue_downloads:
             self._unstash()
-        self._sweep(self.keeps)
+        self._sweep(keeps)
 
     def abandon(self) -> None:
         """Clean up a failed or cancelled download and stash the directory when a later run can use it.
@@ -308,9 +317,22 @@ class SegmentStore:
         keep = self.keeps and self.sidecar.exists()
         with contextlib.suppress(OSError):
             self._sweep(keep)
-        if keep:
+        # a URL renewal retries in this directory; download_renewing abandons it again once the download ends
+        if keep and not keeps_segments(self):
             with contextlib.suppress(OSError):
                 self._stash()
+
+    def discard(self) -> None:
+        """Remove what a failed download kept in place: the directory, its sidecar and its merge output.
+
+        A cleanup error must not replace the error of the download.
+        """
+        if not self._owned:
+            return
+        with contextlib.suppress(OSError):
+            self._sweep(False)
+        with contextlib.suppress(OSError):
+            _output(self.save_dir).unlink(missing_ok=True)
 
     @property
     def _owned(self) -> bool:

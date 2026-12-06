@@ -731,6 +731,17 @@ class Service(TitleSource):
         :return: Tracks object containing Video, Audio, Subtitles, and Chapters, if available.
         """
 
+    def renew_tracks(self, title: Title_T) -> Tracks | None:
+        """Fresh tracks of `title` for a download whose signed segment URLs expired part-way, or None.
+
+        dl calls it only when a segment answers 401, 403 or 410 after the track already holds a segment, at most
+        ``vod_renewal.MAX_RENEWALS`` times per track, and possibly from several track threads at once. The one
+        renewed track with the shape of the downloaded track gives it its URLs; no such track, or more than one,
+        ends the download. Override it only when a new playback request costs nothing the download needs, such
+        as a one-time token or a stream lease; ``return self.get_tracks(title)`` is often enough. None declines.
+        """
+        return None
+
     @abstractmethod
     def get_chapters(self, title: Title_T) -> Chapters:
         """

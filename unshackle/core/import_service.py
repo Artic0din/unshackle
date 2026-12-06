@@ -21,6 +21,7 @@ from unshackle.core.drm import ClearKey, real_kids
 from unshackle.core.drm.cenc import drm_stub
 from unshackle.core.drm.discovery import drm_from_init_segment
 from unshackle.core.manifests import DASH, HLS, ISM, MissingLanguageError, snapshot
+from unshackle.core.manifests.hls_keys import uri_key
 from unshackle.core.proxies.resolve import REGION_QUERY
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.remote_service import resolve_proxy_arg, segment_uri_filter
@@ -82,8 +83,8 @@ def hls_audio_language(manifest: HLS) -> str | None:
 def hls_playlist_kids(track: Any, session: requests.Session | None = None) -> set[UUID] | None:
     """Return the KIDs that the Widevine and PlayReady keys of the track's media playlist name.
 
-    Return None when the playlist has no key or only AES-128 keys: the download gets an AES-128
-    key from its URI, so such a track takes no exported content key. An empty set means that
+    Return None when the playlist has no key or only AES-128 or identity SAMPLE-AES keys: the download
+    gets that key from its URI, so such a track takes no exported content key. An empty set means that
     the track is encrypted but names no KID that unshackle can read.
     """
     http = session or requests.Session()
@@ -95,13 +96,13 @@ def hls_playlist_kids(track: Any, session: requests.Session | None = None) -> se
         return None
     kids: set[UUID] = set()
     for key in keys:
-        if key.method == "AES-128":
+        if uri_key(key):
             continue
         try:
             kids.update(real_kids(HLS.get_drm_or_probe(key, playlist, track, probe_session=http)))
         except Exception as e:
             log.debug(f"Skipping HLS key {key.keyformat or key.method} of {track.id}: {e!r}")
-    if kids or any(k.method != "AES-128" for k in keys):
+    if kids or not all(uri_key(k) for k in keys):
         return kids
     return None
 

@@ -174,9 +174,10 @@ def test_a_broken_sqlite_file_warns_once_and_is_still_used(
     warnings = records(caplog, logging.WARNING)
     assert len(warnings) == 1
     assert "file is not a database" in warnings[0]
-    assert len([m for m in records(caplog, logging.DEBUG) if "file is not a database" in m]) == 2
+    # each KID asks the service table, then the generic table
+    assert len([m for m in records(caplog, logging.DEBUG) if "file is not a database" in m]) == 4
     assert vault not in vaults.unreachable
-    assert queried == [KID, SIBLING]
+    assert queried == [KID, KID, SIBLING, SIBLING]
 
 
 def test_kv_copy_skips_a_service_whose_content_key_an_api_vault_refuses(

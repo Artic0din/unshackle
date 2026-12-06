@@ -180,7 +180,7 @@ def test_each_vault_is_asked_once_and_gets_one_push(make_drm: Callable[..., Any]
     cdm = StubCdm(licence=[key(KID_A, KEY_A)], device=device)
     assert resolve(make_drm(KID_A), cdm, vaults, KID_A) == 1
     for store in stores:
-        assert store.asked == [KID_A], store.name
+        assert store.asked == [KID_A, KID_A], store.name  # its service table, then its generic table
         assert store.pushes == [{KID_A: KEY_A}], store.name
 
 

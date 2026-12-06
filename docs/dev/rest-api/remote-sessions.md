@@ -34,6 +34,7 @@ in the wire form of `unshackle/core/wire.py`. To set up `dl --remote`, read
 | `POST` | `/api/session/{session_id}/license` | [A licence relay, a certificate, or the content keys of the server CDM](#post-apisessionsession_idlicense). |
 | `POST` | `/api/session/{session_id}/keys` | [Store the content keys the client proved](#post-apisessionsession_idkeys). |
 | `POST` | `/api/session/{session_id}/keys/bad` | [Report a server-vault content key that did not decrypt](#post-apisessionsession_idkeysbad). |
+| `POST` | `/api/session/{session_id}/release` | [Release the playback of a title the client ended](#post-apisessionsession_idrelease). |
 | `GET` | `/api/session/{session_id}` | [Remote session info](#get-apisessionsession_id). |
 | `DELETE` | `/api/session/{session_id}` | [End the remote session](#delete-apisessionsession_id) and return the changed cache files. |
 
@@ -92,7 +93,7 @@ The login state (`AuthStatus`) tells where the login of a remote session stands:
 
 A prompt or a CDM call that waits for the client does not change the login state: it stays
 `authenticating` during that time. Each service route
-(`titles`, `tracks`, `segments`, `segment_filter`, `samples`, `license`, `keys`, `keys/bad`) answers
+(`titles`, `tracks`, `segments`, `segment_filter`, `samples`, `license`, `keys`, `keys/bad`, `release`) answers
 `400 INVALID_INPUT` while the login state is `authenticating`, and `401 AUTH_FAILED` after a failed
 login.
 
@@ -400,7 +401,7 @@ The client opens the remote session channel right after the create answers, and 
 life of the remote session. When the channel drops, the client connects again with a backoff from 1 to
 30 seconds. A refused upgrade at the start ends the run with an error that names the host and the
 status. A service route (`titles`, `tracks`, `segments`, `segment_filter`, `samples`, `license`,
-`keys` and `keys/bad`) of a remote session whose client never opened the channel gets
+`keys`, `keys/bad` and `release`) of a remote session whose client never opened the channel gets
 `426 CLIENT_OUTDATED`.
 
 | Status | Error code | Meaning |
@@ -754,6 +755,25 @@ client never learns the server vault names.
 | --- | --- | --- |
 | `200` | - | `{"flagged": true}`: the pair is flagged. `{"flagged": false}`: the CDM licensed the pair, so it is not flagged. |
 | `400` | `INVALID_INPUT` | This remote session was not served that pair. |
+| `404` | `SESSION_NOT_FOUND` | No such remote session. |
+
+### `POST /api/session/{session_id}/release`
+
+Release the playback of a title (`PlaybackRelease`). The client sends it once for each title it
+started, even when its tracks request failed, when the download of that title ends: `completed`, `cancelled` (Ctrl+C or a cancelled
+download) or `failed`. The server calls the service's `release_playback`, so a service that holds a
+stream lease or a heartbeat for a playback lets it go before the client starts the next title. A
+client ignores an error of this route and never waits out a rate limit for it, so an older server without
+it changes nothing.
+
+```json
+{ "title_id": "<title_id>", "outcome": "completed" }
+```
+
+| Status | Error code | Meaning |
+| --- | --- | --- |
+| `200` | - | `{"released": true}`. `{"released": false}`: the service raised, and the server logged the error. |
+| `400` | `INVALID_INPUT` | An unknown outcome, or a title the remote session does not have. |
 | `404` | `SESSION_NOT_FOUND` | No such remote session. |
 
 ### `GET /api/session/{session_id}`

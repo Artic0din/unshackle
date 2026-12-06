@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("plugins")
 
 PACKAGE = "unshackle_drm_plugins"
-BUILT_IN = ("widevine", "playready", "clearkey", "clearkeycenc", "clearkeyctr")
+BUILT_IN = ("widevine", "playready", "clearkey", "clearkeycenc", "clearkeyctr", "sampleaes")
 ID = re.compile(r"[a-z][a-z0-9_]*")
 
 

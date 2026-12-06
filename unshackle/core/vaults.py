@@ -12,7 +12,7 @@ from uuid import UUID
 
 from unshackle.core.config import config
 from unshackle.core.utilities import get_debug_logger, import_module_by_path
-from unshackle.core.vault import UNREACHABLE, RateLimited, Refused, Vault, brief, is_null_key
+from unshackle.core.vault import GENERIC, UNREACHABLE, RateLimited, Refused, Vault, brief, is_null_key
 
 if TYPE_CHECKING:
     from unshackle.core.constants import AnyTrack
@@ -78,18 +78,36 @@ class Vaults:
             kwargs["timeout"] = config.vault_timeout
         self.vaults.append(module(**kwargs))
 
+    @property
+    def tags(self) -> tuple[str, ...]:
+        """The tables a lookup reads, in order: the service's own, then the generic one."""
+        return (self.service,) if self.service.lower() == GENERIC else (self.service, GENERIC)
+
     def get_key(self, kid: UUID | str) -> tuple[str | None, KeySource | None]:
         """Get Key from the first Vault it can by KID (Key ID) and Service.
+
+        A miss in the service table of every vault repeats the lookup in the generic table, so a
+        service's own content key always wins over a generic one.
+        """
+        for service in self.tags:
+            key, source = self._get_key(kid, service)
+            if key:
+                return key, source
+        return None, None
+
+    def _get_key(self, kid: UUID | str, service: str) -> tuple[str | None, KeySource | None]:
+        """Get Key from the first Vault it can by KID (Key ID) in the table of ``service``.
 
         Local vaults go first, one at a time: a hit there costs nothing and skips the network.
         A remote answer kept from an earlier call comes next, so a retry after a flagged pair
         reuses it instead of querying again. The remaining vaults then run at the same time,
-        and the first one with the content key wins.
+        and the first one with the content key wins. Only service-table answers are kept, so a
+        generic one cannot hide a service key that a licence stores later in the run.
         """
         local = [v for v in self.vaults if v.local]
         remote = [v for v in self._live() if not v.local]
         for vault in local:
-            key = self._query_vault(vault, kid)
+            key = self._query_vault(vault, kid, service)
             if key:
                 return self.supplied(kid, key, vault)
         with self.lock:
@@ -101,9 +119,10 @@ class Vaults:
             return None, None
         pool = ThreadPoolExecutor(len(remote))
         try:
-            futures = {pool.submit(self._query_vault, vault, kid): vault for vault in remote}
+            futures = {pool.submit(self._query_vault, vault, kid, service): vault for vault in remote}
             for future, vault in futures.items():
-                future.add_done_callback(partial(self.remember_candidate, kid, vault))
+                if service == self.service:
+                    future.add_done_callback(partial(self.remember_candidate, kid, vault))
             for future in as_completed(futures):
                 key = future.result()
                 if key:
@@ -150,15 +169,15 @@ class Vaults:
         """True when a local vault has flagged the KID:KEY as wrong."""
         return any(v.is_bad_key(kid, key) for v in self.vaults if v.local)
 
-    def _query_vault(self, vault: Vault, kid: UUID | str) -> str | None:
-        """Ask one vault for a content key. A failure logs a warning and returns None.
+    def _query_vault(self, vault: Vault, kid: UUID | str, service: str) -> str | None:
+        """Ask one vault for a content key in the table of ``service``. A failure logs a warning and returns None.
 
         A flagged pair counts as no content key, so no vault can serve one again.
         """
         dl = get_debug_logger()
         start = time.monotonic()
         try:
-            key = vault.get_key(kid, self.service)
+            key = vault.get_key(kid, service)
         except (PermissionError, NotImplementedError):
             return None
         except Exception as e:
@@ -169,6 +188,7 @@ class Vaults:
                     vault.name,
                     "get_key",
                     kid=str(kid),
+                    service=service,
                     reachable=False,
                     error=e,
                     duration_ms=round((time.monotonic() - start) * 1000, 1),
@@ -184,6 +204,7 @@ class Vaults:
                 vault.name,
                 "get_key",
                 kid=str(kid),
+                service=service,
                 key_found=found,
                 reachable=True,
                 duration_ms=round((time.monotonic() - start) * 1000, 1),
@@ -418,16 +439,17 @@ class Vaults:
 
     def held_locally(self, kid: UUID | str, key: str) -> bool:
         """True when a local vault already holds this KID:KEY."""
-        return any(self._query_vault(vault, kid) == key for vault in self.vaults if vault.local)
+        return any(self._query_vault(vault, kid, self.service) == key for vault in self.vaults if vault.local)
 
     def holds(self, kid: UUID | str) -> bool:
         """True when a local vault holds a content key for ``kid`` or cannot answer; a vault with no read access holds none.
 
-        A client may add a missing content key but never replace one, so a vault that cannot answer is not taken as empty.
+        A client may add a missing content key but never replace one, so a vault that cannot answer is not taken as empty,
+        and a generic content key, which a lookup serves when the service table misses, counts too.
         """
-        for vault in (v for v in self.vaults if v.local):
+        for vault, service in ((v, s) for v in self.vaults if v.local for s in self.tags):
             try:
-                if vault.get_key(kid, self.service):
+                if vault.get_key(kid, service):
                     return True
             except (PermissionError, NotImplementedError):
                 continue

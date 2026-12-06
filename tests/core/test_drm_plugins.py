@@ -168,7 +168,14 @@ def test_a_missing_plugin_folder_loads_nothing(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "facts",
-    [{"id": "widevine"}, {"id": "Bad-Id"}, {"licensing": "remote"}, {"mode": "file"}, {"device_suffix": ".exd"}],
+    [
+        {"id": "widevine"},
+        {"id": "sampleaes"},
+        {"id": "Bad-Id"},
+        {"licensing": "remote"},
+        {"mode": "file"},
+        {"device_suffix": ".exd"},
+    ],
 )
 def test_a_plugin_with_a_bad_fact_is_refused(facts: dict) -> None:
     base = dict(id="example", label="EXAMPLE", licensing="held", media="own", mode="track")

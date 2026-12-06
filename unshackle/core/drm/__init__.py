@@ -8,6 +8,7 @@ from unshackle.core.drm.clearkey_ctr import ClearKeyCTR, whole_file_cipher
 from unshackle.core.drm.custom import CustomDRM, custom_drm
 from unshackle.core.drm.paged_aac import PAGED_AAC
 from unshackle.core.drm.playready import PlayReady
+from unshackle.core.drm.sample_aes import SampleAES
 from unshackle.core.drm.widevine import Widevine
 from unshackle.core.vault import is_null_key
 
@@ -68,6 +69,7 @@ __all__ = (
     "ClearKeyCTR",
     "Widevine",
     "PlayReady",
+    "SampleAES",
     "CustomDRM",
     "custom_drm",
     "PAGED_AAC",

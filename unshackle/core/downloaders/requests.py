@@ -35,6 +35,7 @@ from rich import filesize
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
 from unshackle.core.downloaders.ranges import Mode, Verdict, has_range_header, range_answer, strong_etag
+from unshackle.core.downloaders.vod_renewal import holds_cancel
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import get_debug_logger, get_extension, log_event
 from unshackle.core.utils import run_proxy
@@ -2133,23 +2134,28 @@ def requests(
 
         pending_advance = 0
 
+        def drained() -> Iterator[dict[str, Any]]:
+            """The queued worker events; their advances add up in pending_advance."""
+            nonlocal pending_advance, total_bytes
+            while True:
+                try:
+                    event = event_queue.get_nowait()
+                except Empty:
+                    return
+                advance = event.get("advance")
+                if advance:
+                    pending_advance += advance
+                    continue
+                written = event.get("written")
+                if written:
+                    total_bytes += written
+                    if controller:
+                        controller.record_bytes(written, time.monotonic())
+                yield event
+
         try:
             while pending or remaining:
-                while True:
-                    try:
-                        event = event_queue.get_nowait()
-                    except Empty:
-                        break
-                    advance = event.get("advance")
-                    if advance:
-                        pending_advance += advance
-                        continue
-                    written = event.get("written")
-                    if written:
-                        total_bytes += written
-                        if controller:
-                            controller.record_bytes(written, time.monotonic())
-                    yield event
+                yield from drained()
 
                 if pending_advance > 0:
                     yield dict(advance=pending_advance)
@@ -2229,7 +2235,10 @@ def requests(
                             remaining.appendleft((err.index, urls[err.index]))
                         continue
                     elif err:
-                        DOWNLOAD_CANCELLED.set()
+                        # a URL renewal counts the segments that landed before the failure
+                        yield from drained()
+                        if not holds_cancel(err):
+                            DOWNLOAD_CANCELLED.set()
                         yield dict(downloaded="[red]FAILING")
                         pool.shutdown(wait=False, cancel_futures=True)
                         yield dict(downloaded="[red]FAILED")

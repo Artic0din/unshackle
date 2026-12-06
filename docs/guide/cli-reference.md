@@ -486,7 +486,7 @@ unshackle sends the content keys to each vault, also when another vault already 
 
 | Option | Description |
 |---|---|
-| `-s`, `--service` | The service to add the content keys to. Without it, unshackle writes them to the `generic` table. |
+| `-s`, `--service` | The service to add the content keys to. Without it, unshackle writes them to the `generic` table, which a download of any service reads when the service table has no content key for the KID. |
 | `-v`, `--vault` | A vault name from the config, or the path to an SQLite vault file. Repeat it for more vaults. Without it, unshackle writes to every configured vault that does not set `no_push`. |
 
 ### `kv search KID`

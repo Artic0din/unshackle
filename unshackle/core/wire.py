@@ -52,8 +52,8 @@ EPISODE_PLACEHOLDER_NAME = re.compile(r"Episode ?#?\d+", re.IGNORECASE)
 MANIFEST_DATA_KEYS = ("hls", "dash", "ism")
 ATTACHMENT_INLINE_LIMIT = 20 * 1024 * 1024
 PSSHLESS_DRM_TYPES = ("clearkeyctr",)
-# the client rebuilds no clearkey or clearkeycenc entry: it parses the manifest again
-KNOWN_DRM_TYPES = ("widevine", "playready", "clearkey", "clearkeycenc", *PSSHLESS_DRM_TYPES)
+# the client rebuilds no clearkey, clearkeycenc or sampleaes entry: it parses the manifest again
+KNOWN_DRM_TYPES = ("widevine", "playready", "clearkey", "clearkeycenc", "sampleaes", *PSSHLESS_DRM_TYPES)
 EXPORT_SYSTEMS = ("Widevine", "PlayReady", "ClearKeyCENC")
 
 
