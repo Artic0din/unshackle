@@ -23,7 +23,7 @@ from unshackle.core import binaries
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED
-from unshackle.core.drm.verify import children
+from unshackle.core.drm.verify import children, walk
 from unshackle.core.manifests.hls import HLS
 from unshackle.core.tracks import Video
 from unshackle.core.tracks.track import DownloadContext, Track
@@ -54,6 +54,58 @@ def encode(out: Path, profile: str) -> tuple[bytes, list[bytes]]:
         check=True,
     )
     return (out / "init.mp4").read_bytes(), [(out / f"{i}.m4s").read_bytes() for i in range(2)]
+
+
+def muxed(out: Path) -> tuple[bytes, list[bytes]]:
+    """The init segment and two 1 s fragments of AAC audio on track 1 and 10 fps H.264 on track 2."""
+    out.mkdir()
+    subprocess.run(
+        [
+            *(str(binaries.FFMPEG), "-nostdin", "-v", "error"),
+            *("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2"),
+            *("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=2"),
+            *("-map", "0:a", "-map", "1:v", "-c:a", "aac", "-c:v", "libx264", "-preset", "veryfast"),
+            *("-pix_fmt", "yuv420p", "-x264-params", "keyint=10:min-keyint=10:scenecut=0"),
+            *("-f", "hls", "-hls_segment_type", "fmp4", "-hls_time", "1"),
+            *("-hls_segment_filename", str(out / "%d.m4s"), str(out / "media.m3u8")),
+        ],
+        check=True,
+    )
+    return (out / "init.mp4").read_bytes(), [(out / f"{i}.m4s").read_bytes() for i in range(2)]
+
+
+def patched(data: bytes, kind: bytes, at: int, value: int, nth: int = 0) -> bytes:
+    """`data` with the 32-bit field `at` bytes into the body of its `nth` `kind` box set to `value`."""
+    field = [body for found, body, _ in walk(data) if found == kind][nth] + at
+    return data[:field] + value.to_bytes(4, "big") + data[field + 4 :]
+
+
+def two_spans(
+    first: tuple[bytes, bytes], second: tuple[bytes, bytes]
+) -> tuple[list[tuple[str, str]], dict[str, bytes]]:
+    """The spans and routes for `download` of two (init segment, fragment) pairs, each under its own AES-128 key."""
+    k1, k2 = (f'#EXT-X-KEY:METHOD=AES-128,URI="{name}"' for name in KEYS)
+    routes = {
+        "/a.mp4": first[0],
+        "/b.mp4": second[0],
+        **{f"/{name}": key for name, key in KEYS.items()},
+        "/s0.m4s": aes_cbc(first[1], KEYS["k1"], SEQUENCE.to_bytes(16, "big")),
+        "/s1.m4s": aes_cbc(second[1], KEYS["k2"], (SEQUENCE + 1).to_bytes(16, "big")),
+    }
+    return [("a.mp4", k1), ("b.mp4", k2)], routes
+
+
+def merged_files(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """How many files each HLS.merge_segments call merges; a discontinuity kept as one file makes no call."""
+    calls: list[int] = []
+    merge_segments = HLS.merge_segments
+
+    def record(**kwargs: Any) -> int:
+        calls.append(len(kwargs["segments"]))
+        return merge_segments(**kwargs)
+
+    monkeypatch.setattr(HLS, "merge_segments", staticmethod(record))
+    return calls
 
 
 def cenc(out: Path, init: bytes, fragment: bytes, kid: UUID) -> tuple[bytes, bytes]:
@@ -191,3 +243,44 @@ def test_a_key_id_rotation_with_one_codec_configuration_stays_one_file(
     )
 
     assert decoded(output) == ("", EVERY_FRAME)
+
+
+def test_init_segments_that_differ_only_in_trex_defaults_merge_as_two_files(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fragment that leans on the trex defaults would read the first span's in one file, so each span keeps its own."""
+    init, (first, second) = encode(tmp_path / "high", "high")
+    other = patched(init, b"trex", 12, 1000)  # default_sample_duration
+    calls = merged_files(monkeypatch)
+
+    output = download(server, tmp_path, *two_spans((init, first), (other, second)))
+
+    assert calls == [2]
+    assert decoded(output) == ("", EVERY_FRAME)
+
+
+def test_init_segments_that_differ_only_in_track_id_merge_as_two_files(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second span's fragments name track 2, which the first span's moov lacks, so its frames need their own moov."""
+    init, (first, second) = encode(tmp_path / "high", "high")
+    other = patched(patched(init, b"tkhd", 12, 2), b"trex", 4, 2)
+    calls = merged_files(monkeypatch)
+
+    output = download(server, tmp_path, *two_spans((init, first), (other, patched(second, b"tfhd", 4, 2))))
+
+    assert calls == [2]
+    assert decoded(output) == ("", EVERY_FRAME)
+
+
+def test_muxed_init_segments_whose_second_track_changes_timescale_merge_as_two_files(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audio, then video on a new timescale: one file would time the second span's video in the first span's units."""
+    init, (first, second) = muxed(tmp_path / "muxed")
+    other = patched(init, b"mdhd", 12, 90_000, nth=1)
+    calls = merged_files(monkeypatch)
+
+    download(server, tmp_path, *two_spans((init, first), (other, second)))
+
+    assert calls == [2]

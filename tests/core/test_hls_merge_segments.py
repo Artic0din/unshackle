@@ -401,3 +401,88 @@ def test_spans_with_different_track_ids_or_trex_defaults_refuse_byte_concatenati
     with pytest.raises(OSError, match="FFmpeg"):
         HLS.merge_segments(segments=trex_spans, save_path=out_trex)
     assert not out_trex.exists()
+
+
+def trak(track_id: int, timescale: int, *, version: int = 0) -> bytes:
+    """A trak whose tkhd and mdhd are of `version`, holding one avc1 sample entry."""
+    head = bytes([version, 0, 0, 0]) + b"\x00" * (16 if version else 8)
+    tkhd = box(b"tkhd", head + struct.pack(">I", track_id) + b"\x00" * 60)
+    mdhd = box(b"mdhd", head + struct.pack(">I", timescale) + b"\x00" * 8)
+    stsd = box(b"stsd", struct.pack(">II", 0, 1) + box(b"avc1", b"\x00" * 78 + box(b"avcC", b"\x01\x64")))
+    return box(b"trak", tkhd + box(b"mdia", mdhd + box(b"minf", box(b"stbl", stsd))))
+
+
+def trex(track_id: int, default_duration: int) -> bytes:
+    return box(b"trex", struct.pack(">IIIIII", 0, track_id, 1, default_duration, 0, 0))
+
+
+def muxed_init(path: Path, traks: list[bytes], trexs: list[bytes], sample: bytes = b"") -> Path:
+    """An fMP4 span whose moov holds `traks` and an mvex of `trexs`, then one mdat."""
+    moov = box(b"moov", b"".join(traks) + box(b"mvex", b"".join(trexs)))
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(box(b"ftyp", b"isom") + moov + box(b"mdat", sample))
+    return path
+
+
+def test_codec_config_reads_every_track_of_version_0_and_1_headers_with_its_own_trex(tmp_path: Path) -> None:
+    path = muxed_init(
+        tmp_path / "init.mp4", [trak(1, 90_000), trak(2, 48_000, version=1)], [trex(2, 1024), trex(1, 3000)]
+    )
+
+    config = HLS.codec_config(path)
+
+    assert config is not None
+    assert [(track_id, timescale, defaults) for track_id, timescale, _, defaults in config] == [
+        (1, 90_000, struct.pack(">IIII", 1, 3000, 0, 0)),
+        (2, 48_000, struct.pack(">IIII", 1, 1024, 0, 0)),
+    ]
+
+
+def test_codec_config_reads_truncated_headers_as_unknown(tmp_path: Path) -> None:
+    short = box(b"trak", box(b"tkhd", b"\x01" + b"\x00" * 19) + box(b"mdia", box(b"mdhd", b"\x00" * 15)))
+    path = muxed_init(tmp_path / "init.mp4", [short], [box(b"trex", b"\x00" * 6)])
+
+    assert HLS.codec_config(path) == ((None, None, b"", b""),)
+
+
+def test_muxed_spans_that_list_their_trex_boxes_in_another_order_still_byte_concatenate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "Video_segments"
+    traks = [trak(1, 90_000), trak(2, 48_000)]
+    spans = [
+        muxed_init(store / "0.mp4", traks, [trex(1, 3000), trex(2, 1024)], b"one"),
+        muxed_init(store / "1.mp4", traks, [trex(2, 1024), trex(1, 3000)], b"two"),
+    ]
+    expected = b"".join(span.read_bytes() for span in spans)
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+    save_path = tmp_path / "Video.mp4"
+
+    assert HLS.merge_segments(segments=spans, save_path=save_path) == len(expected)
+    assert save_path.read_bytes() == expected
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        ([trak(1, 90_000), trak(2, 44_100)], [trex(1, 3000), trex(2, 1024)]),
+        ([trak(1, 90_000), trak(3, 48_000)], [trex(1, 3000), trex(3, 1024)]),
+        ([trak(1, 90_000), trak(2, 48_000)], [trex(1, 3000), trex(2, 2048)]),
+    ],
+    ids=["timescale", "track-id", "trex-defaults"],
+)
+def test_muxed_spans_whose_second_track_changes_refuse_byte_concatenation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second: tuple[list[bytes], list[bytes]]
+) -> None:
+    store = tmp_path / "Video_segments"
+    spans = [
+        muxed_init(store / "0.mp4", [trak(1, 90_000), trak(2, 48_000)], [trex(1, 3000), trex(2, 1024)], b"one"),
+        muxed_init(store / "1.mp4", *second, b"two"),
+    ]
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+    save_path = tmp_path / "Video.mp4"
+
+    with pytest.raises(OSError, match="FFmpeg"):
+        HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert not save_path.exists()
