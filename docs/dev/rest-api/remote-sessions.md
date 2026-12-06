@@ -759,11 +759,12 @@ client never learns the server vault names.
 
 ### `POST /api/session/{session_id}/release`
 
-Release the playback of a title (`PlaybackRelease`). The client sends it once for each title it got
-the tracks of, when the download of that title ends: `completed`, `cancelled` (Ctrl+C or a cancelled
+Release the playback of a title (`PlaybackRelease`). The client sends it once for each title it
+started, even when its tracks request failed, when the download of that title ends: `completed`, `cancelled` (Ctrl+C or a cancelled
 download) or `failed`. The server calls the service's `release_playback`, so a service that holds a
 stream lease or a heartbeat for a playback lets it go before the client starts the next title. A
-client ignores an error of this route, so an older server without it changes nothing.
+client ignores an error of this route and never waits out a rate limit for it, so an older server without
+it changes nothing.
 
 ```json
 { "title_id": "<title_id>", "outcome": "completed" }

@@ -93,3 +93,14 @@ def test_the_decorator_scopes_the_service_it_is_given(by_keyword):
     reply = command.result(service=source, title="t1") if by_keyword else command.result(source, "t1")
     assert reply == "outcome"
     assert source.calls == [("t1", "completed"), "close"]
+
+
+def test_a_service_exit_in_release_or_close_is_logged_and_keeps_the_error(caplog):
+    source = Source(release_error=SystemExit(1), close_error=SystemExit(2))
+    with pytest.raises(ValueError, match="bad mux"), PlaybackScope(source, LOG) as scope:
+        scope.begin("t1")
+        scope.begin("t2")
+        raise ValueError("bad mux")
+    assert source.calls == [("t1", "completed"), ("t2", "failed"), "close"]
+    assert caplog.text.count("Could not release") == 2
+    assert "Could not close" in caplog.text

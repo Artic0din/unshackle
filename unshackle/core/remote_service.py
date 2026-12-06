@@ -104,7 +104,7 @@ from unshackle.core.tracks.track import Track
 from unshackle.core.tunnel import PROXY_PORTS, TunnelClient, parse_retry_after
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.collections import ci_get
-from unshackle.core.utils.redact import redact_path, redact_text, safe_display_url
+from unshackle.core.utils.redact import redact_all, redact_path, redact_text, safe_display_url
 from unshackle.core.utils.service_params import service_options
 from unshackle.core.wire import apply_tracks_reply, build_chapters, build_music, build_title
 
@@ -1992,18 +1992,19 @@ class RemoteService(TitleSource):
     def release_playback(self, title: Title_T, outcome: PlaybackOutcome) -> None:
         """Have the service on the server release the playback of ``title``.
 
-        A lost remote session or a server without the route released it already or cannot, so neither raises.
+        A lost remote session or a server without the route released it already or cannot, so neither raises. It goes
+        as a background call, which never waits out a rate limit.
         """
         title_id = str(title.id)
         session_id = self._session_id
-        if session_id is None or title_id not in self._tracks_by_title:
+        if session_id is None:
             return
         release = PlaybackRelease(title_id=self._title_alias.get(title_id, title_id), outcome=outcome)
+        endpoint = RELEASE_ROUTE.format(session_id=session_id)
         try:
-            with quiet():
-                self.client.post(RELEASE_ROUTE.format(session_id=session_id), release)
+            self.client.send("post", endpoint, self.client.timeout, background=True, json=release)
         except (Exception, RemoteError) as e:
-            self.log.debug(f"The server did not release the playback of {title}: {e}")
+            self.log.debug(f"The server did not release the playback of {title}: {redact_all(str(e))}")
 
     def close(self) -> None:
         """End the remote session for good. dl, the job worker and the relay pool all end it here."""

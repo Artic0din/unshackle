@@ -3223,6 +3223,7 @@ class dl:
                 if cookie_file:
                     login.save_cookies(cookie_file, service.login_cookies)
 
+        self.playback.end("completed")
         self.keys.wait_vault_writes()
 
         if post_script_folders and post_script_sample:

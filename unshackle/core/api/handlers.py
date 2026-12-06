@@ -4134,7 +4134,7 @@ async def session_release_handler(
 ) -> web.Response:
     """Have the service of a remote session release the playback of a title the client ended.
 
-    The client sends it once per title it got the tracks of. An error of the service's ``release_playback`` is
+    The client sends it once per title it started. An error of the service's ``release_playback`` is
     logged and answered with ``released`` false: the client has nothing left to do for that title.
     """
     session = await get_validated_session(session_id, request)
@@ -4152,7 +4152,7 @@ async def session_release_handler(
         try:
             await asyncio.to_thread(session.service_instance.release_playback, title, outcome)
         except (Exception, SystemExit) as e:
-            log.warning(f"The service could not release the playback of {sanitize_log(title_id)}: {e}")
+            log.warning(f"The service could not release the playback of {sanitize_log(title_id)}: {redact_all(str(e))}")
             return web.json_response({"released": False})
         finally:
             session.touch()

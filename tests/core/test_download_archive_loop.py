@@ -472,3 +472,17 @@ def test_a_release_that_raises_neither_stops_the_next_title_nor_hides_the_error(
     with pytest.raises(OSError, match="publication failed"):
         run(force=True)
     assert run.sources[-1].calls[-2:] == [("release", 1, "failed"), ("close",)]
+
+
+def test_the_last_title_is_released_completed_before_a_run_level_step_raises(monkeypatch, run):
+    def fail(self):
+        raise OSError("run summary failed")
+
+    monkeypatch.setattr(dl, "outcome", fail)
+    with pytest.raises(OSError, match="run summary failed"):
+        run(count=2)
+    assert [c for c in run.sources[-1].calls if c[0] != "tracks"] == [
+        ("release", 1, "completed"),
+        ("release", 2, "completed"),
+        ("close",),
+    ]

@@ -47,7 +47,7 @@ class PlaybackScope:
             return
         try:
             self.source.release_playback(title, outcome)
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             self.log.warning(f"Could not release the playback of {title} ({outcome}): {e}")
 
     def __enter__(self) -> PlaybackScope:
@@ -64,7 +64,7 @@ class PlaybackScope:
             else:
                 try:
                     self.source.close()
-                except Exception as e:
+                except (Exception, SystemExit) as e:
                     self.log.warning(f"Could not close {type(self.source).__name__}: {e}")
 
 

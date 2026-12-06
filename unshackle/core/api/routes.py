@@ -2874,7 +2874,7 @@ async def session_release(request: web.Request) -> web.Response:
     ---
     summary: Release the playback of a title
     description: >-
-      The client sends it once per title it got the tracks of, when the download of that title ends. The
+      The client sends it once per title it started, when the download of that title ends. The
       service of the remote session then releases what it holds for that playback, such as a stream lease
       or a heartbeat, before the client starts the next title.
     parameters:

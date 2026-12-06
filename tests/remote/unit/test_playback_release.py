@@ -18,36 +18,37 @@ pytestmark = pytest.mark.unit
 TITLE = Movie(id_="title-0001", service=object, name="Film", year=2024, language=None)
 
 
-def remote_service(post) -> RemoteService:
+def remote_service(send) -> RemoteService:
     svc = remote_keys(server_cdm=None)
     svc._title_alias = {"title-0001": "server-title-0001"}
-    svc._tracks_by_title = {"title-0001": object()}
     hold_session(svc, "sess")
-    svc.client = SimpleNamespace(post=post)
+    svc.client = SimpleNamespace(send=send, timeout=30.0)
     svc.log = SimpleNamespace(debug=lambda *a, **k: None)
     return svc
 
 
-def test_the_client_posts_the_server_title_and_the_outcome():
-    posted = []
-    remote_service(lambda ep, data: posted.append((ep, data)) or {}).release_playback(TITLE, "cancelled")
-    assert posted == [("/api/session/sess/release", {"title_id": "server-title-0001", "outcome": "cancelled"})]
+def test_the_client_posts_the_server_title_and_the_outcome_without_a_rate_limit_wait():
+    sent = []
+    svc = remote_service(lambda method, ep, timeout, **k: sent.append((method, ep, timeout, k)))
+    svc.release_playback(TITLE, "cancelled")
+    body = {"title_id": "server-title-0001", "outcome": "cancelled"}
+    assert sent == [("post", "/api/session/sess/release", 30.0, {"background": True, "json": body})]
 
 
-def test_the_client_posts_nothing_for_a_title_the_server_never_played_back():
-    posted = []
-    svc = remote_service(lambda ep, data: posted.append((ep, data)) or {})
+def test_the_client_posts_a_title_whose_tracks_request_failed():
+    sent = []
+    svc = remote_service(lambda method, ep, timeout, **k: sent.append(k["json"]))
     svc._tracks_by_title = {}
-    svc.release_playback(TITLE, "completed")
-    assert posted == []
+    svc.release_playback(TITLE, "failed")
+    assert sent == [{"title_id": "server-title-0001", "outcome": "failed"}]
 
 
 @pytest.mark.parametrize("error", [RemoteError("404 Not Found", ClientErrorKind.UNKNOWN), OSError("server down")])
 def test_a_server_without_the_route_or_unreachable_does_not_raise(error):
-    def post(ep, data):
+    def send(*a, **k):
         raise error
 
-    remote_service(post).release_playback(TITLE, "completed")
+    remote_service(send).release_playback(TITLE, "completed")
 
 
 @pytest.fixture
