@@ -182,3 +182,10 @@ def test_valueless_cea_descriptor_emits_default_channel_unless_specified() -> No
     assert captions(f'<Accessibility schemeIdUri="{CEA608}"/>' + accessibility(CEA608, "CC3=spa")) == [
         entry("CC3", "es")
     ]
+
+
+def test_valueless_708_does_not_displace_explicit_608() -> None:
+    """A presence-only CEA-708 descriptor must not synthesize SERVICE1 when explicit CEA-608 captions are declared."""
+    assert captions(accessibility(CEA608, "CC1=spa") + f'<Accessibility schemeIdUri="{CEA708}"/>') == [
+        entry("CC1", "es"),
+    ]

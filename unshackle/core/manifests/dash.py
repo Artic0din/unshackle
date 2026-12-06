@@ -1552,8 +1552,8 @@ class DASH:
                     instream_id,
                     {"language": language, "name": None, "instream_id": instream_id, "characteristics": None},
                 )
-        for prefix in bare_schemes:
-            if not any(cid.startswith(prefix) for cid in captions):
+        if not captions:
+            for prefix in bare_schemes:
                 instream_id = f"{prefix}1"
                 captions[instream_id] = {
                     "language": None,
