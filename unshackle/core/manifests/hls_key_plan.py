@@ -223,3 +223,19 @@ class HlsKeyPlan:
             return False
         span = self.spans[0]
         return own_cipher(self.drm) or (bool(span.init_section) and (not span.keys or self.first is not None))
+
+    def probe_eligible(self, wanted_segments: list[Any]) -> bool:
+        """Whether the pre-download key probe can judge the track's keys on its first segments.
+
+        It needs what `single_init` needs, or one init segment over every wanted segment, with no discontinuity and
+        exactly one span under an EXT-X-KEY tag: a clear lead or tail under the same init segment is fine, as the
+        probe skips a fragment with no encrypted sample. Per-segment decryption and the rolling merge still need
+        `single_init`.
+        """
+        if self.single_init(wanted_segments):
+            return True
+        if any(segment.discontinuity for segment in wanted_segments[1:]):
+            return False
+        init = self.spans[0].init_section if self.spans else None
+        encrypted = [span for span in self.spans if self.keys.get(span.start)]
+        return bool(init) and len(encrypted) == 1 and all(span.init_section == init for span in self.spans)

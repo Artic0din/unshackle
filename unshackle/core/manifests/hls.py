@@ -744,7 +744,7 @@ class HLS:
 
         track.data["hls"]["segment_durations"] = segment_durations
 
-        if single_init and (first_init := wanted_segments[0].init_section):
+        if plan.probe_eligible(wanted_segments) and (first_init := wanted_segments[0].init_section):
             key_probe.preflight(
                 session_drm,
                 license_widevine,

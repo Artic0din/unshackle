@@ -23,8 +23,9 @@ from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
 from unshackle.core.drm import Widevine, key_probe
-from unshackle.core.drm.key_probe import INCONCLUSIVE, Probe, Verdict, probe_key, settle
+from unshackle.core.drm.key_probe import BUDGET, INCONCLUSIVE, Probe, Verdict, probe_key, settle
 from unshackle.core.manifests import DASH, HLS
+from unshackle.core.manifests import hls as hls_module
 from unshackle.core.tracks import Video
 from unshackle.core.tracks.track import DownloadContext
 from unshackle.core.utils.subprocess import ffmpeg_decodes
@@ -227,12 +228,39 @@ ALL = ["/init.mp4", *(f"/seg_{i}.m4s" for i in range(1, SEGMENTS + 1))]
 PROBED = ["/init.mp4", "/seg_1.m4s", "/seg_2.m4s", "/seg_3.m4s"]  # the clear lead and the first encrypted fragment
 
 
-def download(srv: Any, tmp_path: Path, vaults: Vaults, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[list[str]]]:
-    """Download the track with a vault-first licence, the CDM answering with the right key; return the output
-    and the server requests made before each licence call."""
+WV_TAG = (
+    '#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,'
+    f'{PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]).dumps()}",'
+    'KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",KEYFORMATVERSIONS="1"'
+)
+
+
+def hls_playlist(clear: list[str], none_tag: bool = False) -> bytes:
+    """One EXT-X-MAP over the `clear` segments, then a Widevine EXT-X-KEY over the encrypted segments 3 to 6."""
+    lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:2", '#EXT-X-MAP:URI="init.mp4"']
+    lines += ["#EXT-X-KEY:METHOD=NONE"] if none_tag else []
+    for name in clear:
+        lines += ["#EXTINF:2.0,", name]
+    lines.append(WV_TAG)
+    for i in range(CLEAR_LEAD + 1, SEGMENTS + 1):
+        lines += ["#EXTINF:2.0,", f"seg_{i}.m4s"]
+    lines.append("#EXT-X-ENDLIST")
+    return "\n".join(lines).encode()
+
+
+def download(
+    srv: Any, tmp_path: Path, vaults: Vaults, monkeypatch: pytest.MonkeyPatch, hls: bytes | None = None
+) -> tuple[Path, list[list[str]]]:
+    """Download the track, from the MPD or else from the `hls` playlist, with a vault-first licence, the CDM
+    answering with the right key; return the output and the server requests made before each licence call."""
     monkeypatch.setattr(key_probe, "PROBE_HOOK", partial(settle, resolver(vaults, tag="SVC")))
-    track = DASH.from_text(mpd(srv), url=f"http://127.0.0.1:{srv.server_address[1]}/m.mpd").to_tracks("en").videos[0]
-    track.drm = [Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]))]
+    base = f"http://127.0.0.1:{srv.server_address[1]}/"
+    if hls is None:
+        track = DASH.from_text(mpd(srv), url=f"{base}m.mpd").to_tracks("en").videos[0]
+        track.drm = [Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]))]
+    else:
+        srv.routes["/v.m3u8"] = hls
+        track = Video(url=f"{base}v.m3u8", language="en", descriptor=Video.Descriptor.HLS, codec=Video.Codec.AVC)
     seen: list[list[str]] = []
 
     def licence(drm: Widevine, track_kid: UUID | None = None) -> None:
@@ -247,7 +275,7 @@ def download(srv: Any, tmp_path: Path, vaults: Vaults, monkeypatch: pytest.Monke
         progress=partial(lambda **kw: None),
         license_widevine=licence,
     )
-    DASH.download_track(track, ctx)
+    (DASH if hls is None else HLS).download_track(track, ctx)
     return ctx.save_path, seen
 
 
@@ -451,6 +479,65 @@ def test_hls_probes_its_init_and_segment_requests_before_the_download(
     with pytest.raises(Probed):
         HLS.download_track(track, ctx)
     assert not any(path.startswith("/seg_") for path in server.requests)
+
+
+@pytest.mark.parametrize("none_tag", [False, True], ids=["untagged-lead", "method-none-lead"])
+def test_hls_clear_lead_bad_vault_key_is_replaced_before_the_bulk_download(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, none_tag: bool
+) -> None:
+    monkeypatch.setattr(config, "decrypt_segments", True)
+    monkeypatch.setattr(config, "merge_segments", True)
+    # two spans under one EXT-X-MAP: the probe runs, but neither per-segment decryption nor the rolling merge
+    monkeypatch.setattr(hls_module, "make_decrypter", lambda *a, **kw: pytest.fail("no per-segment decryption"))
+    local = SQLite("local", tmp_path / "local.db")
+    poisoned = Remote("poisoned", tmp_path / "poisoned.db")
+    poisoned.add_key("SVC", KID, BAD)
+    vaults = Vaults("SVC")
+    vaults.vaults = [local, poisoned]
+
+    out, seen = download(server, tmp_path, vaults, monkeypatch, hls_playlist(["seg_1.m4s", "seg_2.m4s"], none_tag))
+    vaults.wait_writes()
+
+    # the licence step, then the fallback after the probe failed on segment 3, with no later segment fetched
+    assert len(seen) == 2
+    assert [path for path in seen[1] if path.startswith("/seg_")] == PROBED[1:]
+    assert local.is_bad_key(KID, BAD)
+    assert local.get_key(KID, "SVC") == KEY
+    assert sorted(set(server.requests)) == sorted(["/v.m3u8", *ALL])
+    assert ffmpeg_decodes(out, video=True)
+
+
+def test_hls_clear_lead_past_the_budget_is_inconclusive(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clear = [f"c{i}.m4s" for i in range(1, 6)]  # five clear segments: the first encrypted one is past the budget
+    server.routes = {
+        "/v.m3u8": hls_playlist(clear),
+        **{f"/{name}": segment(server.root, i % CLEAR_LEAD) for i, name in enumerate(clear)},
+    }
+    verdicts: list[Probe] = []
+
+    class Probed(Exception):
+        pass
+
+    def hook(drm: Any, licence: Any, track_kid: Any, probe: Any) -> None:
+        verdicts.append(probe())
+        raise Probed
+
+    monkeypatch.setattr(key_probe, "PROBE_HOOK", hook)
+    base = f"http://127.0.0.1:{server.server_address[1]}/"
+    track = Video(url=f"{base}v.m3u8", language="en", descriptor=Video.Descriptor.HLS, codec=Video.Codec.AVC)
+    ctx = DownloadContext(
+        save_path=tmp_path / "out.mp4",
+        save_dir=tmp_path / "seg",
+        progress=partial(lambda **kw: None),
+        license_widevine=lambda drm, track_kid=None: drm.content_keys.__setitem__(KID, BAD),
+    )
+
+    with pytest.raises(Probed):
+        HLS.download_track(track, ctx)
+    assert verdicts == [INCONCLUSIVE]
+    assert [path for path in server.requests if path.endswith(".m4s")] == [f"/{name}" for name in clear[:BUDGET]]
 
 
 def test_remote_only_probe_skips_bad_service_and_generic_keys_to_reach_cdm(tmp_path: Path) -> None:
