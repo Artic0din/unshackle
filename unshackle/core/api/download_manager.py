@@ -158,6 +158,11 @@ class DownloadJob(JobProgress):
     # X-Secret-Key that created the job; scopes per-caller access, never serialized into to_dict().
     owner_key: str | None = None
 
+    # The bytes/sec cap the job's worker runs with, None for no cap; own_speed_limit when an admin set it for this
+    # job alone, so a change of the global limit leaves it be.
+    speed_limit: float | None = None
+    own_speed_limit: bool = False
+
     def to_dict(self, include_full_details: bool = False) -> dict[str, Any]:
         """Convert job to dictionary for JSON response."""
         result: dict[str, Any] = {
@@ -167,6 +172,7 @@ class DownloadJob(JobProgress):
             "service": self.service,
             "title_id": self.title_id,
             **{name: getattr(self, name) for name in PROGRESS_FIELDS if name != "output_files"},
+            "speed_limit": self.speed_limit,
         }
 
         if include_full_details:
@@ -783,6 +789,8 @@ class DownloadQueueManager:
                 # Start processing the job
                 job.status = JobStatus.DOWNLOADING
                 job.started_time = datetime.now()
+                if not job.own_speed_limit:  # the downloading event shows the limit its worker starts with
+                    job.speed_limit = self.worker_speed_limit()
                 self.publish(job, "status")
 
                 log.info(f"Worker {worker_name} starting job {job.job_id}")
@@ -862,20 +870,52 @@ class DownloadQueueManager:
         rate = parse_speed_limit(config.serve.get("global_speed_limit"))
         return rate / max(1, self.max_concurrent_downloads) if rate else None
 
+    def set_global_speed_limit(self, rate: float | None) -> None:
+        """Set serve's global_speed_limit until the next config reload, and send each running job its new share.
+
+        A job with its own limit keeps it.
+        """
+        from unshackle.core.config import config
+
+        config.serve["global_speed_limit"] = rate
+        share = self.worker_speed_limit()
+        for job_id in list(self._workers):
+            job = self._jobs.get(job_id)
+            if job is not None and not job.own_speed_limit:
+                self.send_speed_limit(job, share)
+
+    def set_job_speed_limit(self, job: DownloadJob, rate: float | None) -> None:
+        """Give one job its own speed limit, ``None`` for no cap; a running job's worker takes it at once."""
+        job.own_speed_limit = True
+        self.send_speed_limit(job, rate)
+
+    def send_speed_limit(self, job: DownloadJob, rate: float | None) -> None:
+        job.speed_limit = rate
+        worker = self._workers.get(job.job_id)
+        if worker is not None:
+            worker.set_speed_limit(rate)
+        self.publish(job, "progress")
+
     async def run_download_async(self, job: DownloadJob) -> list[str]:
         """Invoke a job worker subprocess to do the download."""
         owner = getattr(job, "owner_key", None)
+        if not job.own_speed_limit:
+            job.speed_limit = self.worker_speed_limit()
+        sent = job.speed_limit
         worker = await WorkerProcess.spawn(
             JobPayload(
                 job.job_id,
                 job.service,
                 job.title_id,
                 job.parameters,
-                self.worker_speed_limit(),
+                job.speed_limit,
                 archive_scope=f"api-{hashlib.sha256(owner.encode()).hexdigest()}" if owner else "api-unowned",
             )
         )
         self._workers[job.job_id] = worker
+        wanted = job.speed_limit if job.own_speed_limit else self.worker_speed_limit()
+        if wanted != sent:  # a limit changed while the worker spawned, before it was in _workers
+            self.send_speed_limit(job, wanted)
 
         try:
             while True:

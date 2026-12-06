@@ -26,6 +26,8 @@ is the same as `{command: "...", event: success, mode: file}`.
 | `event` | `success` | `success` when a file was written, `failure` when the download failed |
 | `mode` | `file` | `file`, `season`, or `run`. See [Modes](#modes) |
 | `wait` | `false` | `true` makes unshackle wait for the script to exit before carrying on. See [Waiting for a script](#wait) |
+| `timeout` | `120` | Seconds a `wait: true` script may run before unshackle stops it. `0` or `null` turns the limit off |
+| `pass_env` | `[]` | Names of environment variables to forward from unshackle to the script. See [Environment](#environment) |
 
 unshackle skips an entry whose `event` or `mode` is not one of the listed values, and logs a
 warning that names the bad value, once per command. unshackle also skips an entry whose
@@ -82,6 +84,43 @@ debug log and carries on. Because the `file` post-script runs between titles, un
 script at a time over a season pack instead of starting them all at once. unshackle only
 logs the exit code: a failing script does not fail the download or change unshackle's own
 exit code. `--postscript` entries never wait.
+
+A waited script gets `timeout` seconds, 120 by default. When it runs longer, unshackle stops
+it and every process it started: on Linux and macOS it sends `SIGTERM` to the script's
+process group, waits five seconds, then sends `SIGKILL` to whatever is left. On Windows
+it ends the script and the processes it started with `taskkill /T`. unshackle then logs a warning, writes a
+`post_script_timeout` entry to the structured debug log, and carries on. The download still
+counts as a success.
+
+```yaml title="unshackle.yaml"
+post_scripts:
+  - command: "python /opt/transcode.py --file={filepath}"
+    wait: true
+    timeout: 0 # no limit: this script can take hours
+```
+
+## Environment { #environment }
+
+A script does not inherit unshackle's environment, so API keys, proxy credentials and
+tokens set for unshackle never reach it. The script gets only:
+
+- These variables, when unshackle has them: `PATH`, `HOME`, `USERPROFILE`, `SYSTEMROOT`,
+  `COMSPEC`, `TMP`, `TEMP`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`,
+  `LANGUAGE`, `TERM` and `TZ`.
+- The variables its entry names in `pass_env`.
+- One `UNSHACKLE_` variable for each [variable](#variables), named in capitals:
+  `UNSHACKLE_FILEPATH`, `UNSHACKLE_TITLE`, `UNSHACKLE_SEASON` and so on. They hold the same
+  values as the `{variable}` placeholders. `UNSHACKLE_EVENT` and `UNSHACKLE_MODE` give the
+  entry's event and mode.
+
+```yaml title="unshackle.yaml"
+post_scripts:
+  - command: "rclone copy {filepath} remote:media"
+    pass_env: [RCLONE_CONFIG, RCLONE_CONFIG_PASS]
+```
+
+unshackle forwards a `pass_env` name only when it is set. An `UNSHACKLE_` variable set in
+unshackle's own environment is not forwarded unless `pass_env` names it.
 
 ## Variables
 
@@ -314,7 +353,8 @@ credentials and `token=` / `api_key=` query parameters are also masked.
 !!! warning "Do not hardcode secrets in the command"
     unshackle cannot recognise an arbitrary secret in the command line, such as
     `-H "Authorization: Bearer <key>"`, and logs it verbatim. Read the secret from a file or an
-    environment variable inside your script rather than putting it in the `command`.
+    environment variable you forward with [`pass_env`](#environment) inside your script rather
+    than putting it in the `command`.
 
 ## Limitations
 

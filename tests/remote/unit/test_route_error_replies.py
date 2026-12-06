@@ -118,6 +118,8 @@ BODIES: dict[str, Any] = {
     "/api/list-tracks": {"service": "EXAMPLE", "title_id": "title-0001"},
     "/api/download": {"service": "EXAMPLE", "title_id": "title-0001"},
     "/api/download/jobs/{job_id}/input": {"response": "1234"},
+    "/api/download/jobs/{job_id}/speed-limit": {"speed_limit": "5M"},
+    "/api/speed-limit": {"speed_limit": "5M"},
     "/api/remote/logins/{login_id}/input": {"response": "1234"},
 }
 AUTHENTICATED_ROUTES = [
