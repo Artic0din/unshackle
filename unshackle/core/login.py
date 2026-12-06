@@ -16,7 +16,7 @@ from filelock import FileLock
 
 from unshackle.core.config import config
 from unshackle.core.credential import Credential
-from unshackle.core.utils.firefox_cookie_extractor import LOCAL_STORAGE_DOMAIN
+from unshackle.core.constants import LOCAL_STORAGE_DOMAIN
 
 
 def get_cookie_path(service: str, profile: str | None) -> Path | None:

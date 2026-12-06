@@ -16,6 +16,8 @@ from http.cookiejar import Cookie, CookieJar
 from pathlib import Path, PurePath
 from urllib.parse import urlsplit
 
+from unshackle.core.constants import LOCAL_STORAGE_DOMAIN as LOCAL_STORAGE_DOMAIN
+
 log = logging.getLogger(__name__)
 
 # Ordinary http(s) LSNG origin directories, e.g. https+++www.example.com or http+++localhost+8080.
@@ -26,10 +28,6 @@ DEFAULT_PORTS = {"http": "80", "https": "443"}
 # A copy takes milliseconds, so a few tries spaced out a little get past a checkpoint or a burst of writes.
 SNAPSHOT_ATTEMPTS = 5
 SNAPSHOT_RETRY_DELAY = 0.05
-
-# The domain of the cookie a LocalStorage key becomes. No request host ends in it, so the cookie is never sent,
-# and a cookie file never keeps it (unshackle.core.login).
-LOCAL_STORAGE_DOMAIN = ".localstorage"
 
 
 class FirefoxCookieJar(CookieJar):

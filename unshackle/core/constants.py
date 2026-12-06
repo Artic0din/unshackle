@@ -68,3 +68,5 @@ TrackT = TypeVar("TrackT", bound="Track")
 # list[Track] won't work because list is invariant.
 # TODO: Add Chapter?
 AnyTrack = Union["Video", "Audio", "Subtitle"]
+
+LOCAL_STORAGE_DOMAIN = ".localstorage"
