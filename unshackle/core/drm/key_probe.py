@@ -165,17 +165,20 @@ def preflight(
     init: Callable[[], bytes | None],
     urls: list[dict[str, Any]],
     session: Any,
+    segments: int | None = None,
 ) -> None:
     """Probe ``drm``'s vault keys on the first fragments of ``urls`` before the bulk download, when it is on.
 
     ``urls`` are the track's segment requests, each a ``url`` and its ``headers``; ``init`` gives the
-    init segment. A track of one segment gets no probe: its one fragment is the whole download.
+    init segment. ``segments`` is the track's segment count when ``urls`` holds only its first ones.
+    A track of one segment gets no probe: its one fragment is the whole download.
     Each fragment downloads once, however many times the probe runs.
     """
     if not (
         config.verify_keys_before_download
         and PROBE_HOOK
-        and len(urls) > 1
+        and urls
+        and (segments or len(urls)) > 1
         and isinstance(drm, (Widevine, PlayReady, ClearKeyCENC))
         and drm.content_keys
         and binaries.FFMPEG

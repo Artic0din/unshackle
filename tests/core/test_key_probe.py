@@ -367,12 +367,16 @@ def test_settle_replaces_a_key_a_sibling_track_already_proved_wrong() -> None:
     assert drm.content_keys == {KID: KEY}
 
 
+@pytest.mark.parametrize("first", [1, CLEAR_LEAD], ids=["one-segment-period", "clear-lead-period"])
 def test_dash_probes_only_the_segments_of_the_first_period(
-    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: int
 ) -> None:
     base = f"http://127.0.0.1:{server.server_address[1]}/"
     template = '<SegmentTemplate timescale="12288" initialization="init.mp4" media="seg_$Number$.m4s" startNumber="{n}" presentationTimeOffset="{t}"><SegmentTimeline><S t="{t}" d="24576" r="{r}"/></SegmentTimeline></SegmentTemplate>'
-    periods = [("0", "PT0S", "PT4S", 1, 0, CLEAR_LEAD - 1), ("1", "PT4S", "PT8S", CLEAR_LEAD + 1, 49152, 3)]
+    periods = [
+        ("0", "PT0S", f"PT{2 * first}S", 1, 0, first - 1),
+        ("1", f"PT{2 * first}S", f"PT{2 * (SEGMENTS - first)}S", first + 1, 24576 * first, SEGMENTS - first - 1),
+    ]
     manifest = f"""<?xml version="1.0"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">
   <BaseURL>{base}</BaseURL>
@@ -389,12 +393,10 @@ def test_dash_probes_only_the_segments_of_the_first_period(
     class Probed(Exception):
         pass
 
-    def preflight(drm: Any, licence: Any, track_kid: Any, init: Any, urls: Any, session: Any) -> None:
-        # a later period can have its own init segment, which the first period's init must not decrypt
-        assert [u["url"] for u in urls] == [f"{base}seg_{i}.m4s" for i in range(1, CLEAR_LEAD + 1)]
-        raise Probed
+    def hook(drm: Any, licence: Any, track_kid: Any, probe: Any) -> None:
+        raise Probed(probe())
 
-    monkeypatch.setattr(key_probe, "preflight", preflight)
+    monkeypatch.setattr(key_probe, "PROBE_HOOK", hook)
     track = DASH.from_text(manifest, url=f"{base}m.mpd").to_tracks("en").videos[0]
     track.drm = [Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]))]
     ctx = DownloadContext(
@@ -404,8 +406,11 @@ def test_dash_probes_only_the_segments_of_the_first_period(
         license_widevine=lambda drm, track_kid=None: drm.content_keys.__setitem__(KID, KEY),
     )
 
+    # a one-segment first period still gets its probe, since the track has more segments
     with pytest.raises(Probed):
         DASH.download_track(track, ctx)
+    # a later period can have its own init segment, which the first period's init must not decrypt
+    assert [p for p in server.requests if p.startswith("/seg_")] == [f"/seg_{i}.m4s" for i in range(1, first + 1)]
 
 
 def test_a_failed_init_fetch_skips_the_probe(monkeypatch: pytest.MonkeyPatch) -> None:

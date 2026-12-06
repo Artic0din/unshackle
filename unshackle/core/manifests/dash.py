@@ -706,7 +706,7 @@ class DASH:
         probe_urls = [
             {"url": url, "headers": {"Range": f"bytes={r}"} if r else {}} for url, r in segments[:first_period_end]
         ]
-        key_probe.preflight(drm, ctx.license_widevine, track_kid, lambda: init_data, probe_urls, session)
+        key_probe.preflight(drm, ctx.license_widevine, track_kid, lambda: init_data, probe_urls, session, len(segments))
 
         progress(total=len(segments))
 
