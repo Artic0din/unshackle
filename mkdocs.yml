@@ -136,6 +136,7 @@ nav:
           - Authentication: dev/rest-api/authentication.md
           - Dashboard: dev/rest-api/dashboard.md
           - Remote Sessions: guide/remote-sessions.md
+          - Running in Docker: guide/docker.md
   - Configuration:
       - Overview: reference/configuration/index.md
       - Directories: reference/configuration/directories.md

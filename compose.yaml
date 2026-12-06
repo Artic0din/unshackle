@@ -1,0 +1,30 @@
+# Runs `unshackle serve` on a LAN host. Setup: docs/guide/docker.md
+# Create the three host folders before the first `docker compose up`, owned by PUID:PGID,
+# or Docker creates them as root and unshackle cannot write to them.
+services:
+  unshackle:
+    build: .
+    image: unshackle:local
+    container_name: unshackle
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    # the host user that owns ./config, ./data and ./downloads
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      TZ: ${TZ:-UTC}
+    ports:
+      # set UNSHACKLE_BIND=127.0.0.1 to serve this host only
+      - "${UNSHACKLE_BIND:-0.0.0.0}:${UNSHACKLE_PORT:-8786}:8786"
+    volumes:
+      # unshackle.yaml goes in ./config/unshackle/unshackle.yaml
+      - ./config:/config
+      # cookies, WVDs, PRDs, cache, logs, vaults and services: point `directories` in unshackle.yaml here
+      - ./data:/data
+      - ./downloads:/downloads
+      # Optional external tools (mp4decrypt, shaka-packager, ...) are not in the image. Either put Linux
+      # builds in ./data/unshackle/binaries/ (unshackle looks there first), or mount each one read-only:
+      # - /usr/local/bin/mp4decrypt:/usr/local/bin/mp4decrypt:ro
+      # - /usr/local/bin/packager:/usr/local/bin/shaka-packager:ro
