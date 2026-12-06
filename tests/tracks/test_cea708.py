@@ -214,6 +214,16 @@ def test_decode_keeps_a_pop_on_caption_its_replacement_starts_with() -> None:
     }
 
 
+def test_decode_extends_paint_on_text_while_an_empty_window_clears() -> None:
+    """Clearing a visible window that shows nothing replaces no caption."""
+    cc = {
+        5: dtvcc([(1, define(1) + bytes([0x89, 0x02])), (1, define(0) + bytes([0x89, 0x01]) + b"CAP")]),
+        25: dtvcc([(1, bytes([0x88, 0x02, 0x80]) + b"TION")]),
+        45: dtvcc([(1, b) for b in hide(0)]),
+    }
+    assert cea708.decode(stream(50, cc, False, False), False, {1}) == {1: [Cue(0.2, 1.8, "CAPTION")]}
+
+
 def test_decode_skips_a_p16_surrogate_that_srt_cannot_encode() -> None:
     """P16 D8 A1 (EUC-KR in a Korean service) is no Unicode character; 4E 2D is U+4E2D."""
     cc = {1: dtvcc([(1, define(0) + bytes([0x89, 0x01, 0x18, 0xD8, 0xA1, 0x18, 0x4E, 0x2D]) + b"OK")])}

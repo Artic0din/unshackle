@@ -186,6 +186,9 @@ class _Window:
     def text(self) -> str:
         return "\n".join(t for t in ("".join(line).strip() for line in self.lines) if t)
 
+    def shows(self) -> bool:
+        return self.visible and bool(self.text())
+
 
 class _Service:
     """One caption service's eight windows, and the cues its visible text makes over time."""
@@ -196,7 +199,7 @@ class _Service:
         self.cues: list[Cue] = []
         self.shown = ""
         self.since = 0.0
-        self.replaced = False  # a visible window was hidden or cleared since the last settle
+        self.replaced = False  # a window showing text was hidden or cleared since the last settle
 
     def screen(self) -> str:
         visible = sorted((w.anchor, n) for n, w in self.windows.items() if w.visible)
@@ -283,7 +286,7 @@ class _Service:
             window.col -= 1
             del window.lines[window.row][window.col : window.col + 1]
         elif code == 0x0C:  # FF
-            self.replaced |= window.visible
+            self.replaced |= window.shows()
             window.clear()
         elif code == 0x0D:  # CR
             window.carriage_return()
@@ -298,27 +301,27 @@ class _Service:
                 self.current = code - 0x80
         elif code == 0x88:  # CLW
             for _, window in self._each(params[0]):
-                self.replaced |= window.visible
+                self.replaced |= window.shows()
                 window.clear()
         elif code == 0x89:  # DSW
             for _, window in self._each(params[0]):
                 window.visible = True
         elif code == 0x8A:  # HDW
             for _, window in self._each(params[0]):
-                self.replaced |= window.visible
+                self.replaced |= window.shows()
                 window.visible = False
         elif code == 0x8B:  # TGW
             for _, window in self._each(params[0]):
-                self.replaced |= window.visible
+                self.replaced |= window.shows()
                 window.visible = not window.visible
         elif code == 0x8C:  # DLW
             for n, window in self._each(params[0]):
-                self.replaced |= window.visible
+                self.replaced |= window.shows()
                 del self.windows[n]
                 if self.current == n:
                     self.current = None
         elif code == 0x8F:  # RST
-            self.replaced |= any(w.visible for w in self.windows.values())
+            self.replaced |= any(w.shows() for w in self.windows.values())
             self.windows.clear()
             self.current = None
         elif code == 0x92:  # SPL
