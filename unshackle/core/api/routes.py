@@ -58,6 +58,7 @@ from unshackle.core.api.handlers import (
     remote_logins_handler,
     remote_services_info,
     request_policy,
+    require_admin,
     retry_download_job_handler,
     search_handler,
     server_account_regions,
@@ -76,6 +77,9 @@ from unshackle.core.api.handlers import (
     session_segments_handler,
     session_titles_handler,
     session_tracks_handler,
+    set_job_speed_limit_handler,
+    set_speed_limit_handler,
+    speed_limit_handler,
     tunnel_check_handler,
     tunnel_handler,
 )
@@ -1924,6 +1928,145 @@ async def download_job_input(request: web.Request) -> web.Response:
     job_id = request.match_info["job_id"]
     data = await json_body(request)
     return await download_job_input_handler(data, job_id, request)
+
+
+@api_handler
+async def download_job_speed_limit(request: web.Request) -> web.Response:
+    """
+    Set a download job's speed limit.
+    ---
+    summary: Set a download job's speed limit
+    description: >
+      Give a queued or running job its own speed limit, which a later change of the global speed limit leaves be.
+      A running job takes it at once, mid-download, except segments a multiprocess batch already handed to its
+      child processes. The job shows it in `speed_limit`. Needs the admin key.
+    parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - speed_limit
+            properties:
+              speed_limit:
+                oneOf:
+                  - type: number
+                    minimum: 0
+                  - type: string
+                    example: 5M
+                nullable: true
+                description: Bytes/sec, or a size such as 500k, 5M or 1.5G (bytes, not bits); 0 or null for no cap
+    responses:
+      '200':
+        description: Limit applied
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                job_id:
+                  type: string
+                speed_limit:
+                  type: number
+                  nullable: true
+      '400':
+        description: Invalid request body or speed limit
+      '403':
+        description: The API key is not an admin key
+      '404':
+        description: Job not found
+      '409':
+        description: Job is completed, failed or cancelled
+    """
+    require_admin(request)
+    data = await json_body(request)
+    return await set_job_speed_limit_handler(data, request.match_info["job_id"], request)
+
+
+@api_handler
+async def speed_limit(request: web.Request) -> web.Response:
+    """
+    Get the global speed limit.
+    ---
+    summary: Get the global speed limit
+    description: The server-wide speed limit and the equal share of it that each download job slot gets.
+    responses:
+      '200':
+        description: Speed limits
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                global_speed_limit:
+                  type: number
+                  nullable: true
+                  description: serve.global_speed_limit in bytes/sec, null for no cap
+                job_speed_limit:
+                  type: number
+                  nullable: true
+                  description: The share of it each job slot gets, in bytes/sec
+    """
+    return await speed_limit_handler(request)
+
+
+@api_handler
+async def update_speed_limit(request: web.Request) -> web.Response:
+    """
+    Set the global speed limit.
+    ---
+    summary: Set the global speed limit
+    description: >
+      Change serve.global_speed_limit until the next config reload. Each running job without its own limit takes
+      its new share at once, mid-download. Needs the admin key.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - speed_limit
+            properties:
+              speed_limit:
+                oneOf:
+                  - type: number
+                    minimum: 0
+                  - type: string
+                    example: 5M
+                nullable: true
+                description: Bytes/sec, or a size such as 500k, 5M or 1.5G (bytes, not bits); 0 or null for no cap
+    responses:
+      '200':
+        description: Speed limits after the change
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                global_speed_limit:
+                  type: number
+                  nullable: true
+                  description: serve.global_speed_limit in bytes/sec, null for no cap
+                job_speed_limit:
+                  type: number
+                  nullable: true
+                  description: The share of it each job slot gets, in bytes/sec
+      '400':
+        description: Invalid request body or speed limit
+      '403':
+        description: The API key is not an admin key
+    """
+    require_admin(request)
+    data = await json_body(request)
+    return await set_speed_limit_handler(data, request)
 
 
 @api_handler
@@ -3889,6 +4032,9 @@ ROUTES: list[tuple[str, str, Handler, bool]] = [
     ("POST", "/api/download/jobs/{job_id}/retry", retry_download_job, False),
     ("POST", "/api/download/jobs/{job_id}/priority", prioritize_download_job, False),
     ("POST", "/api/download/jobs/{job_id}/input", download_job_input, False),
+    ("POST", "/api/download/jobs/{job_id}/speed-limit", download_job_speed_limit, False),
+    ("GET", "/api/speed-limit", speed_limit, False),
+    ("POST", "/api/speed-limit", update_speed_limit, False),
     ("GET", "/api/profiles", profiles, False),
     ("GET", "/api/config", server_config, False),
     ("GET", "/api/history", download_history, False),

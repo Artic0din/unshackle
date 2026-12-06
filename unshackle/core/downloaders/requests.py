@@ -112,29 +112,68 @@ class SpeedWindow:
         return delta / span
 
 
-class TokenBucket:
-    """Aggregate byte-rate limiter shared by every download thread."""
+CANCEL_POLL = 0.25
+"""The longest one debt sleep of ``TokenBucket.consume`` runs before it checks DOWNLOAD_CANCELLED again."""
 
-    def __init__(self, rate: float) -> None:
-        self.rate = rate
-        self.capacity = rate
+
+class TokenBucket:
+    """Aggregate byte-rate limiter shared by every download thread; ``set_rate`` changes it while they run."""
+
+    def __init__(self, rate: float | None) -> None:
+        self.rate = rate or None
+        self.capacity = rate or 0.0
         self.tokens = 0.0
         self.ts = time.monotonic()
+        self.refilled = 0.0  # every token added so far: a waiter's debt is paid once this passes its mark
+        self.epoch = 0  # an uncap forgives every debt, even one a later re-cap would otherwise revive
         self.lock = threading.Lock()
+        self.changed = threading.Condition(self.lock)
+
+    def refill(self, now: float) -> None:
+        if self.rate is not None:
+            added = (now - self.ts) * self.rate
+            self.refilled += added
+            self.tokens = min(self.capacity, self.tokens + added)
+        self.ts = now
+
+    def set_rate(self, rate: float | None) -> None:
+        """Change the rate in place, ``0`` or ``None`` to uncap; threads waiting on a debt re-time it at once."""
+        if rate is not None and not 0 <= rate <= sys.float_info.max:
+            raise ValueError(f"Invalid speed limit {rate!r}: must be a positive number of bytes/sec.")
+        with self.changed:
+            self.refill(time.monotonic())
+            rate = rate or None
+            if rate is None:
+                self.epoch += 1
+                self.tokens = 0.0
+            elif self.rate is None:
+                self.tokens = 0.0
+            else:
+                self.tokens = min(rate, self.tokens)
+            self.rate = rate
+            self.capacity = rate or 0.0
+            self.changed.notify_all()
 
     def consume(self, n: int) -> None:
         # tokens may go negative; waiting for n > capacity would deadlock
-        with self.lock:
-            now = time.monotonic()
-            self.tokens = min(self.capacity, self.tokens + (now - self.ts) * self.rate)
-            self.ts = now
+        with self.changed:
+            if self.rate is None:
+                return
+            self.refill(time.monotonic())
             self.tokens -= n
-            wait = -self.tokens / self.rate if self.tokens < 0 else 0.0
-        if wait > 0:
-            DOWNLOAD_CANCELLED.wait(wait)
+            paid_at = self.refilled - min(self.tokens, 0.0)
+            epoch = self.epoch
+            while self.rate is not None and self.epoch == epoch and not DOWNLOAD_CANCELLED.is_set():
+                owed = paid_at - self.refilled
+                if owed < 1:  # under a byte is float residue; sleeping on it can spin without the clock moving
+                    return
+                self.changed.wait(min(owed / self.rate, CANCEL_POLL))
+                self.refill(time.monotonic())
 
 
 speed_limiter: TokenBucket | None = None
+live_speed_limit = False
+SPEED_LIMIT_LOCK = threading.Lock()
 
 SPEED_UNITS = {
     "": 1,
@@ -172,7 +211,7 @@ def parse_speed_limit(value: str | int | float | None) -> float | None:
     rate = float(match.group(1)) * SPEED_UNITS[match.group(2) or ""]
     if rate > sys.float_info.max:
         raise ValueError(f"Invalid speed limit {value!r}: too large")
-    return rate
+    return rate or None
 
 
 def format_speed(bytes_per_sec: float) -> str:
@@ -180,10 +219,30 @@ def format_speed(bytes_per_sec: float) -> str:
     return f"{filesize.decimal(math.ceil(bytes_per_sec))}/s"
 
 
-def set_speed_limit(bytes_per_sec: float | None) -> None:
-    """Set (or clear) the download speed limit shared by all threads."""
-    global speed_limiter
-    speed_limiter = TokenBucket(bytes_per_sec) if bytes_per_sec else None
+def set_speed_limit(bytes_per_sec: float | None, *, live: bool = False) -> None:
+    """Set, change or clear the download speed limit shared by all threads.
+
+    A limiter that exists changes in place, so transfers that already hold it follow the new rate at once. A
+    transfer that started with no limiter takes a new one from its next segment or part. ``live`` marks a limit
+    serve gave a job worker: it makes a limiter even with no cap, so a cap sent later reaches transfers already
+    running, and a later startup call, which the job's dl.result makes, keeps it.
+    """
+    global speed_limiter, live_speed_limit
+    with SPEED_LIMIT_LOCK:  # the worker's stdin reader and its dl.result can both make the first limiter
+        if live:
+            live_speed_limit = True
+        elif live_speed_limit:
+            return
+        if speed_limiter is not None:
+            speed_limiter.set_rate(bytes_per_sec)
+        elif bytes_per_sec or live:
+            speed_limiter = TokenBucket(bytes_per_sec)
+
+
+def speed_capped() -> bool:
+    """Whether the shared limiter has a rate: an uncap keeps the limiter for the transfers that hold it."""
+    limiter = speed_limiter
+    return limiter is not None and limiter.rate is not None
 
 
 def adaptive_chunk_size(content_length: int) -> int:
@@ -1054,8 +1113,9 @@ def download(
 
             limiter = speed_limiter
             chunk_size = adaptive_chunk_size(content_length)
-            if limiter:
-                chunk_size = min(chunk_size, max(8192, int(limiter.rate / 4)))
+            rate = limiter.rate if limiter is not None else None  # one read: a live uncap can clear it meanwhile
+            if rate:
+                chunk_size = min(chunk_size, max(8192, int(rate / 4)))
             secured = written if part_mode else resume_offset
             total_size = (resume_offset + content_length) if resumed and content_length > 0 else content_length
 
@@ -1648,14 +1708,14 @@ def requests(
     # configured cap would silently stop applying; the cap wins over the fan-out, matching
     # the speed_limiter gates on the ranged-parallel paths.
     limiter = speed_limiter
-    if processes > 1 and len(urls) >= MP_MIN_SEGMENTS and limiter is not None:
+    if processes > 1 and len(urls) >= MP_MIN_SEGMENTS and speed_capped():
         processes = 1
         if debug_logger:
             debug_logger.log(
                 level="DEBUG",
                 operation="downloader_mp_fallback",
                 message="Speed limit is set; spawned children cannot share its budget, using a single process",
-                context={"url_count": len(urls), "speed_limit": limiter.rate},
+                context={"url_count": len(urls), "speed_limit": limiter.rate if limiter else None},
             )
 
     # Process fan-out: split a large segment batch across spawned children. Single-URL and small
@@ -1754,7 +1814,7 @@ def requests(
             ranged_used = False
             if (
                 max_workers > 1
-                and speed_limiter is None
+                and not speed_capped()
                 and not has_range_header(url_item)
                 and not url_item["save_path"].exists()
             ):
@@ -2130,7 +2190,7 @@ def requests(
                 if (
                     len(pending) < target
                     and seg_durations
-                    and speed_limiter is None
+                    and not speed_capped()
                     and now - last_hedge_check > 0.5
                     and not DOWNLOAD_CANCELLED.is_set()
                 ):
