@@ -40,7 +40,7 @@ def test_run_download_async_sends_share_in_payload(monkeypatch, tmp_path):
         raise Stop
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
-    job = SimpleNamespace(job_id="j1", service="SVC", title_id="t", parameters={})
+    job = SimpleNamespace(job_id="j1", service="SVC", title_id="t", parameters={}, own_speed_limit=False)
     with pytest.raises(Stop):
         asyncio.run(DownloadQueueManager(max_concurrent_downloads=4).run_download_async(job))
     assert seen["payload"]["speed_limit"] == 2_000_000.0
@@ -63,7 +63,8 @@ def test_worker_main_passes_payload_limit_to_the_download(monkeypatch, tmp_path,
     )
     assert download_worker.main(["w", str(payload), str(tmp_path / "result.json")]) == 0
     assert seen["speed_limit"] == limit
-    assert requests_downloader.speed_limiter is None
+    # the worker holds a bucket from the start, even uncapped, so a live cap reaches transfers already running
+    assert requests_downloader.speed_limiter is not None and requests_downloader.speed_limiter.rate == limit
 
 
 @pytest.mark.parametrize("share", [500_000.0, None])

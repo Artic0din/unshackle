@@ -160,7 +160,7 @@ def test_dispatch_survives_an_unbalanced_quote(caplog):
 )
 def test_malformed_post_scripts_config_shapes(monkeypatch, raw, expected):
     monkeypatch.setattr(config, "post_scripts", raw)
-    assert [c for c, _ in _entries("success", "file")] == expected
+    assert [e.command for e in _entries("success", "file")] == expected
 
 
 def test_typoed_event_or_mode_warns_instead_of_silently_dropping(monkeypatch, caplog):
@@ -171,7 +171,9 @@ def test_typoed_event_or_mode_warns_instead_of_silently_dropping(monkeypatch, ca
         [{"command": "typo.py", "mode": "seson"}, {"command": "ok.py", "mode": "season"}],
     )
     for dispatch_mode in ("file", "season", "run"):
-        assert [c for c, _ in _entries("success", dispatch_mode)] == (["ok.py"] if dispatch_mode == "season" else [])
+        assert [e.command for e in _entries("success", dispatch_mode)] == (
+            ["ok.py"] if dispatch_mode == "season" else []
+        )
     assert caplog.text.count("unknown event/mode") == 1  # warned once, not per dispatch
 
 
