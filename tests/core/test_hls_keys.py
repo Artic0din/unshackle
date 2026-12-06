@@ -300,6 +300,26 @@ def test_aes_128_output_is_the_plaintext(
     assert keys_requested(server) == requested
 
 
+@pytest.mark.parametrize(
+    "iv_attribute, ivs",
+    [
+        pytest.param("", [(SEQUENCE + i).to_bytes(16, "big") for i in range(6)], id="missing-is-the-media-sequence"),
+        pytest.param(",IV=0x01", [(1).to_bytes(16, "big")] * 6, id="short"),
+        pytest.param(",IV=0x1", [(1).to_bytes(16, "big")] * 6, id="odd-digit-count"),
+        pytest.param(",IV=0X01", [(1).to_bytes(16, "big")] * 6, id="uppercase-prefix"),
+    ],
+)
+def test_aes_128_explicit_iv_is_a_128_bit_integer(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, iv_attribute: str, ivs: list[bytes]
+) -> None:
+    """RFC 8216 §4.3.2.4: an explicit IV is a 128-bit integer for every segment; without one each IV is §5.2's."""
+    segments = {f"/s{i}.ts": aes_cbc(PLAIN[i], KEYS["k1"], iv) for i, iv in enumerate(ivs)}
+
+    output = download(server, tmp_path, monkeypatch, {0: [K1 + iv_attribute]}, cdm=None, routes=segments)
+
+    assert output == b"".join(PLAIN)
+
+
 def test_aes_128_fmp4_is_decrypted_past_the_tag(server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One init segment and no tag in the window is also the shape that a rolling merge takes."""
     monkeypatch.setattr(config, "merge_segments", True)

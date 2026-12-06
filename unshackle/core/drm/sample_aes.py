@@ -445,7 +445,7 @@ class SampleAES(ClearKey):
             drm_type="SampleAES",
             file=path.name,
         )
-        decrypted = decrypt_segment(data, self.key, self.iv[: AES.block_size])
+        decrypted = decrypt_segment(data, self.key, self.iv)
         decrypted_path = path.with_suffix(f".decrypted{path.suffix}")
         try:
             decrypted_path.write_bytes(decrypted)

@@ -370,6 +370,23 @@ def test_get_drm_gives_sample_aes_for_an_identity_key_and_keeps_aes_128() -> Non
         HLS.get_drm(fairplay)
 
 
+@pytest.mark.parametrize("iv", ["0x1", "0X01"])
+def test_a_short_explicit_iv_decrypts_packed_audio(tmp_path: Path, iv: str) -> None:
+    """RFC 8216 §4.3.2.4: IV=0x1 is the 128-bit integer 1, so 15 zero bytes then 01."""
+    data_key = "data:text/plain;base64,AAECAwQFBgcICQoLDA0ODw=="
+    drm = HLS.get_drm(m3u8.model.Key("SAMPLE-AES", "", data_key, iv=iv, keyformat="identity"))
+    short_iv = (1).to_bytes(16, "big")
+    clear = id3_timestamp(900000) + adts_frame(bytes(range(64)) * 2)
+    head = id3_end(clear, 0)
+    segment = tmp_path / "0.aac"
+    segment.write_bytes(clear[:head] + encrypt_audio(clear[head:], KEYS["k1"], short_iv))
+
+    assert type(drm) is SampleAES and drm.iv == short_iv
+    drm.decrypt(segment)
+
+    assert segment.read_bytes() == clear
+
+
 def test_a_remote_client_takes_the_sample_aes_entry_of_a_track() -> None:
     """Like AES-128, the client reads the key from the playlist again, so the entry neither stops the title nor rebuilds."""
     assert reconstruct_drm(serialize_drm([SampleAES(bytes(16), EXPLICIT_IV)])) == []
