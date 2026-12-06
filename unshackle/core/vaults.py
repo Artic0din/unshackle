@@ -218,6 +218,8 @@ class Vaults:
         The flag of a ``licence`` content key goes through the vault writer, after the licence's own write of the pair.
         """
         if licence:
+            with self.lock:
+                self.flagged.add((kid, key))
             self._write(partial(self.flag_bad_key, kid, key))
             return
         with self.lock:

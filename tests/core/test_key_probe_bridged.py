@@ -181,3 +181,17 @@ def test_a_licence_key_of_a_track_that_is_not_bridged_is_not_probed(vault_kid: b
     assert len(given) == (1 if vault_kid else 0)  # only the vault key brings a probe
     assert drm.content_keys[KID] == BAD
     assert not vaults.proved_wrong(KID, BAD)
+
+
+def test_zero_kid_fragment_flags_single_bridged_licence_key_synchronously() -> None:
+    keys = resolver(vaults_of(service="SVC"), tag="SVC")
+    drm = bridged_drm({KID: BAD}, bridged=True)
+    probe, _ = probes(failed(UUID(int=0)))
+
+    with pytest.raises(click.ClickException, match=f"licence content key of KID {KID.hex} does not decrypt"):
+        settle(keys, drm, None, KID, probe)
+
+    # Flagged in memory immediately before waiting on async vault writes.
+    assert keys.vaults.proved_wrong(KID, BAD)
+    keys.vaults.wait_writes()
+    assert drm.content_keys == {}
