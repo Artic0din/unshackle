@@ -126,7 +126,7 @@ def settle(
     vaults = resolver.vaults
     remote = 1 if resolver.source and resolver.source.key_arrival.needs_no_cdm else 0
     returned: set[tuple[UUID, str]] = set()  # flagged pairs a licence gave again, as decrypt_verified keeps them
-    for _ in range(len(vaults) + remote + 1):
+    for _ in range((len(vaults) + remote) * len(vaults.tags) + 1):
         keys: dict[UUID, str] = drm.content_keys
         # a pair another track's check proved wrong lost its vault source, so it is replaced without a probe
         bad = {kid: key for kid, key in keys.items() if (kid, key) not in returned and vaults.proved_wrong(kid, key)}

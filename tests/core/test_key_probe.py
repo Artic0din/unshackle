@@ -451,3 +451,36 @@ def test_hls_probes_its_init_and_segment_requests_before_the_download(
     with pytest.raises(Probed):
         HLS.download_track(track, ctx)
     assert not any(path.startswith("/seg_") for path in server.requests)
+
+
+def test_remote_only_probe_skips_bad_service_and_generic_keys_to_reach_cdm(tmp_path: Path) -> None:
+    bad_generic = "bb" * 16
+    remote = Remote("remote", tmp_path / "remote.db")
+    remote.add_key("SVC", KID, BAD)
+    remote.add_key("generic", KID, bad_generic)
+    vaults = Vaults("SVC")
+    vaults.vaults = [remote]
+    res = resolver(vaults, tag="SVC")
+
+    drm = Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]))
+    cdm_calls = 0
+
+    def licence(target: Widevine, track_kid: UUID | None = None) -> None:
+        nonlocal cdm_calls
+        key, _ = vaults.get_key(KID)
+        if key:
+            target.content_keys[KID] = key
+            return
+        cdm_calls += 1
+        target.content_keys[KID] = KEY
+
+    licence(drm, track_kid=KID)
+    assert drm.content_keys[KID] == BAD
+
+    def probe() -> Probe:
+        verdict = Verdict.PASSED if drm.content_keys.get(KID) == KEY else Verdict.FAILED
+        return Probe(verdict, frozenset({KID}))
+
+    settle(res, drm, licence, KID, probe)
+    assert drm.content_keys[KID] == KEY
+    assert cdm_calls == 1
