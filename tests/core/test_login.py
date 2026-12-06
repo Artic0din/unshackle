@@ -3,15 +3,18 @@
 Saves to one cookie file, from any thread or process, merge in turn and replace the file whole.
 """
 
+import email.message
 import multiprocessing
 import stat
 import sys
 import threading
+import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from http.cookiejar import Cookie, CookieJar, MozillaCookieJar
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -382,3 +385,38 @@ def test_save_cookies_with_no_baseline_writes_every_cookie_of_the_jar(
 
     assert _names(login.load_cookie_file(file)) == {"a": "1", "sid": "old", "other": "kept"}
     assert set(state) == {(".example.com", "/", "a"), (".example.com", "/", "sid")}
+
+
+def test_a_cookie_a_response_resets_unchanged_keeps_a_sign_in_refresh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + "#HttpOnly_" + _row("sid", "old"), "utf8")
+    session, baseline = _dl_session(requests.Session, file)
+    headers = email.message.Message()
+    headers["Set-Cookie"] = "sid=old; Domain=example.com; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600"
+    response = SimpleNamespace(info=lambda: headers)
+    session.cookies.extract_cookies(response, urllib.request.Request("https://www.example.com/"))
+
+    login.save_login_cookies("EXAMPLE", None, _jar(sid="NEW"))
+    login.save_cookies(file, session.cookies, baseline)
+
+    assert _names(login.load_cookie_file(file)) == {"sid": "NEW"}
+
+
+def test_an_unchanged_dl_save_does_not_recreate_a_file_a_sign_in_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("sid", "old"), "utf8")
+    session, baseline = _dl_session(requests.Session, file)
+    expiring = CookieJar()
+    expiring.server_expired = {(".example.com", "/", "sid")}  # type: ignore[attr-defined]
+
+    login.save_login_cookies("EXAMPLE", None, expiring)
+    assert not file.exists()
+    login.save_cookies(file, session.cookies, baseline)
+
+    assert not file.exists()
