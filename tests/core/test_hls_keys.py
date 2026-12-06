@@ -7,6 +7,7 @@ AES-128 segments from a localhost server and compare the output with the plainte
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from pywidevine.pssh import PSSH
 from tests.core.test_clearkey import encrypt as aes_cbc
 from tests.core.test_hls_licence_only_key_rotation import key_tag
 from tests.core.test_resume_hls_integration import server as server  # noqa: F401
+from unshackle.core import binaries
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY
@@ -177,12 +179,17 @@ def download(
     drop: tuple[int, ...] = (),
     licence: Any = None,
     drm: list[Any] | None = None,
+    routes: dict[str, bytes] | None = None,
 ) -> bytes:
-    """Run HLS.download_track on segments encrypted with `keys`, for a track with DRM `drm`; return the output."""
+    """Run HLS.download_track on segments encrypted with `keys`, for a track with DRM `drm`; return the output.
+
+    `routes` replaces what the server sends for those paths, such as real media in place of a segment.
+    """
     server.routes |= {"/init.mp4": INIT, **{f"/{name}": key for name, key in KEYS.items()}}
     server.routes["/media.m3u8"] = playlist(tags).encode()
     for i, key in enumerate(keys):
         server.routes[f"/s{i}.ts"] = encrypt(i, key)
+    server.routes |= routes or {}
     track = Audio(
         url=f"http://127.0.0.1:{server.server_address[1]}/media.m3u8",
         language="en",
@@ -514,6 +521,127 @@ def test_a_window_of_the_clear_lead_skips_the_drm_of_the_track(
 
     assert result == layout(output)
     assert handed_on == [None]
+
+
+def widevine_a() -> Widevine:
+    return Widevine(pssh=PSSH.new(key_ids=[KID_A], system_id=PSSH.SystemId.Widevine))
+
+
+@pytest.mark.parametrize(
+    "tags, drop, drm, output",
+    [
+        pytest.param({0: [FIRST], 1: [LATER]}, (), False, "F0 L12345", id="whole-track"),
+        pytest.param({0: [FIRST], 1: [LATER]}, (2, 3, 4, 5), False, "F0 L1", id="filter"),
+        pytest.param({0: [FIRST], 1: [LATER], 2: [WV_A]}, (2, 3, 4, 5), True, "F0 L1", id="window-of-the-clear-lead"),
+    ],
+)
+def test_a_clear_track_keeps_each_init_segment_with_its_own_segments(
+    server: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tags: dict[int, list[str]],
+    drop: tuple[int, ...],
+    drm: bool,
+    output: str,
+) -> None:
+    """A new EXT-X-MAP with no EXT-X-DISCONTINUITY ends the clear span before it, as a new key tag does."""
+    monkeypatch.setattr(Audio, "get_key_id", lambda self, data: None)
+    server.routes |= {"/first.mp4": b"first", "/later.mp4": b"later"}
+    monkeypatch.setattr(
+        hls_module, "decrypt_track", lambda *args, **kwargs: pytest.fail("a clear segment was decrypted")
+    )
+
+    result = download(
+        server,
+        tmp_path,
+        monkeypatch,
+        tags,
+        cdm=cdm_type_stub("widevine"),
+        drop=drop,
+        drm=[widevine_a()] if drm else None,
+    )
+
+    assert result == layout(output)
+
+
+def test_the_drm_of_a_track_with_no_key_tag_stays_in_force_at_a_new_init_segment(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A DRM from the service, with no EXT-X-KEY tag, decrypts each init segment with its own segments."""
+    monkeypatch.setattr(Audio, "get_key_id", lambda self, data: None)
+    server.routes |= {"/first.mp4": b"first", "/later.mp4": b"later"}
+    passes: list[bytes] = []
+    monkeypatch.setattr(
+        hls_module, "decrypt_track", lambda drm, path, *args, **kwargs: passes.append(path.read_bytes())
+    )
+    licensed: list[UUID | None] = []
+
+    result = download(
+        server,
+        tmp_path,
+        monkeypatch,
+        {0: [FIRST], 1: [LATER]},
+        cdm=cdm_type_stub("widevine"),
+        drm=[widevine_a()],
+        licence=lambda drm, track_kid=None: licensed.append(track_kid),
+    )
+
+    assert licensed == [KID_A]
+    assert passes == [layout("F0"), layout("L12345")]
+    assert result == layout("F0 L12345")
+
+
+def hls_fragments(out: Path, *x264: str) -> list[bytes]:
+    """The init segment and the six 1 s fragments FFmpeg's HLS muxer writes for 6 s of 10 fps H.264."""
+    out.mkdir()
+    subprocess.run(
+        [
+            *(str(binaries.FFMPEG), "-nostdin", "-v", "error", "-f", "lavfi"),
+            *("-i", "testsrc2=size=160x90:rate=10:duration=6"),
+            *("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", *x264),
+            *("-f", "hls", "-hls_segment_type", "fmp4", "-hls_time", "1"),
+            *("-hls_segment_filename", str(out / "%d.m4s"), str(out / "media.m3u8")),
+        ],
+        check=True,
+    )
+    return [(out / "init.mp4").read_bytes(), *((out / f"{i}.m4s").read_bytes() for i in range(len(PLAIN)))]
+
+
+@pytest.mark.skipif(binaries.FFMPEG is None or binaries.FFProbe is None, reason="requires ffmpeg and ffprobe")
+def test_a_clear_track_across_an_init_change_decodes_with_ffmpeg(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real H.264 fragments across an EXT-X-MAP change with no EXT-X-DISCONTINUITY decode with no error.
+
+    Two encodes of one source give the init segments: High profile for the first fragment, then Baseline, whose
+    fragments carry their own SPS and PPS. FFmpeg reads the first moov only (#107), so the first fragment decodes only
+    behind its own init segment.
+    """
+    gop = "keyint=10:min-keyint=10:scenecut=0"
+    init_f, first, *_ = hls_fragments(tmp_path / "f", "-profile:v", "high", "-x264-params", f"{gop}:bframes=0")
+    init_l, _, *later = hls_fragments(
+        tmp_path / "l", "-profile:v", "baseline", "-x264-params", f"{gop}:repeat-headers=1"
+    )
+    routes = {"/first.mp4": init_f, "/later.mp4": init_l} | {f"/s{i}.ts": f for i, f in enumerate([first, *later])}
+    output = tmp_path / "track.mp4"
+
+    output.write_bytes(download(server, tmp_path, monkeypatch, {0: [FIRST], 1: [LATER]}, cdm=None, routes=routes))
+
+    errors = subprocess.run(
+        [str(binaries.FFMPEG), "-nostdin", "-v", "error", "-i", str(output), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    frames = subprocess.run(
+        [str(binaries.FFProbe), "-v", "error", "-count_frames", "-select_streams", "v:0"]
+        + ["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(output)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert errors == ""
+    assert int(frames) == 60
 
 
 @pytest.mark.parametrize("discontinuity", [[], ["#EXT-X-DISCONTINUITY"]], ids=["no-discontinuity", "discontinuity"])

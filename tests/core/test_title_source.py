@@ -15,6 +15,7 @@ from tests.lang_selection import test_kind_only_selection as harness
 from tests.lang_selection.test_kind_only_selection import FakeService
 from tests.remote.key_source import MemoryKeySource, remote_keys
 from unshackle.commands import dl as dl_module
+from unshackle.core import login
 from unshackle.core.config import config
 from unshackle.core.credential import Credential
 from unshackle.core.drm import ClearKeyCTR, CustomDRM, PlayReady, Widevine
@@ -302,8 +303,49 @@ def test_dl_saves_the_login_cookies_of_a_service(
     saved: list[Any] = []
     monkeypatch.setattr(dl_module.login, "get_cookie_path", lambda *a: tmp_path / "cookies.txt")
     monkeypatch.setattr(dl_module.login, "get_cookie_jar", lambda *a: None)
-    monkeypatch.setattr(dl_module.login, "save_cookies", lambda path, cookies: saved.append(cookies))
+    monkeypatch.setattr(dl_module.login, "save_cookies", lambda path, cookies, baseline: saved.append(cookies))
     source = KeyedSource(KeyArrival.CALLBACK, cookies=jar)
     assert harness.run(monkeypatch, caplog, {1: {}}, service=source, to_end=True, skip_dl=True) is None
     assert saved == [jar]
     assert source.closed == 1
+
+
+class SignedInDuringDl(KeyedSource):
+    """A service whose session loads the cookie file and rotates ``a`` in title 1, while a sign-in in another process
+    refreshes ``sid`` during title 1 and ``a`` during title 2."""
+
+    def authenticate(self, cookies: Any = None, credential: Any = None) -> None:
+        self.cookies.update(cookies)
+
+    def get_tracks(self, title: Any) -> Any:
+        if title.number == 1:
+            self.cookies.set_cookie(requests.cookies.create_cookie("a", "2", domain=".example.com"))
+        refresh = requests.cookies.RequestsCookieJar()
+        refresh.set_cookie(
+            requests.cookies.create_cookie(
+                *(("sid", "NEW") if title.number == 1 else ("a", "3")), domain=".example.com"
+            )
+        )
+        login.save_login_cookies("FAKE", None, refresh)
+        return super().get_tracks(title)
+
+
+def test_dl_saves_its_own_cookie_changes_and_keeps_a_sign_in_refresh(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "FAKE.txt"
+    file.write_text("".join(f".example.com\tTRUE\t/\tFALSE\t0\t{n}\t{v}\n" for n, v in (("a", "1"), ("sid", "old"))))
+    saved: list[dict[str, str]] = []
+    save = login.save_cookies
+
+    def save_and_read(*args: Any) -> Any:
+        baseline = save(*args)
+        saved.append({c.name: c.value for c in login.load_cookie_file(file)})
+        return baseline
+
+    monkeypatch.setattr(dl_module.login, "save_cookies", save_and_read)
+    source = SignedInDuringDl(KeyArrival.CALLBACK, cookies=requests.cookies.RequestsCookieJar())
+    source.episodes = {1: {}, 2: {}}
+    assert harness.run(monkeypatch, caplog, source.episodes, service=source, to_end=True, skip_dl=True) is None
+    assert saved == [{"a": "2", "sid": "NEW"}, {"a": "3", "sid": "NEW"}]

@@ -2130,6 +2130,9 @@ class dl:
         ):
             try:
                 cookies = login.get_cookie_jar(self.service, self.profile)
+                # the cookie file's cookies before authenticate, so each save writes only the cookies this run changed;
+                # none for Firefox cookies, which the file never held
+                cookie_baseline = login.snapshot_login_cookies(cookies) if getattr(cookies, "filename", None) else None
                 credential = login.get_credentials(self.service, self.profile)
                 service.authenticate(cookies, credential)
                 service.cookie_file = getattr(cookies, "filename", None)
@@ -3214,7 +3217,7 @@ class dl:
             if service.login_cookies is not None:
                 cookie_file = login.get_cookie_path(self.service, self.profile)
                 if cookie_file:
-                    login.save_cookies(cookie_file, service.login_cookies)
+                    cookie_baseline = login.save_cookies(cookie_file, service.login_cookies, cookie_baseline)
 
         self.keys.wait_vault_writes()
         service.close()
