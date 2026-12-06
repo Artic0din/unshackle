@@ -139,6 +139,7 @@ from unshackle.core.utils.click_types import (
 )
 from unshackle.core.utils.collections import ci_get, merge_dict
 from unshackle.core.utils.hdr10plus import probed_tracks
+from unshackle.core.utils.nfo import write_sidecars
 from unshackle.core.utils.post_scripts import NO_POST_SCRIPTS, build_context, dispatch, season_context
 from unshackle.core.utils.redact import mask_proxy
 from unshackle.core.utils.selector import select_multiple
@@ -1415,6 +1416,12 @@ class dl:
         "Defaults to config existing_file_policy (replace).",
     )
     @click.option(
+        "--nfo/--no-nfo",
+        default=None,
+        help="Write Kodi/Jellyfin/Emby/Plex .nfo files beside movies and episodes, or not. "
+        "Defaults to config nfo.enabled (off).",
+    )
+    @click.option(
         "--sample",
         type=SAMPLE_RANGE,
         default=None,
@@ -1965,11 +1972,13 @@ class dl:
         audio_quality_priority: list[str] | None = None,
         range_fallback: bool = False,
         existing_file_policy: str | None = None,
+        nfo: bool | None = None,
         *_: Any,
         **__: Any,
     ) -> RunOutcome:
         RunCancel.pressed = False
         existing_file_policy = existing_file_policy or config.existing_file_policy
+        nfo_config = {**config.nfo, "enabled": config.nfo["enabled"] if nfo is None else nfo}
         if all_drm:
             DOWNLOAD_ALL_DRM.set()
         else:
@@ -3152,6 +3161,18 @@ class dl:
                             prefer=metadata.provider_hint(title),
                             session=service.session,
                         )
+                        if isinstance(title, (Movie, Episode)) and not sample:
+                            sidecar_files.setdefault(muxed_path, []).extend(
+                                write_sidecars(
+                                    final_path,
+                                    title,
+                                    metadata.post_script_ids(),
+                                    nfo_config,
+                                    existing_file_policy,
+                                    self.log,
+                                    show_root=placement.root if placement.has_title_folder else None,
+                                )
+                            )
                         if include_sample:
                             self.write_sample(
                                 final_path,
