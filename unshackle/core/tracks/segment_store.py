@@ -182,7 +182,8 @@ class SegmentStore:
     @property
     def keeps(self) -> bool:
         """True when a failed download keeps its completed segments for the next run or a URL renewal."""
-        return (config.continue_downloads or keeps_segments(self)) and self._owned
+        # keeps_segments first: it registers the store, whose resumed checkpoint counts as progress for a renewal
+        return self._owned and (keeps_segments(self) or config.continue_downloads)
 
     def resumable(self, mode: DownloadMode) -> bool:
         """True when the segments of a download in this mode can cross a run boundary.
@@ -295,9 +296,11 @@ class SegmentStore:
         A partial file never crosses a run boundary. A completed segment does, and open() decides if the
         download uses it.
         """
-        if self.keeps:
+        keeps = self.keeps
+        # only a continued download takes a stashed directory: a URL renewal retries in place
+        if keeps and config.continue_downloads:
             self._unstash()
-        self._sweep(self.keeps)
+        self._sweep(keeps)
 
     def abandon(self) -> None:
         """Clean up a failed or cancelled download and stash the directory when a later run can use it.
@@ -309,17 +312,22 @@ class SegmentStore:
         keep = self.keeps and self.sidecar.exists()
         with contextlib.suppress(OSError):
             self._sweep(keep)
-        if keep:
+        # a URL renewal retries in this directory; download_renewing abandons it again once the download ends
+        if keep and not keeps_segments(self):
             with contextlib.suppress(OSError):
                 self._stash()
 
     def discard(self) -> None:
-        """Remove what a failed download kept: the directory, its sidecar, its stash entry and its merge output."""
+        """Remove what a failed download kept in place: the directory, its sidecar and its merge output.
+
+        A cleanup error must not replace the error of the download.
+        """
         if not self._owned:
             return
-        self._unstash()
-        self._sweep(False)
-        _output(self.save_dir).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            self._sweep(False)
+        with contextlib.suppress(OSError):
+            _output(self.save_dir).unlink(missing_ok=True)
 
     @property
     def _owned(self) -> bool:
@@ -395,10 +403,6 @@ class SegmentStore:
         stash = resume_stash()
         if stash is not None and self.save_dir.is_dir():
             _stash_into(self.save_dir, stash)
-            # an emptied directory left in place would stop a restore in this run, as a URL renewal makes
-            for directory in sorted(self.save_dir.rglob("*"), reverse=True) + [self.save_dir]:
-                with contextlib.suppress(OSError):
-                    directory.rmdir()
 
     def _unstash(self) -> None:
         """Move a stashed directory, its sidecar and its output back.

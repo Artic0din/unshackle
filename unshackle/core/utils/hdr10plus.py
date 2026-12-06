@@ -379,9 +379,12 @@ def probed_tracks(
     """
     from unshackle.core.config import config
     from unshackle.core.downloaders import default_max_workers
+    from unshackle.core.downloaders.vod_renewal import remember_shapes, supports_renewal
     from unshackle.core.remote_service import RemoteService
 
     tracks = service.get_tracks(title)
+    if supports_renewal(service):
+        remember_shapes(tracks)
     codecless_audio = any(not a.codec for a in tracks.audio)
     if config.hdr10plus_probe and (tracks.videos or codecless_audio) and not isinstance(service, RemoteService):
         # int() as click does for --workers, so a quoted dl.workers works on the REST path too

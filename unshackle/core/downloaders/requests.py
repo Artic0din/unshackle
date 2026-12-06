@@ -2054,23 +2054,28 @@ def requests(
 
         pending_advance = 0
 
+        def drained() -> Iterator[dict[str, Any]]:
+            """The queued worker events; their advances add up in pending_advance."""
+            nonlocal pending_advance, total_bytes
+            while True:
+                try:
+                    event = event_queue.get_nowait()
+                except Empty:
+                    return
+                advance = event.get("advance")
+                if advance:
+                    pending_advance += advance
+                    continue
+                written = event.get("written")
+                if written:
+                    total_bytes += written
+                    if controller:
+                        controller.record_bytes(written, time.monotonic())
+                yield event
+
         try:
             while pending or remaining:
-                while True:
-                    try:
-                        event = event_queue.get_nowait()
-                    except Empty:
-                        break
-                    advance = event.get("advance")
-                    if advance:
-                        pending_advance += advance
-                        continue
-                    written = event.get("written")
-                    if written:
-                        total_bytes += written
-                        if controller:
-                            controller.record_bytes(written, time.monotonic())
-                    yield event
+                yield from drained()
 
                 if pending_advance > 0:
                     yield dict(advance=pending_advance)
@@ -2150,6 +2155,8 @@ def requests(
                             remaining.appendleft((err.index, urls[err.index]))
                         continue
                     elif err:
+                        # a URL renewal counts the segments that landed before the failure
+                        yield from drained()
                         if not holds_cancel(err):
                             DOWNLOAD_CANCELLED.set()
                         yield dict(downloaded="[red]FAILING")

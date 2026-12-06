@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib
 import threading
 import time
+from concurrent.futures import ALL_COMPLETED, wait
+from copy import deepcopy
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,11 +30,14 @@ from unshackle.core.downloaders.vod_renewal import (
     expired,
     holds_cancel,
     match_track,
+    refresh,
+    remember_shapes,
     supports_renewal,
 )
 from unshackle.core.manifests import HLS
 from unshackle.core.service import Service
-from unshackle.core.tracks import Tracks, Video
+from unshackle.core.tracks import Subtitle, Tracks, Video
+from unshackle.core.tracks.segment_store import SegmentStore
 
 SEGMENTS = [bytes([0x10 + i]) * (200 + i) for i in range(4)]
 
@@ -171,11 +176,13 @@ def leftovers() -> list[Path]:
     return [path for path in config.directories.temp.parent.rglob("*") if path.is_file()]
 
 
+@pytest.mark.parametrize("continuing", [False, True], ids=["fresh", "continue-downloads"])
 @pytest.mark.parametrize("rolling", [False, True], ids=["merge-after", "rolling-merge"])
 def test_expired_urls_renew_and_resume_without_refetching_kept_segments(
-    server: Any, monkeypatch: pytest.MonkeyPatch, rolling: bool
+    server: Any, monkeypatch: pytest.MonkeyPatch, rolling: bool, continuing: bool
 ) -> None:
     monkeypatch.setattr(config, "merge_segments", rolling)
+    monkeypatch.setattr(config, "continue_downloads", continuing)
     service = Renewing(server, ["t2"])
     track = tracks_for(server, "t1").videos[0]
     track_id = track.id
@@ -271,17 +278,124 @@ def test_kept_segments_stay_for_the_next_run_with_continue_downloads(
 ) -> None:
     monkeypatch.setattr(config, "continue_downloads", True)
 
-    class Declining(Renewing):
-        def renew_tracks(self, title: Any) -> Tracks | None:
-            self.renew_calls += 1
-            return None
-
     track = tracks_for(server, "t1").videos[0]
     with pytest.raises(HTTPError):
         download(track, Declining(server))
 
     kept = sorted(path.name for path in leftovers() if path.suffix == ".bin")
     assert kept == ["0.bin", "1.bin"]
+
+
+class Declining(Renewing):
+    def renew_tracks(self, title: Any) -> Tracks | None:
+        self.renew_calls += 1
+        return None
+
+
+def fail_keeping_segments_for_the_next_run(server: Any, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Fail a download on segment 2 under continue_downloads, move to the task dir of the next run and return
+    the ID its kept segments carry."""
+    monkeypatch.setattr(config, "continue_downloads", True)
+    track = tracks_for(server, "t1").videos[0]
+    with pytest.raises(HTTPError):
+        download(track, Declining(server))
+    DOWNLOAD_CANCELLED.clear()
+    server.requests.clear()
+    monkeypatch.setattr(config.directories, "temp", config.directories.temp.with_name("task_next_run"))
+    return track.id
+
+
+def test_resumed_download_renews_when_its_first_missing_segment_expired(
+    server: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept_id = fail_keeping_segments_for_the_next_run(server, monkeypatch)
+    server.answer.expired["t5"] = 2
+    track = tracks_for(server, "t5").videos[0]
+    track.id = kept_id  # a service whose track IDs ignore the URL token
+    service = Renewing(server, ["t2"])
+
+    download(track, service)
+
+    assert service.renew_calls == 1
+    assert track.path is not None and track.path.read_bytes() == b"".join(SEGMENTS)
+    fetches = segment_fetches(server)
+    assert "/seg0.bin" not in fetches and "/seg1.bin" not in fetches
+    assert fetches["/seg2.bin"] == ["t5", "t2"]
+
+
+def test_a_resumed_checkpoint_counts_as_progress_under_continue_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "continue_downloads", True)
+    track = video()
+    store = SegmentStore(track, tmp_path / "track_segments")
+    store.cursor = 2  # a rolling-merge checkpoint of a prior run, whose segments the download skips
+    scope = vod_renewal._Renewal(track)
+    monkeypatch.setattr(vod_renewal._local, "scope", scope, raising=False)
+
+    assert store.keeps
+    assert scope.renews(HTTPError(response=_Response(403)))  # type: ignore[arg-type]
+
+
+def test_a_run_without_continue_downloads_leaves_the_kept_segments_of_a_prior_run(
+    server: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept_id = fail_keeping_segments_for_the_next_run(server, monkeypatch)
+    kept = sorted(path for path in leftovers() if path.suffix == ".bin")
+    monkeypatch.setattr(config, "continue_downloads", False)
+    track = tracks_for(server, "t1").videos[0]
+    track.id = kept_id
+    service = Renewing(server, ["t2"])
+
+    download(track, service)
+
+    assert service.renew_calls == 1
+    assert segment_fetches(server)["/seg0.bin"] == ["t1"]
+    assert sorted(path for path in leftovers() if path.suffix == ".bin") == kept
+
+
+def test_a_segment_that_landed_before_the_expiry_counts_although_its_event_waits_in_the_queue(
+    server: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.answer.expired["t1"] = 1
+    downloader = importlib.import_module("unshackle.core.downloaders.requests")
+    # the consumer wakes only once every pending segment ended, so the failure meets the queued segment 0 event
+    monkeypatch.setattr(downloader, "wait", lambda futures, **_: wait(futures, return_when=ALL_COMPLETED))
+    service = Renewing(server, ["t2"])
+    track = tracks_for(server, "t1").videos[0]
+
+    download(track, service)
+
+    assert service.renew_calls == 1
+    assert segment_fetches(server)["/seg0.bin"] == ["t1"]
+    assert not DOWNLOAD_CANCELLED.is_set()
+
+
+def test_discard_keeps_cleaning_after_an_os_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    save_dir = tmp_path / "track_segments"
+    save_dir.mkdir()
+    output = tmp_path / "track"
+    output.write_bytes(b"merged")
+    store = SegmentStore(video(), save_dir)
+
+    def busy(keep: bool) -> None:
+        raise PermissionError("a worker still holds a segment")
+
+    monkeypatch.setattr(store, "_sweep", busy)
+    monkeypatch.setattr("unshackle.core.tracks.segment_store._output", lambda directory: output)
+
+    store.discard()
+
+    assert not output.exists()
+
+
+def test_refresh_takes_the_session_of_the_renewed_track_also_when_it_has_none() -> None:
+    track = video()
+    track.session = Session()
+
+    refresh(track, video(url="https://cdn.example/v/1080.m3u8?token=b"))
+
+    assert track.session is None
 
 
 def video(**overrides: Any) -> Video:
@@ -322,6 +436,23 @@ def test_match_takes_the_one_track_of_the_same_shape() -> None:
 def test_match_refuses_a_different_rendition(change: dict[str, Any]) -> None:
     with pytest.raises(RenewalRefused):
         match_track(video(id_="v1"), Tracks([video(id_="v2", **change)]))
+
+
+def test_match_reads_the_shape_the_service_gave_before_probes_and_copies_changed_it() -> None:
+    track = video(id_="v1", range_=Video.Range.HDR10)
+    sdh = Subtitle(url="https://cdn.example/s/en.vtt?token=a", language="en", sdh=True, id_="s1")
+    remember_shapes(Tracks([track, sdh]))
+    track.bitrate = 4_600_000  # --real-video-bitrate
+    track.range = Video.Range.HDR10P  # the HDR10+ probe
+    stripped = deepcopy(sdh)
+    stripped.id += "_stripped"
+    stripped.sdh = False
+    same = video(url="https://cdn.example/v/1080.m3u8?token=b", id_="v1", range_=Video.Range.HDR10)
+    renewed_sdh = Subtitle(url="https://cdn.example/s/en.vtt?token=b", language="en", sdh=True, id_="s1")
+    renewed = Tracks([same, renewed_sdh])
+
+    assert match_track(track, renewed) is same
+    assert match_track(stripped, renewed) is renewed_sdh
 
 
 def test_match_narrows_ambiguity_by_id_then_url_path_and_refuses_the_rest() -> None:

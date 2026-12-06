@@ -56,6 +56,9 @@ SHAPE = (
 )
 """The attributes a renewed track must share with the track it renews; a track type lacks some of them."""
 
+_SERVICE_SHAPE = "_renewal_shape"
+"""The track attribute that holds its shape as its service gave it, before probes and copies changed it."""
+
 log = logging.getLogger("download")
 
 
@@ -87,6 +90,12 @@ def shape(track: AnyTrack) -> tuple[Any, ...]:
     return (type(track), *(getattr(track, name, None) for name in SHAPE))
 
 
+def remember_shapes(tracks: Tracks) -> None:
+    """Record the shape of each track as its service gives it; probes and the stripped SDH copy change it later."""
+    for track in tracks:
+        setattr(track, _SERVICE_SHAPE, shape(track))
+
+
 def _path(url: Any) -> str | None:
     """The URL without its query and fragment, where tokens rotate."""
     if not isinstance(url, str):
@@ -101,7 +110,7 @@ def match_track(track: AnyTrack, renewed: Tracks) -> AnyTrack:
     Several tracks of that shape narrow to those with the ID of `track`, else to those with its URL path.
     Raises RenewalRefused when no track or more than one remains.
     """
-    wanted = shape(track)
+    wanted = getattr(track, _SERVICE_SHAPE, None) or shape(track)
     candidates = [candidate for candidate in renewed if shape(candidate) == wanted]
     if len(candidates) > 1:
         candidates = [c for c in candidates if c.id == track.id] or [
@@ -117,8 +126,7 @@ def refresh(track: AnyTrack, renewed: AnyTrack) -> None:
     """Give `track` the URL, manifest data and session of `renewed`; its ID, and so its segment directory, stays."""
     track.url = renewed.url
     track.data = renewed.data
-    if renewed.session is not None:
-        track.session = renewed.session
+    track.session = renewed.session
 
 
 @dataclass
@@ -167,8 +175,8 @@ def download_renewing(track: AnyTrack, title: Title_T, source: TitleSource, down
     """Run `download` for `track`, renewing its URLs through ``renew_tracks`` when they expire part-way.
 
     A service without ``renew_tracks`` runs `download` once, as before. Otherwise a failed attempt keeps its
-    segments, and a download that ends without the track removes them again unless ``continue_downloads`` keeps
-    them for the next run.
+    segments in place for the next attempt, and a download that ends without the track removes them again, or
+    stashes them for the next run under ``continue_downloads``.
     """
     if DOWNLOAD_LICENCE_ONLY.is_set() or not supports_renewal(source):
         download()
@@ -209,8 +217,10 @@ def download_renewing(track: AnyTrack, title: Title_T, source: TitleSource, down
         if not finished:
             if scope.held_cancel:
                 DOWNLOAD_CANCELLED.set()
-            if not config.continue_downloads:
-                for store in {store.save_dir: store for store in scope.stores}.values():
+            for store in {store.save_dir: store for store in scope.stores}.values():
+                if config.continue_downloads:
+                    store.abandon()
+                else:
                     store.discard()
 
 
@@ -223,5 +233,7 @@ __all__ = (
     "holds_cancel",
     "keeps_segments",
     "match_track",
+    "refresh",
+    "remember_shapes",
     "supports_renewal",
 )
