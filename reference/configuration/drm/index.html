@@ -2682,7 +2682,10 @@ when none of those segments is encrypted, the check gives no verdict and the dow
 <p>A content key that fails is flagged as in the <a href="../../../guide/vaults/">decode check</a>, and the
 remaining vaults and then the CDM are asked for the content key before the download starts. This
 also protects <a href="#decrypt_segments"><code>decrypt_segments</code></a>, which keeps no ciphertext to retry with.
-Content keys from a licence are not checked here. The check after the download still runs.
+Content keys from a licence are not checked here, except on a FairPlay-only track that the FairPlay
+bridge licensed: a licence content key of that track that fails is flagged and stops the track before
+the download, with the error the check after the download gives. When a failed segment holds both kinds
+of content key, the vault keys are replaced first. The check after the download still runs.
 The check needs FFmpeg; without it, or when a segment cannot be fetched or decrypted, nothing is checked.</p>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="nt">verify_keys_before_download</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span></code></pre></div>
