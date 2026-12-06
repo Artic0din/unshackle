@@ -15,7 +15,6 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
-import m3u8
 import pytest
 import requests
 from Cryptodome.Cipher import AES
@@ -179,27 +178,77 @@ def test_raw_data_uri_key_materialises_and_validates() -> None:
     assert drm.key == KEY
 
 
-def test_raw_data_uri_key_wrong_length_rejected() -> None:
-    with pytest.raises(ValueError, match="Unexpected Length"):
-        ClearKey.from_m3u_key(data_key(b"\x01" * 8, base64_encoded=False))
+SHORT_IV = (1).to_bytes(16, "big")
 
 
-def test_data_uri_split_tolerates_commas_in_payload() -> None:
-    # base64 with padding contains no comma, but the split must only break on the first comma
-    # so a payload that itself contains a comma is not truncated. Encode a 16-byte key whose
-    # base64 happens to be split-safe, and assert the mediatype comma is the only split point.
-    raw = bytes(range(16))
-    b64 = base64.b64encode(raw).decode("ascii")
-    key = Key(
-        method="AES-128",
-        uri=f"data:application/octet-stream;base64,{b64}",
-        base_uri="",
-        keyformat=None,
-        keyformatversions=None,
-        iv=None,
-    )
-    drm = ClearKey.from_m3u_key(key)
-    assert drm.key == raw
+def iv_key(iv: str | None) -> Key:
+    """A data: URI AES-128 key of KEY with the IV attribute `iv`."""
+    uri = "data:text/plain;base64," + base64.b64encode(KEY).decode("ascii")
+    return Key(method="AES-128", uri=uri, base_uri="", keyformat=None, keyformatversions=None, iv=iv)
+
+
+@pytest.mark.parametrize(
+    "iv, expected",
+    [
+        pytest.param("0x01", SHORT_IV, id="short"),
+        pytest.param("0x1", SHORT_IV, id="odd-digit-count"),
+        pytest.param("0X01", SHORT_IV, id="uppercase-prefix"),
+        pytest.param("0x" + IV.hex(), IV, id="32-digits"),
+        pytest.param("0X" + IV.hex().upper(), IV, id="32-uppercase-digits"),
+        pytest.param("0x0", bytes(16), id="zero"),
+        pytest.param("0x" + "ff" * 16, b"\xff" * 16, id="largest"),
+    ],
+)
+def test_explicit_iv_is_a_128_bit_big_endian_integer(iv: str, expected: bytes) -> None:
+    """RFC 8216 §4.3.2.4: the IV attribute is a hexadecimal-sequence giving a 128-bit unsigned integer."""
+    assert ClearKey.from_m3u_key(iv_key(iv)).iv == expected
+
+
+@pytest.mark.parametrize(
+    "iv",
+    [
+        pytest.param("0x1" + "0" * 32, id="129-bits"),
+        pytest.param("-0x1", id="negative"),
+        pytest.param("0x", id="no-digits"),
+        pytest.param("0xg1", id="not-hexadecimal"),
+        pytest.param("0x01 02", id="space"),
+        pytest.param("+0x01", id="leading-plus"),
+        pytest.param("0x0_1", id="underscore"),
+        pytest.param(" 0x01", id="leading-whitespace"),
+        pytest.param("0x01\n", id="trailing-newline"),
+        pytest.param("   ", id="whitespace-only"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_explicit_iv_that_is_not_a_128_bit_integer_is_rejected(iv: str) -> None:
+    with pytest.raises(ValueError, match="hexadecimal 128-bit unsigned integer"):
+        ClearKey.from_m3u_key(iv_key(iv))
+
+
+def test_missing_iv_is_the_zero_default() -> None:
+    """HLS then sets each segment's IV from its media sequence number (test_hls_keys covers that download)."""
+    assert ClearKey.from_m3u_key(iv_key(None)).iv == bytes(16)
+
+
+def test_a_short_bytes_iv_is_zero_extended_on_the_left() -> None:
+    assert ClearKey(key=KEY, iv=b"\x01").iv == SHORT_IV
+    assert ClearKey(key=KEY, iv=b"\x01" * 15).iv == b"\x00" + b"\x01" * 15
+    assert ClearKey(key=KEY).iv == bytes(16)
+
+
+def test_a_bytes_iv_longer_than_a_block_is_rejected() -> None:
+    with pytest.raises(ValueError, match="at most 16 bytes"):
+        ClearKey(key=KEY, iv=bytes(17))
+
+
+def test_a_short_explicit_iv_decrypts(tmp_path: Path) -> None:
+    plaintext = b"the quick brown fox jumps over" * 4
+    seg = tmp_path / "0.ts"
+    seg.write_bytes(encrypt(plaintext, iv=SHORT_IV))
+
+    ClearKey.from_m3u_key(iv_key("0x1")).decrypt(seg)
+
+    assert seg.read_bytes() == plaintext
 
 
 SEQ_PLAYLIST = """#EXTM3U
@@ -217,29 +266,3 @@ seg2.ts
 seg3.ts
 #EXT-X-ENDLIST
 """
-
-
-def test_sequence_number_iv_uses_absolute_media_sequence() -> None:
-    """IV must be the segment's absolute media sequence number, not the download index.
-
-    Mirrors the derivation in ``HLS.download_track``: filtered segments are dropped, the
-    surviving segments are named by post-filter download index, and the IV comes from the
-    wanted segment's ``media_sequence`` (EXT-X-MEDIA-SEQUENCE + absolute position).
-    """
-    master = m3u8.loads(SEQ_PLAYLIST)
-    # media sequence numbers are the offset (100) plus absolute playlist position.
-    assert [s.media_sequence for s in master.segments] == [100, 101, 102, 103]
-
-    # Drop an early segment (index 1), as an OnSegmentFilter would.
-    unwanted = {master.segments[1]}
-    wanted_segments = [s for s in master.segments if s not in unwanted]
-
-    # download index 1 is the SECOND surviving segment (absolute seq 102), not 101.
-    download_i = 1
-    seq = wanted_segments[download_i].media_sequence
-    assert seq == 102
-
-    iv = int(seq).to_bytes(16, "big")
-    assert iv == (102).to_bytes(16, "big")
-    # the old download-index derivation would have produced the wrong IV (100 + 1 = 101)
-    assert iv != (100 + download_i).to_bytes(16, "big")

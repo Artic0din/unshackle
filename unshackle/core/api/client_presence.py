@@ -3,10 +3,9 @@
 The limits of the silence, each of which must be longer than the silence of a client that still works:
 
 - ``FIRST_CONTACT_LIMIT``: a client whose create reply got lost sends the DELETE after its request timeout (120 s).
-- ``AWAY_LIMIT``: a client that lost its channel polls at once and then in each third of the TTL. When the first poll
-  gets no answer, the next one arrives 160 s after the server saw the loss. It reconnects with a backoff of 30 s at most.
+- ``AWAY_LIMIT``: a client that lost its channel reconnects with a backoff of a few seconds at most.
 - ``LEFT_LIMIT``: the DELETE of a client that closed its channel arrives within 55 s, and its reply has the login cache.
-  A gateway can also close a working channel with 1000, and 61 s cover six tries to reconnect.
+  A gateway can also close a working channel with 1000, and 22 s cover six tries to reconnect.
 """
 
 from __future__ import annotations
@@ -21,7 +20,10 @@ LEFT_LIMIT = 90.0
 
 
 class ClientState(Enum):
-    """AWAITED: the client named the id in its create and has sent nothing since. POLLING: it has had no channel."""
+    """AWAITED: the client has not attached its channel since its create.
+
+    POLLING: a sign-in client that named no id: it reads the prompt routes and never attaches the channel.
+    """
 
     AWAITED = auto()
     POLLING = auto()
@@ -36,7 +38,7 @@ class ClientPresence:
     Only the event loop calls it. A sign of life is a request of the client for its remote session, or a new channel.
     """
 
-    def __init__(self, named: bool = False) -> None:
+    def __init__(self, named: bool = True) -> None:
         self.state = ClientState.AWAITED if named else ClientState.POLLING
         self.seen_at = time.monotonic()
 
@@ -48,9 +50,7 @@ class ClientPresence:
     def seen(self) -> None:
         """Take a request of the client. One that arrives after the client left shows that it only left its channel."""
         self.seen_at = time.monotonic()
-        if self.state is ClientState.AWAITED:
-            self.state = ClientState.POLLING
-        elif self.state is ClientState.LEFT:
+        if self.state is ClientState.LEFT:
             self.state = ClientState.AWAY
 
     def attached(self) -> None:

@@ -17,13 +17,14 @@ from dataclasses import dataclass, field
 from functools import partial
 from http.cookiejar import CookieJar
 from pathlib import Path
-from typing import Any, Final, Literal, NamedTuple, Optional
+from typing import Any, Final, Literal, NamedTuple, Optional, get_args
 
 import click
 from aiohttp import web
 
 from unshackle.core import login, plugins
 from unshackle.core.api import api_proxy, licence_cap, server_keys
+from unshackle.core.api.client_presence import ClientState
 from unshackle.core.api.compression import InflateLimitError, safe_inflate
 from unshackle.core.api.errors import APIError, categorize_exception, handle_api_exception
 from unshackle.core.api.input_bridge import InputBridge, NoUserBridge
@@ -55,7 +56,14 @@ from unshackle.core.cdm.detect import cdm_system, cdm_type_stub
 from unshackle.core.cdm.loader import default_device, device_system
 from unshackle.core.config import SERVICE_LOCALE_KEYS, config
 from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
-from unshackle.core.drm import cbcs, custom_drm, device_licensed, real_kids, whole_file_cipher
+from unshackle.core.drm import (
+    cbcs,
+    custom_drm,
+    device_licensed,
+    real_kids,
+    track_needs_decode_check,
+    whole_file_cipher,
+)
 from unshackle.core.drm.discovery import ensure_track_drm
 from unshackle.core.launch import LaunchKeys, served_context
 from unshackle.core.manifests.snapshot import capture
@@ -70,7 +78,7 @@ from unshackle.core.remote_protocol import (
     LicenseRequest,
     LicensingMode,
     Licensor,
-    LogsReply,
+    PlaybackRelease,
     PromptAnswer,
     PromptReply,
     SegmentFilterReply,
@@ -83,12 +91,13 @@ from unshackle.core.remote_protocol import (
     TrackKeys,
     TracksReply,
     TracksRequest,
+    is_preference,
 )
 from unshackle.core.run_plan import SESSION_DL_KEYS, PlanError, served_plan
 from unshackle.core.service import AUTH_ONLY_TITLE
 from unshackle.core.services import Services
 from unshackle.core.session import RnetSession
-from unshackle.core.title_source import service_licence
+from unshackle.core.title_source import PlaybackOutcome, service_licence
 from unshackle.core.titles import Episode, Song
 from unshackle.core.tracks import Tracks
 from unshackle.core.tunnel import (
@@ -491,7 +500,10 @@ class RequestCache:
 
 
 def remote_list(name: Any) -> list[dict]:
-    """The services of a configured ``remote_services`` server; an APIError for an unknown or unreachable one."""
+    """The services of a configured ``remote_services`` server; an APIError for an unknown or unreachable one.
+
+    A server that rejects this server's API key is a 424 AUTH_FAILED, not a 401: the caller's own key is valid.
+    """
     from unshackle.core.api.stats import stats
     from unshackle.core.remote_service import remote_service_list
 
@@ -499,7 +511,10 @@ def remote_list(name: Any) -> list[dict]:
         raise APIError(APIErrorCode.INVALID_PARAMETERS, "A remote-only server does not relay to other servers")
     if not isinstance(name, str) or name not in (config.remote_services or {}):
         raise APIError(APIErrorCode.INVALID_PARAMETERS, f"Unknown remote server: {sanitize_log(str(name))}")
-    services = remote_service_list(name)
+    try:
+        services = remote_service_list(name)
+    except click.ClickException as e:
+        raise APIError(getattr(e, "error_code", APIErrorCode.AUTH_FAILED), e.message, http_status=424) from None
     if services is None:
         raise APIError(APIErrorCode.SERVICE_UNAVAILABLE, f"Remote server '{name}' is unreachable")
     return services
@@ -998,6 +1013,8 @@ def launch_served(
     api_key = caller_key(request)
     policy = session.policy if session else request_policy(request)
     server_config = service_config = policy.service_yaml(service)
+    if session:
+        server_config = service_config = merge_preferences(server_config, data.get("service_config"))
     proxy_param, proxy_providers = session.proxy if session else resolve_handler_proxy(data, service, request)
 
     if session:
@@ -1021,7 +1038,7 @@ def launch_served(
             )
 
         def lend_server_device() -> Any:
-            """The server's device, with the server's own config back in the dict the service holds as ``self.config``."""
+            """The server's device, with the server's own config and the client's preferences back in ``self.config``."""
             if service_config is not server_config:
                 # the request's language and country still beat the server's defaults
                 requested = {
@@ -1246,14 +1263,11 @@ def choose_session_cdm(policy: KeyPolicy, service: str, data: dict[str, Any]) ->
 
 
 def session_licensing(policy: KeyPolicy, service: str, data: dict[str, Any]) -> LicensingMode:
-    """The licensing mode of a new remote session, before the service is built.
-
-    An older client that sends no ``cdm_relay`` gets no client device outside a capped session.
-    """
+    """The licensing mode of a new remote session, before the service is built."""
     use_server_cdm, max_height = choose_session_cdm(policy, service, data)
     if use_server_cdm:
         return LicensingMode(Licensor.SERVER_CDM, max_height)
-    if data.get("cdm_type") and (max_height is not None or data.get("cdm_relay") is True):
+    if data.get("cdm_type"):
         return LicensingMode(Licensor.CLIENT_DEVICE, max_height, policy.allows("server_vault", service))
     return LicensingMode(Licensor.NO_DEVICE, max_height)
 
@@ -2084,6 +2098,7 @@ def dashboard_status() -> dict[str, Any]:
         "session_ttl": store.ttl,
         "jobs": dict(jobs),
         "draining": store.draining,
+        **speed_limits(),
     }
 
 
@@ -2166,8 +2181,8 @@ async def dashboard_session_logs_handler(request: web.Request) -> web.Response:
     """One remote session's mirrored service log, for an operator watching a failing auth.
 
     Reads through ``peek``: a dashboard poll must not refresh the session's idle timer, and
-    ``SessionLogBuffer.since`` is a cursor read, so this never takes records from the client
-    draining the same buffer through ``/api/session/{id}/logs``.
+    ``SessionLogBuffer.since`` is a cursor read, so this never takes records from the client's
+    remote session channel.
     """
     from unshackle.core.api.session_store import get_session_store
 
@@ -2675,6 +2690,66 @@ async def download_job_input_handler(
     return web.json_response({"status": "accepted"})
 
 
+def requested_speed_limit(data: dict[str, Any]) -> float | None:
+    """A request's ``speed_limit`` in bytes/sec: a number, a size such as ``"5M"``, or ``0``/``null`` for no cap."""
+    from unshackle.core.downloaders import parse_speed_limit
+
+    if "speed_limit" not in data:
+        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: speed_limit")
+    value = data["speed_limit"]
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, type(None))):
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, "speed_limit must be a number, a size such as 5M, or null")
+    try:
+        return parse_speed_limit(value)
+    except ValueError as e:
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, str(e)) from None
+
+
+def speed_limits() -> dict[str, float | None]:
+    """Serve's global speed limit and the share of it that each job slot gets, in bytes/sec; None for no cap."""
+    from unshackle.core.api.download_manager import get_download_manager
+    from unshackle.core.downloaders import parse_speed_limit
+
+    return {
+        "global_speed_limit": parse_speed_limit(config.serve.get("global_speed_limit")),
+        "job_speed_limit": get_download_manager().worker_speed_limit(),
+    }
+
+
+async def speed_limit_handler(request: web.Request | None = None) -> web.Response:
+    """Answer the read of serve's global speed limit."""
+    return web.json_response(speed_limits())
+
+
+async def set_speed_limit_handler(data: dict[str, Any], request: web.Request | None = None) -> web.Response:
+    """Change serve's global speed limit; running jobs without their own limit take their new share at once."""
+    from unshackle.core.api.download_manager import get_download_manager
+
+    get_download_manager().set_global_speed_limit(requested_speed_limit(data))
+    return web.json_response(speed_limits())
+
+
+async def set_job_speed_limit_handler(
+    data: dict[str, Any], job_id: str, request: web.Request | None = None
+) -> web.Response:
+    """Give a queued or running job its own speed limit; a running job's worker takes it at once."""
+    from unshackle.core.api.download_manager import TERMINAL_STATUSES, get_download_manager
+
+    rate = requested_speed_limit(data)
+    manager = get_download_manager()
+    job = manager.get_job(job_id)
+    if job is None:
+        raise APIError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+    if job.status in TERMINAL_STATUSES:
+        raise APIError(
+            APIErrorCode.CONFLICT,
+            "Only a queued or running job takes a speed limit",
+            details={"job_id": job_id, "status": job.status.value},
+        )
+    manager.set_job_speed_limit(job, rate)
+    return web.json_response({"job_id": job_id, "speed_limit": rate})
+
+
 CONFIG_SECRET_KEY_RE = re.compile(
     r"secret|passw|pwd|token|api[_-]?key|credential|auth|cookie|bearer|private", re.IGNORECASE
 )
@@ -2937,6 +3012,30 @@ SESSION_TRANSPORT_KEYS = (SessionCreate.__required_keys__ | SessionCreate.__opti
 MAX_CLIENT_CONFIG_BYTES = 16384
 
 
+def supplied_config(supplied: Any) -> dict[str, Any]:
+    """The ``service_config`` a remote client sent, refused unless it is an object under the size cap."""
+    if supplied is None:
+        return {}
+    if not isinstance(supplied, dict) or len(json.dumps(supplied, default=str)) > MAX_CLIENT_CONFIG_BYTES:
+        raise APIError(
+            APIErrorCode.INVALID_INPUT, f"service_config must be an object under {MAX_CLIENT_CONFIG_BYTES} bytes"
+        )
+    return supplied
+
+
+def merge_preferences(service_config: dict[str, Any], supplied: Any) -> dict[str, Any]:
+    """The service config with the client's ``preferences`` merged key by key over the server's, in every remote session."""
+    preferences = supplied_config(supplied).get("preferences")
+    if preferences is None:
+        return service_config
+    if not isinstance(preferences, dict) or not all(map(is_preference, preferences.values())):
+        raise APIError(
+            APIErrorCode.INVALID_INPUT, "service_config.preferences must be an object of strings, numbers or booleans"
+        )
+    own = service_config.get("preferences")
+    return {**service_config, "preferences": {**(own if isinstance(own, dict) else {}), **preferences}}
+
+
 def client_config_overlay(
     service_config: dict[str, Any], allowed: Iterable[str], supplied: Any
 ) -> tuple[dict[str, Any], bool]:
@@ -2946,13 +3045,8 @@ def client_config_overlay(
     When the client sends any scalar value (an identity such as an ESN), the server's scalar values for
     the allowed keys are dropped, so the two identities never mix. With none, the server's stay.
     """
-    allowed = set(allowed)
-    if supplied is None:
-        supplied = {}
-    if not isinstance(supplied, dict) or len(json.dumps(supplied, default=str)) > MAX_CLIENT_CONFIG_BYTES:
-        raise APIError(
-            APIErrorCode.INVALID_INPUT, f"service_config must be an object under {MAX_CLIENT_CONFIG_BYTES} bytes"
-        )
+    allowed = set(allowed) - {"preferences"}
+    supplied = supplied_config(supplied)
 
     def scalar(value: Any) -> bool:
         return isinstance(value, str) or is_whole_number(value)
@@ -2966,6 +3060,8 @@ def client_config_overlay(
     identity = any(key in allowed and scalar(value) for key, value in supplied.items())
     merged = {k: v for k, v in service_config.items() if not identity or k not in allowed or isinstance(v, dict)}
     for key, value in supplied.items():
+        if key == "preferences":
+            continue
         if key not in allowed:
             log.warning(f"Ignoring service_config.{sanitize_log(str(key))}: the service does not take it from a client")
         elif isinstance(value, dict):
@@ -3023,7 +3119,7 @@ def client_device_cdm(
 
     level = data.get("cdm_security_level")
     level = level if is_whole_number(level) else None
-    if not (data.get("cdm_relay") is True and input_bridge is not None) or plugins.get(data.get("cdm_type")):
+    if input_bridge is None or plugins.get(data.get("cdm_type")):
         return cdm_type_stub(str(data.get("cdm_type")), level)
 
     from pywidevine import DeviceTypes
@@ -3044,8 +3140,17 @@ def client_device_cdm(
     )
 
 
+CLIENT_OUTDATED_MESSAGE = "This client is older than the server accepts: update unshackle to the latest dev build"
+
+
 def new_session_id(data: dict[str, Any]) -> str:
-    """The id of the remote session to make: the one its client named, as a canonical UUID version 4, else a new one."""
+    """The id of the remote session to make: the one its client named, as a canonical UUID version 4, else a new one.
+
+    A sign-in client of the prompt routes names none. A client that sends the ``cdm_relay`` flag of the polling flow
+    is older than the server accepts, and so is one that names no id and then never attaches the channel.
+    """
+    if "cdm_relay" in data:
+        raise APIError(APIErrorCode.CLIENT_OUTDATED, CLIENT_OUTDATED_MESSAGE)
     if "session_id" not in data:
         return str(uuid.uuid4())
     named = data["session_id"]
@@ -3096,8 +3201,7 @@ async def session_create_handler(data: dict[str, Any], request: web.Request | No
 
     try:
         address = request.remote if request else None
-        named = "session_id" in data
-        pending = PendingCreate(session_id, normalized_service, caller_key(request), address, named)
+        pending = PendingCreate(session_id, normalized_service, caller_key(request), address, "session_id" in data)
         async with get_session_store().creating(pending):
             return await create_session(data, request, title_id, profile, pending)
     except APIError:
@@ -3222,10 +3326,31 @@ async def create_session(
             await SessionStore.remove_cache_dirs([session_cache_tag])
         raise
 
+    if store.peek(session_id) is not session:
+        await asyncio.to_thread(session.close_service)
+        return web.json_response(
+            SessionCreated(
+                session_id=session.session_id,
+                service=normalized_service,
+                status=AuthStatus.FAILED,
+                **({"auth_only": True} if auth_only else {}),
+                server_account=server_account,
+                **licensing.created_fields(),
+            )
+        )
+
+    def _authenticate_and_cleanup() -> None:
+        try:
+            service_instance.authenticate(cookies, credential)
+        finally:
+            # If the session was retired (including after shutdown cancels the event loop), close on this worker thread.
+            if session.retired:
+                session.close_service()
+
     async def run_auth() -> None:
         try:
             baseline = login.snapshot_login_cookies(cookies) if local_server_auth else None
-            await asyncio.to_thread(service_instance.authenticate, cookies, credential)
+            await asyncio.to_thread(_authenticate_and_cleanup)
             # before the client hears "authenticated" and starts a download that reads them; a sign-in deleted or
             # expired while it ran saves nothing
             if local_server_auth and store.peek(session_id) is session:
@@ -3244,7 +3369,8 @@ async def create_session(
             if store.peek(session_id) is not session:
                 SessionStore.cleanup_cache_dir(session_cache_tag)
 
-    store.track_login(asyncio.create_task(run_auth()))
+    session.login = asyncio.create_task(run_auth())
+    store.track_login(session.login)
 
     return web.json_response(
         SessionCreated(
@@ -3276,15 +3402,15 @@ async def session_titles_handler(session_id: str, request: web.Request | None = 
                 titles = await asyncio.to_thread(service_instance.get_titles)
             finally:
                 session.touch()
-        session.titles = titles
+            session.titles = titles
 
-        titles_list = listed_titles(titles)
+            titles_list = listed_titles(titles)
 
-        serialized_titles = []
-        for t in titles_list:
-            tid = str(t.id) if hasattr(t, "id") else str(id(t))
-            session.title_map[tid] = t
-            serialized_titles.append(serialize_title(t, service_instance))
+            serialized_titles = []
+            for t in titles_list:
+                tid = str(t.id) if hasattr(t, "id") else str(id(t))
+                session.title_map[tid] = t
+                serialized_titles.append(serialize_title(t, service_instance))
         SessionStore.publish_update(session)
 
         reply = TitlesReply(session_id=session_id, titles=serialized_titles)
@@ -3435,12 +3561,12 @@ async def session_tracks_handler(
             session_headers=session_headers,
             session_cookies=cookie_values(session_cookies),
             session_cookie_jar=session_cookies,
-            server_cdm=session.licensing.server_cdm,
             server_cdm_type=server_cdm_type,
             sample_decrypt_tracks=[
                 str(t.id) for t in [*tracks.videos, *tracks.audio] if service_instance.decrypts_samples(t)
             ],
             fairplay_bridge=service_instance.fairplay_bridge() is not None,
+            license_first=service_instance.LICENSE_FIRST,
         )
 
         reply = await asyncio.to_thread(
@@ -3586,7 +3712,7 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
     A CDM call comes first, because service code can wait on the client's CDM after authentication
     too, for example in get_tracks.
     """
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, request, needs_channel=False)
 
     bridge = session.input_bridge
 
@@ -3595,9 +3721,15 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
             reply["authentication"] = observation.to_dict()
         return web.json_response(reply)
 
-    if bridge and (cdm_call := bridge.get_pending_cdm_call()):
+    if bridge and (cdm_ask := bridge.get_pending_cdm_ask()) and cdm_ask.cdm_call is not None:
+        # the prompt is for an older client that cannot run a CDM call; it answers without the ask id
         return respond(
-            PromptReply(status=AuthStatus.PENDING_INPUT, prompt=bridge.get_pending_prompt(), cdm_call=cdm_call)
+            PromptReply(
+                status=AuthStatus.PENDING_INPUT,
+                prompt=bridge.get_pending_prompt(),
+                cdm_call=cdm_ask.cdm_call,
+                ask_id=cdm_ask.id,
+            )
         )
 
     if session.auth_status == AuthStatus.AUTHENTICATED:
@@ -3611,7 +3743,7 @@ async def session_prompt_get_handler(session_id: str, request: web.Request | Non
         return respond(PromptReply(status=AuthStatus.FAILED, error=session.auth_error or "unknown error"))
 
     if bridge and (ask := bridge.get_pending_ask()) and ask.prompt:
-        reply = PromptReply(status=AuthStatus.PENDING_INPUT, prompt=ask.prompt)
+        reply = PromptReply(status=AuthStatus.PENDING_INPUT, prompt=ask.prompt, ask_id=ask.id)
         if ask.qr:
             reply["qr"] = ask.qr
         return respond(reply)
@@ -3630,41 +3762,32 @@ async def session_prompt_post_handler(
     The remote client calls this after collecting user input (OTP code,
     PIN, or device-code confirmation) to unblock the server auth thread.
     """
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, request, needs_channel=False)
 
     response_text = data.get("response")
     if response_text is None:
         raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: response")
+    ask_id = data.get("ask_id")
+    if ask_id is not None and not isinstance(ask_id, str):
+        raise APIError(APIErrorCode.INVALID_INPUT, "ask_id must be a string")
 
     bridge = session.input_bridge
     if bridge is None or bridge.status != AuthStatus.PENDING_INPUT:
         raise APIError(APIErrorCode.INVALID_INPUT, "No prompt pending for this session")
 
-    if not bridge.submit_response(str(response_text)):
+    if not bridge.submit_response(str(response_text), ask_id):
         raise APIError(APIErrorCode.INVALID_INPUT, "No prompt pending for this session")
     return web.json_response({"status": "accepted"})
 
 
-async def session_logs_handler(session_id: str, since: int = 0, request: web.Request | None = None) -> web.Response:
-    """Drain the remote session's service log records newer than *since*.
-
-    Gives a remote client the service's server-side ``self.log`` output for
-    its own remote session - the reason an auth, title, or manifest step
-    failed. Works in every auth state, because a failed session is exactly
-    when the client needs the logs.
-    """
-    session = await get_validated_session(session_id, request)
-    buffer = session.log_buffer
-    logs = buffer.since(since) if buffer else []
-    return web.json_response(LogsReply(session_id=session_id, logs=logs, last_seq=logs[-1]["seq"] if logs else since))
-
-
-async def get_validated_session(session_id: str, request: web.Request | None) -> Any:
+async def get_validated_session(session_id: str, request: web.Request | None, needs_channel: bool = True) -> Any:
     """Fetch a remote session and make sure that the caller owns it.
 
     Ownership is bound to the authenticating X-Secret-Key rather than the source IP:
     behind a reverse proxy every caller shares the proxy's address, so the IP check
-    (kept as defence in depth) cannot distinguish users on its own.
+    (kept as defence in depth) cannot distinguish users on its own. With ``needs_channel``, the handler
+    refuses a remote session whose client never attached the remote session channel. A sign-in-only
+    (``auth_only``) session needs none: its client signs in through the prompt routes.
     """
     from unshackle.core.api.session_store import get_session_store
 
@@ -3674,6 +3797,8 @@ async def get_validated_session(session_id: str, request: web.Request | None) ->
         raise session_not_found(session_id)
     if request is not None and not holds(session, caller_key(request), request.remote):
         raise APIError(APIErrorCode.FORBIDDEN, "Session access denied")
+    if needs_channel and not session.auth_only and session.presence.state in (ClientState.AWAITED, ClientState.POLLING):
+        raise APIError(APIErrorCode.CLIENT_OUTDATED, CLIENT_OUTDATED_MESSAGE)
     session.presence.seen()
     return session
 
@@ -4088,13 +4213,44 @@ async def session_bad_key_handler(
     return web.json_response({"flagged": True})
 
 
+async def session_release_handler(
+    data: PlaybackRelease, session_id: str, request: web.Request | None = None
+) -> web.Response:
+    """Have the service of a remote session release the playback of a title the client ended.
+
+    The client sends it once per title it started. An error of the service's ``release_playback`` is
+    logged and answered with ``released`` false: the client has nothing left to do for that title.
+    """
+    session = await get_validated_session(session_id, request)
+    require_authenticated(session)
+
+    outcome = data.get("outcome")
+    if outcome not in get_args(PlaybackOutcome):
+        raise APIError(APIErrorCode.INVALID_INPUT, "outcome must be completed, cancelled or failed")
+    title_id = str(data.get("title_id") or "")
+    title = session.title_map.get(title_id)
+    if not title:
+        raise APIError(APIErrorCode.INVALID_INPUT, f"Title not found in session: {title_id}")
+
+    async with session.work():
+        try:
+            await asyncio.to_thread(session.service_instance.release_playback, title, outcome)
+        except (Exception, SystemExit) as e:
+            log.warning(f"The service could not release the playback of {sanitize_log(title_id)}: {redact_all(str(e))}")
+            return web.json_response({"released": False})
+        finally:
+            session.touch()
+    return web.json_response({"released": True})
+
+
 async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Request | None = None) -> web.Response:
     """Store the content keys a client proved on a track of this remote session in the server vaults.
 
     The server takes a KID only when a track of the remote session names it and no local server vault holds a
     content key for it, and never a pair flagged bad or one it served, so a client can add a missing content key but
-    never replace or unflag one. It answers once the local vaults hold the pairs and pushes them to the other vaults
-    after, so the client never waits on a remote vault. The reply is always empty, so the client learns nothing.
+    never replace or unflag one. The only served pairs it takes are the licence keys of a posted track that
+    ``track_needs_decode_check``, which it did not cache. It answers once the local vaults hold the pairs and pushes
+    them to the other vaults after, so the client never waits on a remote vault. The reply is always empty, so the client learns nothing.
     """
     session = await get_validated_session(session_id, request)
     require_authenticated(session)
@@ -4108,18 +4264,21 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
     if not pairs:
         return web.json_response({})
     service = session.service_instance
+    track = session.tracks.get(track_id) if isinstance(track_id, str) else None
 
     def named_kids() -> set[str]:
-        track = session.tracks.get(track_id) if isinstance(track_id, str) else None
         if track is not None:
             ensure_track_drm(track, getattr(service, "session", None), bridge=service.fairplay_bridge() is not None)
         return {kid.hex for t in list(session.tracks.values()) for drm in t.drm or [] for kid in real_kids(drm)}
 
     def store(named: set[str]) -> tuple[Any, dict[Any, str]]:
         vaults = server_keys.load_server_vaults(service.__class__.__name__)
+        uncached_licence = track_needs_decode_check(track)
         new: dict[Any, str] = {}
         for kid_hex, key in pairs.items():
-            if kid_hex not in named or session.served_keys.get(kid_hex, ("",))[0].lower() == key:
+            served, source = session.served_keys.get(kid_hex, ("", ""))
+            uncached = uncached_licence and source == "cdm"
+            if kid_hex not in named or (served.lower() == key and not uncached):
                 continue
             kid = uuid.UUID(hex=kid_hex)
             if not vaults.is_flagged(kid, key) and not vaults.holds(kid):
@@ -4143,18 +4302,13 @@ async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Re
 
 async def session_info_handler(session_id: str, request: web.Request | None = None) -> web.Response:
     """Make sure that the remote session is valid, and get the remote session info."""
-    session = await get_validated_session(session_id, request)
-
-    from unshackle.core.api.session_store import get_session_store
-
+    session = await get_validated_session(session_id, request, needs_channel=False)
     return web.json_response(
         SessionInfo(
             session_id=session.session_id,
             service=session.service_tag,
             **({"auth_only": True} if session.auth_only else {}),
             valid=True,
-            expires_in=get_session_store().ttl,
-            draining=get_session_store().draining,
             track_count=len(session.tracks),
             title_count=len(session.title_map),
         )
@@ -4172,7 +4326,7 @@ async def session_delete_handler(session_id: str, request: web.Request | None = 
     ended = store.end_pending(session_id, caller_key(request), request.remote if request else None)
     if ended and store.peek(session_id) is None:
         return web.json_response(SessionClosed(status="ok"))
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, request, needs_channel=False)
 
     session.end()
     cache_tag = session.cache_tag
@@ -4190,7 +4344,7 @@ async def session_channel_handler(session_id: str, request: web.Request) -> web.
     """Attach the caller's session channel, which carries the messages the server starts for the remote session."""
     from unshackle.core.api.session_store import get_session_store
 
-    session = await get_validated_session(session_id, request)
+    session = await get_validated_session(session_id, request, needs_channel=False)
     ws = web.WebSocketResponse(heartbeat=HEARTBEAT)
     await ws.prepare(request)  # a request that is not a WebSocket upgrade fails here
     await session.channel.serve(ws, session, _since(request), get_session_store().draining)

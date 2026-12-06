@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import importlib.util
 import inspect
-import re
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import click
 import pytest
-import yaml
 
 from tests.admission import refusal
 from unshackle.commands.dl import dl
-from unshackle.core.api import routes
+from unshackle.core.config import WORKER_CONFIG_ENV, config
 from unshackle.core.dl_options import (
     DEFAULT_DOWNLOAD_PARAMS,
     DL_OPTION_ALIASES,
@@ -31,30 +33,26 @@ def test_the_table_decides_every_dl_option():
     assert set(cast_dl_params(dl.cli, {})) == cli_names - CLI_ONLY
 
 
-def test_the_openapi_yaml_names_each_api_dl_option_and_no_other():
-    """The download request body documents every dl option the API takes, beside its own request keys."""
-    schema = yaml.safe_load((routes.download.__doc__ or "").split("---", 1)[1])
-    properties = schema["requestBody"]["content"]["application/json"]["schema"]["properties"]
-    assert DEFAULT_DOWNLOAD_PARAMS.keys() <= properties.keys()
-    assert properties.keys() - DEFAULT_DOWNLOAD_PARAMS.keys() == {"service", "title_id", "remote", "client_name", "cdm"}
+ROOT = Path(__file__).parents[3]
+HOOK_SPEC = importlib.util.spec_from_file_location("download_fields", ROOT / "docs/hooks/download_fields.py")
+assert HOOK_SPEC and HOOK_SPEC.loader
+download_fields = importlib.util.module_from_spec(HOOK_SPEC)
+HOOK_SPEC.loader.exec_module(download_fields)
 
 
-def test_the_endpoint_docs_name_each_api_dl_option():
-    """The POST /api/download table of the endpoint reference has a row for every dl option the API takes."""
-    page = (Path(__file__).parents[3] / "docs/dev/rest-api/endpoints.md").read_text(encoding="utf-8")
-    section = page.split("### `POST /api/download`", 1)[1].split("\n### ", 1)[0]
-    rows = [line.split("|")[1] for line in section.splitlines() if line.startswith("| `")]
-    assert DEFAULT_DOWNLOAD_PARAMS.keys() <= {name for row in rows for name in re.findall(r"`(\w+)`", row)}
-
-
-def test_api_defaults_cast_to_the_dl_defaults():
-    """``wanted`` keeps its API default of no keys, which dl reads as every title, like the CLI's None."""
-    ctx = click.Context(dl.cli)
-    expected = {p.name: p.type_cast_value(ctx, p.get_default(ctx)) for p in dl.cli.params if p.name not in CLI_ONLY}
-    assert cast_dl_params(dl.cli, {}) == {**expected, "wanted": []}
-
-
-@pytest.mark.parametrize("template", [None, "{title} - {year?}"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        None,
+        "{title}",
+        "{title} - {year?}",
+        "{title}.{edition?}",
+        "Show.{edition?}",
+        "[{title}]",
+        "{title} ({year?})",
+        "{title}.{year?}.{quality?}-{tag?}",
+    ],
+)
 def test_job_filename_template_reaches_worker(template: str | None) -> None:
     data = {"output_template": template}
     assert refusal(data) is None
@@ -67,22 +65,52 @@ def test_invalid_job_filename_template_is_rejected_at_admission(template: object
     assert error is not None and "output_template" in error
 
 
+@pytest.mark.parametrize(
+    "template", ["{edition?}.{repack?}", "{title?}", "()", "[{edition?}]", "({repack?})", "{edition?}!"]
+)
+def test_a_job_filename_template_that_renders_empty_is_refused_as_empty(template: str) -> None:
+    """Optional fields can all be empty, and empty brackets and characters a filename cannot hold are dropped,
+    which names the file ``untitled``."""
+    assert refusal({"output_template": template}) == "Invalid output_template: Template 'filename' is empty"
+
+
+def test_a_job_filename_template_that_renders_only_a_wide_space_is_refused_as_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unicode file names keep the wide space, and a name of only spaces is named ``untitled``."""
+    monkeypatch.setattr(config, "unicode_filenames", True)
+    assert refusal({"output_template": "!\u3000!"}) == "Invalid output_template: Template 'filename' is empty"
+
+
+def test_a_job_filename_template_with_a_required_field_is_not_refused_when_replacements_erase_sample_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real title is not known at admission, so text a replacement erases says nothing about it."""
+    monkeypatch.setattr(config, "filename_replacements", {"TEST": ""})
+    assert refusal({"output_template": "{title}"}) is None
+
+
+def test_a_config_file_with_a_null_template_kind_loads(tmp_path: Path) -> None:
+    """YAML reads ``~`` as a null key, which must not run the job template check while the config loads."""
+    path = tmp_path / "unshackle.yaml"
+    path.write_text("output_template:\n  movies: '{title}.{year}'\n  ~: '[{edition?}]'\n", encoding="utf8")
+    loaded = subprocess.run(
+        [sys.executable, "-c", "from unshackle.core.config import config"],
+        env={**os.environ, WORKER_CONFIG_ENV: str(path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert loaded.returncode == 0, loaded.stderr
+
+
+def test_an_empty_list_job_filename_template_is_refused() -> None:
+    assert refusal({"output_template": []}) == "Invalid output_template: Template 'filename' must be a string, got list"
+
+
 def test_cli_only_options_never_reach_dl():
     cast = cast_dl_params(dl.cli, {"postscript": ["rm -rf /"], "speed_limit": "1M", "list_": True})
     assert not CLI_ONLY & cast.keys()
-
-
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        ("HDR10+", [Video.Range.HDR10P]),
-        (["dv", "HDR10+"], [Video.Range.DV, Video.Range.HDR10P]),
-        ([], [Video.Range.SDR]),
-        (None, [Video.Range.SDR]),
-    ],
-)
-def test_range_takes_the_api_spellings(value, expected):
-    assert cast_dl_params(dl.cli, {"range": value})["range_"] == expected
 
 
 def test_values_are_cast_by_the_dl_click_types():
@@ -113,22 +141,6 @@ def test_values_are_cast_by_the_dl_click_types():
     assert (cast["downloads"], cast["sample"], cast["tvdb_order"]) == (3, (0, 60), "dvd")
     assert cast["sub_format"] is Subtitle.Codec.SubRip
     assert (cast["output_dir"], cast["cdm_only"], cast["s_lang"]) == (None, False, ["all"])
-
-
-def test_every_dl_option_reaches_dl_result():
-    """An option outside the dl.__init__ and dl.result signatures is read from ctx.params elsewhere."""
-    named = set(inspect.signature(dl.__init__).parameters) | set(inspect.signature(dl.result).parameters)
-    assert {p.name for p in dl.cli.params} - named == {
-        "server",
-        "remote",
-        "local_proxy",
-        "reset_cache",
-        "no_cache",
-        "cdm_name",
-        "import_file",
-        "language",
-        "country",
-    }
 
 
 @pytest.mark.parametrize(
@@ -209,3 +221,28 @@ def test_the_worker_keeps_the_code_of_an_api_error(tmp_path, monkeypatch):
     payload.write_text(json.dumps({"job_id": "j", "service": "EXAMPLE", "title_id": "t", "parameters": {}}))
     download_worker.main(["download_worker", str(payload), str(result)])
     assert json.loads(result.read_text())["error_code"] == "INVALID_PARAMETERS"
+
+
+def test_the_openapi_yaml_documents_each_api_dl_option_with_its_default():
+    """The download request body documents every dl option the API takes, with its API default, beside its own
+    request keys. A missing default reads as null."""
+    properties = download_fields.request_schema()["properties"]
+    assert DEFAULT_DOWNLOAD_PARAMS.keys() <= properties.keys()
+    assert properties.keys() - DEFAULT_DOWNLOAD_PARAMS.keys() == {"service", "title_id", "remote", "client_name", "cdm"}
+    assert {key: properties[key].get("default") for key in DEFAULT_DOWNLOAD_PARAMS} == DEFAULT_DOWNLOAD_PARAMS
+
+
+def test_every_dl_option_reaches_dl_result():
+    """An option outside the dl.__init__ and dl.result signatures is read from ctx.params elsewhere."""
+    named = set(inspect.signature(dl.__init__).parameters) | set(inspect.signature(dl.result).parameters)
+    assert {p.name for p in dl.cli.params} - named == {
+        "server",
+        "remote",
+        "local_proxy",
+        "reset_cache",
+        "no_cache",
+        "cdm_name",
+        "import_file",
+        "language",
+        "country",
+    }

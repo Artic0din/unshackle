@@ -105,13 +105,14 @@ overwrites an existing config.
 | Data folders (cookies, WVDs, PRDs, cache, logs, services, temp) | The default folders in the clone | The user data directory |
 | Downloads | The folder that you give at the prompt | The folder that you give at the prompt |
 
-On Linux, the user data directory is usually `~/.local/share/unshackle` and the
-user config directory is usually `~/.config/unshackle`. Run
-`uv run unshackle env info` to see the paths that unshackle uses. Its `User_Binaries` row shows the `binaries` folder in the user
+On Linux, the user data directory is usually `~/.local/share/unshackle`.
+[Where the config file lives](configuration-file.md#where-the-config-file-lives)
+gives the user config directory of each system. Run `uv run unshackle env info` to see the paths that
+unshackle uses. Its `User_Binaries` row shows the `binaries` folder in the user
 data directory.
 
 Setup writes a new config only when it finds no `unshackle.yaml` in any of the
-[config locations](configuration-file.md). It keeps an existing config where it
+[config locations](configuration-file.md#where-the-config-file-lives). It keeps an existing config where it
 is. In a clone, the new config sets only `directories.downloads`, so the data
 folders stay at their defaults in the clone.
 

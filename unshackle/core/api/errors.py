@@ -12,9 +12,11 @@ import traceback
 from datetime import UTC, datetime
 from typing import Any
 
+import rnet.exceptions
 from aiohttp import web
 
 from unshackle.core.remote_protocol import APIErrorCode
+from unshackle.core.session import failure_reason
 from unshackle.core.utils.redact import redact_secrets
 
 
@@ -59,6 +61,7 @@ class APIError(Exception):
             APIErrorCode.INVALID_PARAMETERS: 400,
             APIErrorCode.AUTH_FAILED: 401,
             APIErrorCode.FORBIDDEN: 403,
+            APIErrorCode.CLIENT_OUTDATED: 426,
             APIErrorCode.SERVER_CDM_CAPPED: 403,
             APIErrorCode.GEOFENCE: 403,
             APIErrorCode.NOT_FOUND: 404,
@@ -161,6 +164,8 @@ CATEGORIES: dict[APIErrorCode, tuple[str, str]] = {
 
 RETRYABLE = {APIErrorCode.NETWORK_ERROR, APIErrorCode.RATE_LIMITED, APIErrorCode.SERVICE_UNAVAILABLE}
 
+RNET_ERRORS = tuple(v for v in vars(rnet.exceptions).values() if isinstance(v, type) and issubclass(v, Exception))
+
 
 def categorized(code: APIErrorCode, text: str, context: dict[str, Any]) -> APIError:
     """The APIError of ``code`` for an exception with message ``text``."""
@@ -199,8 +204,10 @@ def keyword_code(exc_str: str, root: BaseException) -> APIErrorCode:
             "socket",
             "dns",
             "resolve",
+            "incompletebody",
+            "unexpectedeof",
         ]
-    ) or exc_type in ["ConnectionError", "TimeoutError", "URLError", "SSLError"]:
+    ) or exc_type in ["ConnectionError", "TimeoutError", "URLError", "SSLError", "BodyError"]:
         return APIErrorCode.NETWORK_ERROR
     if any(keyword in exc_str for keyword in ["not found", "404", "does not exist", "invalid id"]):
         return APIErrorCode.NOT_FOUND
@@ -251,6 +258,8 @@ def categorize_exception(
         if isinstance(code := getattr(carrier, "error_code", None), APIErrorCode):
             return categorized(code, str(carrier), context)
     code = keyword_code(f"{exc} {root}".lower(), root)
+    if isinstance(exc, RNET_ERRORS):
+        return categorized(code, failure_reason(exc), context)
     return categorized(code, str(root if code == APIErrorCode.INVALID_PROXY else exc), context)
 
 

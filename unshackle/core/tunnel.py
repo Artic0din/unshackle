@@ -16,6 +16,7 @@ import ipaddress
 import itertools
 import json
 import logging
+import os
 import re
 import secrets
 import socket
@@ -28,8 +29,10 @@ from urllib.parse import unquote, urlsplit
 
 import aiohttp
 import certifi
+import requests
 from aiohttp import WSCloseCode, WSMsgType, web
 from multidict import CIMultiDict
+from yarl import URL
 
 log = logging.getLogger("tunnel")
 
@@ -440,9 +443,108 @@ async def connect_proxied(proxy: str, host: str, port: int) -> tuple[asyncio.Str
     return reader, writer
 
 
+def env_proxy(url: str) -> str | None:
+    """The environment proxy for a WebSocket to ``url``, as requests picks it for the HTTP calls to the same server.
+
+    requests matches NO_PROXY by host and port and by IPv4 network, and reads a bare host:port proxy as http://,
+    where aiohttp's own environment lookup does neither.
+    """
+    proxy = requests.utils.select_proxy(url, requests.utils.get_environ_proxies(url))
+    return requests.utils.prepend_scheme_if_needed(proxy, "http") if proxy else None
+
+
+async def env_proxy_hop(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType) -> aiohttp.ClientResponse:
+    """Session middleware that gives each request, and each redirect hop of it, the proxy ``env_proxy`` picks.
+
+    aiohttp keeps an explicit ``proxy=`` for every redirect hop, where requests picks the proxy again for each one.
+    Looked up on every attempt too, as a network or VPN change can change the system proxy.
+    """
+    url = req.url
+    proxy = await asyncio.to_thread(env_proxy, f"{url.scheme}://{url.raw_authority}{url.raw_path_qs}")
+    req.update_proxy(URL(proxy) if proxy else None, None, None)
+    return await handler(req)
+
+
+def netrc_auth_for(origin_url: str) -> aiohttp.ClientMiddlewareType:
+    """Session middleware that gives each request, and each redirect hop of it, the .netrc Basic auth of its own host,
+    as requests adds it to the HTTP calls. An Authorization header already set wins.
+
+    Preserves the configured spelling of ``origin_url`` (such as Unicode IDNs) on its own origin so ``get_netrc_auth``
+    matches the same key ``requests`` checks before Punycode encoding. On redirects to another origin, aiohttp drops
+    ``Authorization`` and that host gets only its own ``.netrc`` entry.
+    """
+    parsed = URL(origin_url)
+    initial_origin = parsed.with_scheme({"ws": "http", "wss": "https"}.get(parsed.scheme, parsed.scheme)).origin()
+
+    async def middleware(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType) -> aiohttp.ClientResponse:
+        if "Authorization" not in req.headers:
+            lookup_url = origin_url if req.url.origin() == initial_origin else str(req.url)
+            if auth := await asyncio.to_thread(requests.utils.get_netrc_auth, lookup_url):
+                req.headers["Authorization"] = requests.auth._basic_auth_str(*auth)
+        return await handler(req)
+
+    return middleware
+
+
+async def netrc_auth_hop(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType) -> aiohttp.ClientResponse:
+    """Session middleware that gives each request, and each redirect hop of it, the .netrc Basic auth of its own host,
+    as requests adds it to the HTTP calls. An Authorization header already set wins.
+
+    aiohttp drops Authorization on a redirect to another origin, so that host gets only its own .netrc entry.
+    """
+    if "Authorization" not in req.headers:
+        if auth := await asyncio.to_thread(requests.utils.get_netrc_auth, str(req.url)):
+            req.headers["Authorization"] = requests.auth._basic_auth_str(*auth)
+    return await handler(req)
+
+
+def ca_bundle_override() -> str | None:
+    """The explicit CA file or directory from REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE, or None when unset."""
+    for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        if path := os.environ.get(name):
+            return path
+    return None
+
+
+def ca_bundle() -> str:
+    """The CA file or directory requests verifies TLS with: REQUESTS_CA_BUNDLE, then CURL_CA_BUNDLE, then certifi's."""
+    return ca_bundle_override() or certifi.where()
+
+
 @functools.cache
+def _certifi_context(bundle: str) -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=bundle)
+
+
 def tls_context() -> ssl.SSLContext:
-    return ssl.create_default_context(cafile=certifi.where())
+    """A verified TLS context that trusts what the HTTP calls trust, from ``ca_bundle``."""
+    return bundle_context(ca_bundle())
+
+
+def bundle_context(bundle: str) -> ssl.SSLContext:
+    if bundle == certifi.where():
+        return _certifi_context(bundle)
+    if os.path.isdir(bundle):  # a hashed CA directory, as requests reads one
+        return ssl.create_default_context(capath=bundle)
+    return ssl.create_default_context(cafile=bundle)
+
+
+def ws_tls(url: str) -> ssl.SSLContext | bool:
+    """The TLS check for a WebSocket to ``url``: ``tls_context`` for https://, wss://, or an https:// proxy with an override.
+
+    A plain ws:// URL with no https:// proxy builds no context, so a CA bundle path that is gone breaks it no more
+    than it breaks the http:// calls of requests. When an https:// proxy is set without REQUESTS_CA_BUNDLE or
+    CURL_CA_BUNDLE, returning True preserves aiohttp's default system trust store for the proxy hop.
+    """
+    scheme = urlsplit(url).scheme.lower()
+    if scheme in ("https", "wss"):
+        return tls_context()
+    if bundle := ca_bundle_override():
+        lookup = "http" + url[2:] if scheme == "ws" else url
+        proxy = env_proxy(lookup)
+        if proxy and urlsplit(proxy).scheme.lower() == "https":
+            return bundle_context(bundle)
+    return True
 
 
 async def http_connect(
@@ -582,11 +684,15 @@ class TunnelClient:
 
     async def connect(self) -> None:
         backoff = 1
-        async with aiohttp.ClientSession(headers=self.headers) as http:
+        async with aiohttp.ClientSession(
+            headers=self.headers, middlewares=(env_proxy_hop, netrc_auth_for(self.url))
+        ) as http:
             while True:
                 try:
                     url = f"{self.url}?id={self.id}" if self.id else self.url
-                    async with http.ws_connect(url, heartbeat=HEARTBEAT, max_msg_size=MAX_MESSAGE) as ws:
+                    async with http.ws_connect(
+                        url, heartbeat=HEARTBEAT, max_msg_size=MAX_MESSAGE, ssl=ws_tls(url)
+                    ) as ws:
                         hello = await ws.receive_json(timeout=15)
                         self.id = hello["id"]
                         self.ready.set()
@@ -603,8 +709,8 @@ class TunnelClient:
                             log.warning(f"The server closed the tunnel (HTTP {e.status}), so its requests now fail")
                         self.ready.set()
                         return
-                except (TimeoutError, aiohttp.ClientError, ValueError, KeyError, TypeError) as e:
-                    self.error = e
+                except (TimeoutError, aiohttp.ClientError, OSError, ValueError, KeyError, TypeError) as e:
+                    self.error = e  # OSError: a CA bundle that cannot be read
                     if not self.id:
                         self.ready.set()
                         return

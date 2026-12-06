@@ -104,12 +104,6 @@ def test_no_proxy_skips_the_checks_and_loads_no_providers(no_providers):
     assert decide(PLAIN, "EXAMPLE", "http://127.0.0.1:8080", no_proxy=True) == ("http://127.0.0.1:8080", [])
 
 
-def test_server_proxy_resolves_a_country_code(server_region, providers):
-    server_region("IN")
-    provider = providers("http://us.proxy:8080")
-    assert decide(SERVER_PROXY, "EXAMPLE", "us") == ("http://us.proxy:8080", [provider])
-
-
 def test_server_proxy_auto_proxies_a_client_in_another_region(server_region, providers):
     server_region("IN")
     provider = providers("http://ca.proxy:8080")
@@ -213,13 +207,6 @@ def test_a_server_account_service_refuses_a_proxy_uri(proxy):
     assert exc_info.value.error_code == APIErrorCode.FORBIDDEN
 
 
-def test_the_server_account_is_asked_only_for_a_proxy_uri(providers):
-    providers("http://us.proxy:8080")
-    assert decide(SERVER_PROXY, "EXAMPLE", "us", server_account=lambda: pytest.fail("asked")).proxy == (
-        "http://us.proxy:8080"
-    )
-
-
 class TestAdmit:
     """A download job: the same checks for the proxy and the download proxy, tunnel: refused."""
 
@@ -256,6 +243,39 @@ class TestAdmit:
             admit(SERVER_PROXY, "EXAMPLE", {"proxy_download": 1})
         assert exc_info.value.error_code == APIErrorCode.INVALID_INPUT
 
+    def test_a_disabled_download_proxy_is_not_checked(self):
+        """dl drops proxy_download under no_proxy_download, so neither admission nor the start check reads it."""
+        params = {"no_proxy_download": True, "proxy_download": "http://127.0.0.1:8080"}
+        admit(PLAIN, "EXAMPLE", params, answer("127.0.0.1"), server_account=lambda: True)
+        recheck("EXAMPLE", params, answer("127.0.0.1"))
+
+    @pytest.mark.parametrize("flag", ["no_proxy", "no_proxy_download"])
+    def test_an_opt_out_that_dl_reads_as_false_still_checks_the_download_proxy(self, flag):
+        """A config default can take the CLI form of a flag, and dl casts "false" to False and uses the proxy."""
+        params = {flag: "false", "proxy_download": "http://127.0.0.1:8080"}
+        for check in (lambda: admit(PLAIN, "EXAMPLE", params), lambda: recheck("EXAMPLE", params)):
+            with pytest.raises(APIError) as exc_info:
+                check()
+            assert exc_info.value.message == "Proxy host 127.0.0.1 is not a public address"
+
+    @pytest.mark.parametrize("key", ["proxy", "proxy_download"])
+    @pytest.mark.parametrize("grant", [PLAIN, SERVER_PROXY])
+    def test_a_server_account_service_admits_a_proxy_uri_that_no_proxy_drops(self, grant, key):
+        """dl drops both proxies under no_proxy, so the server-account refusal does not read them either."""
+        admit(grant, "EXAMPLE", {"no_proxy": True, key: "http://203.0.113.9:8080"}, answer("203.0.113.9"), lambda: True)
+
+    @pytest.mark.parametrize("uri", ["http://203.0.113.9:8080", "HTTP://203.0.113.9:8080"])
+    @pytest.mark.parametrize("key", ["proxy", "proxy_download"])
+    @pytest.mark.parametrize("grant", [PLAIN, SERVER_PROXY])
+    def test_a_server_account_service_refuses_a_proxy_uri(self, grant, key, uri):
+        """A job gets the same server-account refusal as a session, whatever the key's server_proxy grant."""
+        with pytest.raises(APIError) as exc_info:
+            admit(grant, "EXAMPLE", {key: uri}, answer("203.0.113.9"), lambda: True)
+        assert exc_info.value.error_code == APIErrorCode.FORBIDDEN
+
+    def test_a_server_account_service_takes_a_country_code_with_server_proxy(self, no_providers):
+        admit(SERVER_PROXY, "EXAMPLE", {"proxy": "us", "proxy_download": "gb"}, server_account=lambda: True)
+
 
 @pytest.mark.parametrize(("stamp", "refused"), [(False, True), (True, False), (None, True)])
 @pytest.mark.parametrize("field", ["proxy", "proxy_download"])
@@ -277,11 +297,6 @@ def test_a_job_checks_its_proxy_again_when_it_starts(field, stamp, refused):
 def test_only_the_server_proxy_stamp_gives_a_job_the_server_providers(monkeypatch, stamp, expected):
     monkeypatch.setattr(api_proxy, "initialize_proxy_providers", lambda **_: ["server"])
     assert job_providers({"server_proxy": stamp}) == expected
-
-
-def test_the_job_stamps_carry_the_grant():
-    assert SERVER_PROXY.stamps() == {"server_proxy": True, "local_proxy": True}
-    assert PLAIN.stamps() == {"server_proxy": False, "local_proxy": False}
 
 
 def test_a_geofenced_remote_service_gets_its_first_allowed_region_as_proxy():

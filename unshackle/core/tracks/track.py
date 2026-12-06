@@ -788,13 +788,14 @@ class Track:
         store = SegmentStore(self, save_dir)
 
         def abandon() -> None:
-            """Stash or remove the output of a failed or cancelled download.
+            """Stash or remove the output of a failed or cancelled download, or keep it for a URL renewal.
 
             A cleanup error must not replace the error of the download.
             """
             store.abandon()
-            with contextlib.suppress(OSError):
-                save_path.unlink(missing_ok=True)
+            if not store.renewing:
+                with contextlib.suppress(OSError):
+                    save_path.unlink(missing_ok=True)
 
         if not DOWNLOAD_LICENCE_ONLY.is_set():
             if config.directories.temp.is_file():
@@ -802,7 +803,8 @@ class Track:
 
             config.directories.temp.mkdir(parents=True, exist_ok=True)
 
-            save_path.unlink(missing_ok=True)
+            if not store.renewing:
+                save_path.unlink(missing_ok=True)
             store.restore()
 
         try:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import socket
 import socketserver
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from unshackle.core import binaries, console, plugins, process_exit
 from unshackle.core import session as http_session
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY, RunCancel
-from unshackle.core.drm import verify
+from unshackle.core.drm import key_probe, verify
 from unshackle.core.providers import anilist
 from unshackle.core.proxies.proxy import CATALOGUES
 from unshackle.core.update_checker import UpdateChecker
@@ -78,6 +79,12 @@ def no_worker_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def fixed_console_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold the shared console at 80 columns, whatever the terminal and the user's ``wide_output``."""
+    monkeypatch.setattr(console.console, "_width", 80)
+
+
+@pytest.fixture(autouse=True)
 def fresh_proxy_catalogues() -> None:
     """Fetch each proxy provider catalogue again, so one test's stub never answers another test."""
     CATALOGUES.clear()
@@ -103,8 +110,9 @@ def no_filename_replacements(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def no_dl_run_state(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start without the decrypt hook and the licence-only flag that a dl run of an earlier test leaves set."""
+    """Start without the decrypt and key probe hooks and the licence-only flag that a dl run of an earlier test leaves set."""
     monkeypatch.setattr(verify, "DECRYPT_HOOK", None)
+    monkeypatch.setattr(key_probe, "PROBE_HOOK", None)
     DOWNLOAD_LICENCE_ONLY.clear()
 
 
@@ -112,6 +120,15 @@ def no_dl_run_state(monkeypatch: pytest.MonkeyPatch) -> None:
 def no_drm_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start with an empty DRM plugin registry, whatever the local plugin folder holds."""
     monkeypatch.setattr(plugins, "PLUGINS", {})
+
+
+@pytest.fixture(autouse=True)
+def no_dead_session_tasks() -> None:
+    """Drop the tasks an earlier test left in the shared session store on its closed loop, which no later loop can await."""
+    module = sys.modules.get("unshackle.core.api.session_store")
+    if module is not None and module.session_store is not None:
+        tasks = module.session_store._logins
+        tasks.difference_update({task for task in tasks if task.get_loop().is_closed()})
 
 
 @pytest.fixture
@@ -125,9 +142,9 @@ def example_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def no_speed_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start with no speed limit, so a limit that an earlier test locked cannot block a later one."""
+    """Start with no speed limit, so a limit that an earlier test set cannot slow a later one."""
     monkeypatch.setattr(requests_downloader, "speed_limiter", None)
-    monkeypatch.setattr(requests_downloader, "speed_limit_locked", False)
+    monkeypatch.setattr(requests_downloader, "live_speed_limit", False)
 
 
 @pytest.fixture

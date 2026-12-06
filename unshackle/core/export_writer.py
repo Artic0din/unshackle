@@ -129,6 +129,8 @@ class ExportWriter:
             except (mediaexport.ExportError, OSError) as e:
                 self.log.warning(f"Could not write export {export}: {e}")
                 return
+            # the file holds the snapshot now; None keeps later tracks of the title from capturing it again
+            self.snapshots[str(title.id)] = None
             self._rename(export, title, track)
 
     def _rename(self, export: Path, title: Title_T, track: AnyTrack) -> None:

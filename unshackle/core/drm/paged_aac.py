@@ -157,9 +157,8 @@ def adts_header(size: int, rate: int, channels: int) -> bytes:
     )
 
 
-def to_adts(data: bytes) -> bytes:
-    """Return one ADTS stream: a 7-byte header before every AAC frame of the paged file."""
-    out: list[bytes] = []
+def to_adts(data: bytes) -> Iterator[bytes]:
+    """Yield one ADTS stream a frame at a time: a 7-byte header before every AAC frame of the paged file."""
     rate = channels = 0
     expected = 1
     for flags, number, frames in pages(data):
@@ -171,7 +170,7 @@ def to_adts(data: bytes) -> bytes:
                 f"The page that starts at frame {number} of the paged file is out of sequence: frame {expected} is due"
             )
         expected += len(frames)
-        out.extend(adts_header(len(frame), rate, channels) + frame for frame in frames)
+        for frame in frames:
+            yield adts_header(len(frame), rate, channels) + frame
     if expected == 1:
         raise ValueError("The paged file holds no AAC frame")
-    return b"".join(out)

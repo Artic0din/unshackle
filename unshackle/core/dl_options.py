@@ -85,6 +85,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "slow": ApiOption(None),
     "split_audio": ApiOption(None),
     "skip_dl": ApiOption(False),
+    "license_first": ApiOption(False),
     "all_drm": ApiOption(False),
     "export": ApiOption(False),
     "cdm_only": ApiOption(None),
@@ -137,6 +138,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "real_video_bitrate": CLI_ONLY,
     "real_audio_bitrate": CLI_ONLY,
     "speed_limit": CLI_ONLY,
+    "nfo": CLI_ONLY,
 }
 """Every dl option, by its API and config name (``DL_OPTION_ALIASES`` gives the click name where it differs).
 

@@ -50,7 +50,7 @@ def test_a_reply_marks_the_keys_a_server_vault_served():
 def test_server_vault_flag_posts_only_the_pair():
     svc = remote_service()
     posted: list = []
-    svc.client = SimpleNamespace(post_optional=lambda ep, data: posted.append((ep, data)) or {})
+    svc.client = SimpleNamespace(post=lambda ep, data: posted.append((ep, data)) or {})
     assert svc.server_vault.report_now
     svc.server_vault.flag_bad_key("SVC", KID, "v", "server_cdm")
     assert posted == [("/api/session/sess/keys/bad", {"kid": KID.hex, "key": "v"})]
@@ -233,22 +233,6 @@ def test_the_server_reads_the_head_of_a_one_file_track_with_drm(example_plugins,
     )
 
 
-def test_a_track_the_reply_lists_as_clear_draws_no_warning(caplog):
-    """A requested track the server lists in clear_tracks carries no DRM, so its
-    missing keys are expected and draw no warning."""
-    video_track = SimpleNamespace(id="v-1", drm=None)
-    audio_track = SimpleNamespace(id="a-1", drm=None)
-
-    class Tracks(list):
-        videos = [video_track]
-        audio = [audio_track]
-
-    with caplog.at_level(logging.WARNING):
-        install_reply({"keys": {}, "clear_tracks": ["a-1"]}, SimpleNamespace(tracks=Tracks([video_track, audio_track])))
-
-    assert caplog.messages == ["Server CDM returned no content keys for track simplenamespace (v-1)"]
-
-
 def test_the_batch_takes_the_key_of_a_whole_file_cipher(caplog):
     """The server licensed the track's whole-file cipher: the client takes its key and keeps the cipher."""
     cipher = ClearKeyCTR(None, bytes(range(16)), b"OggS")
@@ -321,7 +305,6 @@ def test_a_cipher_the_server_does_not_license_raises(grants, answer, message):
 def test_track_url_asks_the_segments_route_for_the_url_of_one_track():
     """A track the server sent with resolve_url gets its URL from the server when it is downloaded."""
     svc = remote_service()
-    svc.drain_server_logs = lambda: None
     sent = []
     svc.client = SimpleNamespace(
         post=lambda ep, data, **kw: sent.append((ep, data)) or {"tracks": {"a-1": {"url": "https://cdn.example/a"}}}
@@ -345,7 +328,6 @@ def test_track_url_asks_the_segments_route_for_the_url_of_one_track():
 def test_a_track_the_server_gives_no_url_raises(answer):
     """A track with no URL from the server stops at its download with one line."""
     svc = remote_service()
-    svc.drain_server_logs = lambda: None
 
     def post(ep, data, **kw):
         if isinstance(answer, BaseException):

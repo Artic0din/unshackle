@@ -120,7 +120,7 @@ class TrackSelection:
     vcodec_priority: list[str] = field(default_factory=list)
 
     def rejects_caption(self, caption: Subtitle, title: Title_T) -> bool:
-        """Whether ``sdh_mode: instead`` drops an extracted Closed Caption that the subtitle selection leaves out.
+        """Whether an extracted Closed Caption is one the subtitle selection leaves out, in any sdh_mode that keeps CC.
 
         It goes under -fso, under a -sl exclusion of its language, and when -sl picks another variant over it.
         """
@@ -132,6 +132,8 @@ class TrackSelection:
         if not self.s_lang or "all" in self.s_lang:
             return False
         s_lang = resolve_sort_langs(self.s_lang, title.language, exact=self.exact_lang)
+        if not s_lang:
+            return False
         return str(caption.language) not in plain_subtitle_tags(
             s_lang, [*title.tracks.subtitles, caption], self.exact_lang
         )

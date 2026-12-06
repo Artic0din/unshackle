@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import logging
+import re
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -22,6 +23,7 @@ SYNC_BYTE = 0x47
 TS_PACKET_SIZE = 188
 # Consecutive packet boundaries that must carry the sync byte to call a segment clear MPEG-TS.
 TS_SYNC_CHECKS = 4
+_HEX_IV_RE = re.compile(r"(?:0[xX])?[0-9a-fA-F]+")
 
 
 class ClearKey:
@@ -29,27 +31,38 @@ class ClearKey:
 
     def __init__(self, key: bytes | str, iv: bytes | str | None = None) -> None:
         """
-        Give the IV where possible. If you do not give an IV, unshackle sets it to
-        \x00 of the same bit-size as the content key.
+        Give the IV where possible. If you do not give an IV, unshackle uses 16 zero bytes.
+
+        The IV is a 128-bit unsigned integer (RFC 8216 §4.3.2.4): a str is its hexadecimal form with or
+        without a 0x or 0X prefix, and bytes are big-endian. A shorter IV is zero-extended on the left.
         """
         if isinstance(key, str):
             key = bytes.fromhex(key.replace("0x", ""))
         if not isinstance(key, bytes):
             raise ValueError(f"Expected AES Key to be bytes, not {key!r}")
-        if not iv:
-            iv = b"\x00"
-        if isinstance(iv, str):
-            iv = bytes.fromhex(iv.replace("0x", ""))
-        if not isinstance(iv, bytes):
+        if iv is None:
+            iv = b""
+        elif isinstance(iv, str):
+            if not _HEX_IV_RE.fullmatch(iv):
+                raise ValueError(f"Invalid IV {iv!r}: expected a hexadecimal 128-bit unsigned integer")
+            try:
+                iv = int(iv, 16).to_bytes(AES.block_size, "big")
+            except (ValueError, OverflowError) as e:
+                raise ValueError(f"Invalid IV {iv!r}: expected a hexadecimal 128-bit unsigned integer") from e
+        elif not isinstance(iv, bytes):
             raise ValueError(f"Expected IV to be bytes, not {iv!r}")
-
-        if len(iv) < len(key):
-            iv = iv * (len(key) - len(iv) + 1)
+        elif len(iv) > AES.block_size:
+            raise ValueError(f"Expected an IV of at most {AES.block_size} bytes, not {len(iv)}")
 
         self.key: bytes = key
-        self.iv: bytes = iv
+        self.iv: bytes = iv.rjust(AES.block_size, b"\x00")
         self._warned_clear: bool = False
         self._warned_unpad: bool = False
+
+    @staticmethod
+    def accepts(method: str) -> bool:
+        """Whether an EXT-X-KEY METHOD names the cipher of this class."""
+        return method.startswith("AES")
 
     def warn_clear(self, reason: str) -> None:
         """Warn once per track that unshackle passed a segment through undecrypted."""
@@ -127,8 +140,8 @@ class ClearKey:
         if not isinstance(session, (Session, RnetSession, type(None))):
             raise TypeError(f"Expected session to be a {Session} or {RnetSession}, not a {type(session)}")
 
-        if not m3u_key.method.startswith("AES"):
-            raise ValueError(f"Provided M3U Key is not an AES Clear Key, {m3u_key.method}")
+        if not cls.accepts(m3u_key.method):
+            raise ValueError(f"Provided M3U Key is not a {cls.__name__} key, {m3u_key.method}")
         if not m3u_key.uri:
             raise ValueError("No URI in M3U Key, unable to get Key.")
 
@@ -166,12 +179,7 @@ class ClearKey:
                 raise EOFError(f"Unexpected Length of Key ({len(res.content)} bytes) in M3U Key.")
             key = res.content
 
-        if m3u_key.iv:
-            iv = bytes.fromhex(m3u_key.iv.replace("0x", ""))
-        else:
-            iv = None
-
-        return cls(key=key, iv=iv)
+        return cls(key=key, iv=m3u_key.iv)
 
 
 __all__ = ("ClearKey",)

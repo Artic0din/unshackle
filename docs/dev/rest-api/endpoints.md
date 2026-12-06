@@ -1,8 +1,8 @@
 # REST API Endpoints
 
-This is the full endpoint reference for the unshackle REST API. It covers every route: its method and path, the request body it accepts, the response shape it returns, and the status codes it can give. This page groups the routes into general, download jobs, server management, and remote-dl sessions.
+This is the full endpoint reference for the unshackle REST API. It covers every route: its method and path, the request body it accepts, the response shape it returns, and the status codes it can give. This page groups the routes into general, download jobs, server management, remote sessions, and the remote services relay.
 
-Start the server with [`unshackle serve`](../../guide/cli-reference.md). By default it binds to `127.0.0.1:8786`, and every route lives under the `/api/` prefix. The [Authentication](authentication.md) page gives authentication, server modes, and the `X-Secret-Key` header in detail. Read that first if you have not already. For an end-to-end walkthrough, see the [Quickstart](quickstart.md).
+Start the server with [`unshackle serve`](../../guide/cli-reference.md). By default it binds to `127.0.0.1:8786`, and every route lives under the `/api/` prefix. The [Authentication](authentication.md) page gives authentication, server modes, and the `X-Secret-Key` header in detail. Read that first if you have not already. For an end-to-end walkthrough, see the [REST API Quick Start](quickstart.md).
 
 !!! note "Base URL"
     All examples below assume a base URL of `http://127.0.0.1:8786`. Replace the host and port so that they match your own `unshackle serve -h <host> -p <port>` invocation.
@@ -15,12 +15,10 @@ Start the server with [`unshackle serve`](../../guide/cli-reference.md). By defa
 - **Authentication.** Every request, `GET /api/health` included, requires the `X-Secret-Key` header when you configure an API key. `--no-key` disables the check entirely. See [Authentication](authentication.md).
 - **Content type.** Request bodies are JSON (`Content-Type: application/json`). All success responses are JSON unless this page documents a `204 No Content`.
 - **CORS.** Every response carries permissive CORS headers, and the server answers `OPTIONS` preflight requests automatically.
-- **Compression.** JSON responses of 256 bytes or more are gzip-compressed when the client sends `Accept-Encoding: gzip`. A [slow response](#slow-responses) is not compressed.
+- **Compression.** JSON responses of 256 bytes or more are gzip-compressed when the client sends `Accept-Encoding: gzip`. A [slow response](remote-sessions.md#slow-responses) is not compressed.
 - **Service allowlist.** The effective allowlist for your API key filters the service-facing endpoints (the intersection of the global `serve.services` list and your per-key list). The server treats services you cannot use as unknown.
-- **Remote services.** A full-mode server can run a service through one of its own `remote_services` servers (see [Remote sessions](remote-sessions.md)). `GET /api/config` lists their names in `remote_services`, and `GET /api/services?remote=<name>` lists that server's services, each with `remote` set to the name. Add `"remote": "<name>"` to `POST /api/search`, `/api/list-titles`, `/api/list-tracks` or `/api/download`, and the server opens a remote session with its own key for that server: the remote logs in and resolves titles, tracks and licences, and a download still runs, decrypts and muxes here. The tag may be any case or an alias, and your allowlist applies to it. An unknown name is `400 INVALID_PARAMETERS`, a server that does not answer is `SERVICE_UNAVAILABLE`, and a tag it does not offer is `INVALID_SERVICE`. List calls from the same API key for the same title, profile, proxy, client region and service options share one remote session, which closes after 120 seconds unused. When the server stops, a list call that waits on the login of a new remote session, or starts one, gets `SERVER_DRAINING` (409). A call that opens a lost remote session again can be cut too: `list-titles` then gets `SERVER_DRAINING`, and `list-tracks` that or `SERVICE_ERROR` (422). An optional `client_name` names your client on the remote server's dashboard as `serve (<client_name>)`. A relayed search opens no remote session. The server sends its own credentials, cookies and cache for the `profile` with the search. A service that searches with no login gets none of them. A `--remote-only` server does not relay. A remote login that waits on you (a pair code or URL to approve on another device) cannot answer through a list call, so poll `GET /api/remote/logins` alongside it: each entry carries the login's `approval` (a transient object with `message` and, when the service gives them, `url`, `code`, `expires_at` and `qr`; do not keep it), its `notice`, its `qr` (the text of a QR code to scan, or null), its `authentication` (where the login stands, as in [Remote sessions](remote-sessions.md), or null), and its `prompt` when it asks a question (an OTP), which you answer with `POST /api/remote/logins/{id}/input` and `{"response": "..."}`. A remote download job shows the same approval as its own `approval`, and asks a question (an OTP) through `input_prompt` as a local job does.
-
-!!! warning "Error responses have two shapes"
-    Structured application errors (raised inside a handler) return `{"status": "error", "error_code": "...", "message": "...", "timestamp": "..."}`. The authentication middleware, however, returns a **different** shape: `{"status": 401, "message": "..."}` with an integer `status` and no `error_code`. The same middleware answers `429` in that shape when an API key goes over its rate limit. Clients must accept both shapes. The [Error responses](#error-responses) section at the bottom of this page gives the full error model.
+- **Remote services.** A full-mode server can run a service through one of its own `remote_services` servers. See [Remote services relay](#remote-services-relay).
+- **Errors.** [Error Responses](errors.md) gives the [standard error shape](errors.md#the-standard-error-shape) and the [authentication error](errors.md#the-authentication-error-exception) of the API-key middleware.
 
 ---
 
@@ -129,7 +127,7 @@ Field notes:
 | `needs_auth` | Whether the service overrides `authenticate()`. |
 | `has_search` | Whether the service supports `POST /api/search`. |
 | `anonymous_search` | Whether `POST /api/search` operates with no login for this service. The server then ignores `credentials` and `cookies` on a search. |
-| `has_drm` | Whether the service overrides a Widevine or PlayReady license hook. |
+| `has_drm` | Whether the service overrides a Widevine or PlayReady licence hook. |
 | `pending_update` | Set to `true` while a service repository refresh waits for this service's jobs to finish before it swaps in the new code. Absent otherwise. |
 | `server_accounts` | Present when the server lends its own accounts for this service: `{regions: ["ca", "gb"], global: bool}`, the regions those accounts cover. A client sends no credentials, cookies, or cache for such a service. |
 | `auth_methods` | Declared or inferred auth methods: `"cookies"`, `"credentials"`, and `"pairing"`. Pairing is declared explicitly by the service. |
@@ -156,7 +154,7 @@ For a service with `anonymous_search`, the server does not log in and ignores `c
 | `no_proxy` | boolean | no | `false` | Force-disable all proxy use. |
 | `language` / `country` | string | no | `null` | Language tag (`en-GB`) and two-letter country code (`GB`) for the service. Each overrides `services.<TAG>.default_language` / `default_country`. |
 | `credentials`, `cookies`, `cache` | - | no | `null` | Your own login material, on a `--remote-only` server only. See [Client cache on a remote-only server](#client-cache-on-a-remote-only-server). |
-| `dl_params` | object | no | `null` | The `dl` track selection, as on [`POST /api/session/create`](#post-apisessioncreate). |
+| `dl_params` | object | no | `null` | The `dl` track selection, as on [`POST /api/session/create`](remote-sessions.md#post-apisessioncreate). |
 
 === "Request"
 
@@ -236,10 +234,8 @@ them in that mode.
 
 `credentials` (`{username, password, extra?}`) and `cookies` (base64 of a
 zlib-compressed Netscape cookie file) are the same as on
-[`POST /api/session/create`](#post-apisessioncreate). `cache` is a map of cache
-files in the same form: each cache key is the file path relative to the service cache
-directory, with `/` separators and no `.json` suffix, and each value is base64
-of the zlib-compressed file. The server writes these files into the request
+[`POST /api/session/create`](remote-sessions.md#post-apisessioncreate). `cache` is a map of cache
+files in the form that [Cache files](remote-sessions.md#cache-files) gives. The server writes these files into the request
 cache directory before the service authenticates.
 
 When you send `credentials`, `cookies` or `cache`, a successful response also
@@ -279,13 +275,13 @@ server, uses the server's own cache and returns no `cache` field.
     }
     ```
 
-Each serialized title carries `type` (`"episode"`, `"movie"`, `"song"`, or `"other"`), `name`, `id`, `language`, `description`, `date`, and `cover_url`. Episodes and movies add `year`. Episodes also add `series_title`, `season`, and `number`.
+Each serialised title carries `type` (`"episode"`, `"movie"`, `"song"`, or `"other"`), `name`, `id`, `language`, `description`, `date`, and `cover_url`. Episodes and movies add `year`. Episodes also add `series_title`, `season`, and `number`.
 
 !!! info "The number that `wanted` takes for a song"
     A song adds `year` and its music fields, such as `artist`, `album`, `disc`, `track` and
     `position`. `wanted` takes `position` when it is not `null`, else `disc` and `track` as in `"2x3"`.
 
-These keys are sent only when the title carries them, so a title without them serializes exactly as before:
+These keys are sent only when the title carries them:
 
 | Key | Type | On | Meaning |
 | --- | --- | --- | --- |
@@ -334,7 +330,7 @@ Show the video, audio, and subtitle tracks for a title. For series, you can scop
 | `part` | int/string | no | Part index of a split episode (combined with `season` and `episode`). |
 | `profile`, `proxy`, `no_proxy`, `cdm_type`, `language`, `country` | - | no | As on `list-titles`. |
 | `credentials`, `cookies`, `cache` | - | no | As on `list-titles`. |
-| `dl_params` | object | no | The `dl` track selection that the service reads from `ctx.parent.params`: `lang`, `v_lang`, `a_lang`, `s_lang`, `acodec`, `forced_subs` and `exact_lang`, as on [`POST /api/session/create`](#post-apisessioncreate). Some services select the manifests they fetch from these values. |
+| `dl_params` | object | no | The `dl` track selection that the service reads from `ctx.parent.params`: `lang`, `v_lang`, `a_lang`, `s_lang`, `acodec`, `forced_subs` and `exact_lang`, as on [`POST /api/session/create`](remote-sessions.md#post-apisessioncreate). Some services select the manifests they fetch from these values. |
 
 When you give both `season` and `episode`, the server combines them into a `"{season}x{episode}"` selector. `part` narrows that to `"{season}x{episode}.{part}"`, one part of a [split episode](../creating-a-service.md#split-episodes). Without `part` you get every part of the episode. The server reads `part` only when you give both `season` and `episode`, and `wanted` takes precedence over all three. To scope a part by range, put it in `wanted` instead (`"S01E01.2"`).
 
@@ -444,81 +440,11 @@ Make a download job. It requires `service` and `title_id`. Every other field is 
     }
     ```
 
-**Common parameters** (all optional). These mirror the [`dl` command](../../guide/downloading.md) flags:
+**Request body.** Every field except `service` and `title_id` is optional. The `dl` fields mirror the flags of the [`dl` command](../../guide/cli-reference.md#dl). This table comes from the OpenAPI description that `/api/docs/` of a running server also shows.
 
-| Field | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `profile` | string | `null` | Credential/cookie profile. |
-| `quality` | int[] | `[]` | Target resolution(s); best available if empty, or the lowest with `worst`. |
-| `vcodec` | string/string[] | `[]` | Video codec filter. |
-| `acodec` | string/string[] | `[]` | Audio codec filter. |
-| `vbitrate` / `abitrate` | int | `null` | Video / audio bitrate in kbps (positive). |
-| `vbitrate_range` / `abitrate_range` | string | `null` | `"MIN-MAX"` bitrate window. |
-| `range` | string[] | `["SDR"]` | Dynamic range(s). |
-| `channels` | number | `null` | Audio channel layout. |
-| `no_atmos` | boolean | `false` | Exclude Atmos tracks. |
-| `range_priority` | string[] / string | server's `video.range_priority` | Ranges AUTO tries in order when `range` is not sent or is `null`. `[]` or `""` clears the server's list. See [`video`](../../reference/configuration/download.md#video). |
-| `vcodec_priority` | string[] / string | server's `video.codec_priority` | Video codecs AUTO prefers in order when `vcodec` is not sent. `OTHER` ranks every unlisted codec. `[]` or `""` clears it. |
-| `acodec_priority` | string[] / string | server's `audio.codec_priority` | Audio formats AUTO prefers in order: `ATMOS` and the `acodec` names. `[]` or `""` clears it. |
-| `audio_quality_priority` | string[] / string | server's `audio.channel_priority` | Channel layouts AUTO prefers in order, bitrate breaking ties. `[]` or `""` clears it. |
-| `wanted` | string / string[] | `[]` | Episode/season selectors, as a list or as one comma-separated string. Accepts the part form, `"S01E01.2"`, and the air-date form, `"2026-08-11"` or `"2026-08-01:2026-08-31"`. For a music release, a selector is a number of the track list, `"1-5"` or `"1,3,7"`, or `"{disc}x{track}"` such as `"2x3"`. |
-| `latest_episode` | boolean | `false` | Only the newest episode. |
-| `latest_episodes` | integer | `null` | Only the N newest episodes. A positive integer. When set, it overrides `latest_episode`. |
-| `max_downloads` | integer | `null` | Stop the job after N titles have downloaded. A positive integer. A title in `skipped_titles` or `already_present` does not count. |
-| `language` / `country` | string | `null` | As on `search`. Without `lang`, `a_lang` or `s_lang`, the language also selects the tracks, as `lang` would. |
-| `lang` / `v_lang` / `a_lang` / `s_lang` | string[] | `["orig"]` / `[]` / `[]` / `["all"]` | Language filters. A missing `s_lang` language gives a warning and the job continues. |
-| `require_audio` | string[] | `[]` | Audio languages that must exist. The job fails if one is missing, even with `best_available`, or skips the title with `skip_missing`. |
-| `require_video` | string[] | `[]` | Video languages that must exist. The job fails if one is missing, even with `best_available`, or skips the title with `skip_missing`. |
-| `require_subs` | string[] | `[]` | Subtitle languages that must exist. The job fails if one is missing, or skips the title with `skip_missing`. `s_lang` still decides what to keep. |
-| `skip_missing` | boolean | `false` | Skip a title that misses a required language or track, and continue with the next title. The job's `skipped_titles` lists each skip. The job fails when it has one title or skips every title. |
-| `skip_existing` | boolean | `false` | Skip variants recorded as completed for this API key, matched after selection by service, title ID, quality, range and codec. Does not verify files on disk or compare audio/subtitle choices. |
-| `force` | boolean | `false` | Bypass the completion archive check for this job. Does not change overwrite behaviour. |
-| `forced_subs` | boolean | `false` | Include forced subtitles. |
-| `forced_subs_only` | boolean | `false` | Download forced subtitles and no other subtitle; implies `forced_subs`. Not valid with `no_subs`, `video_only`, `audio_only` or `chapters_only`. |
-| `forced_s_lang` | string[] | `[]` | Forced subtitle language(s); implies `forced_subs`. |
-| `sdh_mode` | string | `subtitle.sdh_mode`, else `in_addition` | SDH and CC subtitles: `off` drops them and skips Closed Caption extraction, `instead` keeps them in place of the plain track of their language, `in_addition` keeps both. |
-| `exact_lang` | boolean | `false` | A language tag without a region never falls back to another variant. A tag with a region is always exact. |
-| `sub_format` | string | `null` | Output subtitle format. |
-| `sub_font` | string | `null` | Font for subtitles converted to ASS; implies `sub_format` ASS. With another `sub_format` the request returns `400`. |
-| `subtitle_track_name_template` | string | `null` | Template for muxed subtitle track names, as `--sub-track-name-template`. `""` turns off `subtitle.track_name_template`. A non-string or invalid template returns `400`. |
-| `subtitle_file_name_template` | string | `null` | Template for sidecar and no-mux subtitle file names, as `--sub-file-name-template`. `""` turns off `subtitle.file_name_template`. A non-string or invalid template returns `400`. |
-| `video_only` / `audio_only` / `subs_only` / `chapters_only` | boolean | `false` | Track-type restriction. Two or more combine, as on the CLI. |
-| `no_subs` / `no_audio` / `no_chapters` / `no_video` / `no_attachments` | boolean | `false` | Skip a track type. |
-| `skip_subtitle_errors` | boolean | `false` | Skip a subtitle that fails to download and keep the other tracks. |
-| `audio_description` | boolean | `false` | Download audio description. |
-| `audio_description_only` | boolean | `false` | Download audio description and no standard audio. Not valid with `no_audio`, `video_only`, `subs_only` or `chapters_only`. |
-| `slow` | boolean/string/array | `null` | Randomized delay between downloads: `true` (60-120 seconds), `"MIN-MAX"`, or `[MIN, MAX]`. |
-| `split_audio` | boolean | `null` | Separate files per audio codec. |
-| `skip_dl` | boolean | `false` | Only fetch keys, do not download. |
-| `all_drm` | boolean | `false` | License each track with both Widevine and PlayReady. Needs a CDM for each DRM system. Key vaults are read first; `cdm_only: true` sends a challenge for each system. The server refuses it with `cdm`, which selects one device. |
-| `export` | boolean | `false` | Export manifest/keys/subs to JSON. |
-| `cdm_only` | boolean | `null` | Force CDM-only (`true`) or vault-only (`false`) key retrieval. With `remote`, `true` licenses every track with the CDM of this server and uses no CDM or vault of the remote server. |
-| `proxy` / `no_proxy` / `no_proxy_download` / `proxy_download` | string / bool / bool / string | `null` / `false` / `false` / `null` | Proxy controls. `proxy` and `proxy_download` must be full proxy URIs on a public host unless the API key has `server_proxy`. A Control D resolver, `controld://<resolver>@dns.controld.com`, counts as a full proxy URI: the server runs a forwarder for it. |
-| `no_folder` / `no_source` / `no_mux` | boolean | `false` | Output/mux controls. |
-| `mux_video` / `mux_audio` / `mux_subtitles` | boolean | `muxing.mux_<type>`, else `true` | `false` leaves that track type out of the mux and saves its tracks beside the muxed file; subtitles become sidecars. |
-| `existing_file_policy` | string | `null` | `replace`, `skip` or `keep_both` when an output file already exists. `null` uses the server's config `existing_file_policy`. |
-| `output_template` | string | `null` | Optional filename template for this job. It uses variables supported by the resolved title kind. Omitted or `null` uses the configured filename template. |
-| `sample` | boolean/string | `null` | Download a short sample and write it with a `SAMPLE` tag on the filename in a `Sample` folder inside the output folder. `true` is 60 seconds from 2 minutes in; `"0-60"` is a window in seconds. |
-| `include_sample` | boolean | `false` | Download the full title, then also cut a 60 second sample from each muxed file into a `Sample` folder next to it. |
-| `workers` | int | `null` | Threads per track. |
-| `adaptive_workers` | boolean | `false` | Scale segment workers to measured CDN throughput, up to the `workers` cap. |
-| `download_processes` | int | `1` | Split a track's segments across this many processes. Only engages for large batches. |
-| `continue_downloads` | boolean | `false` | Keep the completed segment files across runs and resume a download that failed before. |
-| `downloads` | int | `1` | Concurrent tracks. |
-| `worst` | boolean | `false` | Pick the lowest-bitrate video at each resolution in `quality`, or at the lowest resolution if `quality` is empty. |
-| `best_available` | boolean | `false` | Fall back to best available. With `all_drm`, a DRM system that does not license is a warning. |
-| `generate_dv` | boolean | `false` | With `HYBRID` in `range`, make Dolby Vision from the HDR10+ metadata or the decoded video when a title has no DV track. With `HDR10` or `HDR10P` in `range` and no `HYBRID`, make it for that base and ignore a DV track. With none of the three in `range`, the field has no effect. |
-| `repack` | boolean | `false` | Add REPACK tag. |
-| `tag` | string | `null` | Release group tag. |
-| `tmdb_id` / `imdb_id` / `tvdb_id` / `anilist_id` | - | `null` | External ID overrides. Each resolves its metadata directly instead of by a title search, and is used for tagging. Set `enrich` to also take the title, year and original language. Give at most one of `tmdb_id`, `imdb_id` and `tvdb_id`, since unshackle resolves the others from it. Sending two returns `400`. `anilist_id` still combines with one of them. `tmdb_id` and `tvdb_id` must be positive integers, `imdb_id` must look like `tt1375666`, and `anilist_id` must be a positive integer or a string like `mal:12345`, or the request returns `400`. An ID whose provider is unconfigured, such as `tmdb_id` with no `tmdb_api_key`, returns `400`. `anilist_id` needs no API key. |
-| `tvdb_order` | `official`, `dvd`, `absolute`, `alternate`, `regional` | `null` | Renumber episodes to a TVDB season order. Falls back to the `tvdb_order` config option. |
-| `continuous_episodes` | boolean | `false` | Number each season on from the season before it, so season two starts at episode 5 after four episodes. Season 0 and episode 0 keep their numbers. `wanted` selects by the new numbers, but the list endpoints show the numbers of the service. |
-| `enrich` | boolean | `false` | Overwrite title, year and original language with the external source's. Needs one of `tmdb_id`, `imdb_id`, `tvdb_id` or `anilist_id`. Without one the request returns `400`. |
-| `daily` | boolean | `false` | Treat the title as daily/date-based content and fill missing episode air dates from TVDB. The fill needs `enrich` and a TVDB ID. An air date the service already set is kept. |
-| `output_dir` | string | `null` | Output directory, relative to the server's downloads directory. The server rejects a path that resolves outside it with `400`. |
-| `no_cache` / `reset_cache` | boolean | `false` | Title cache controls. |
+<!-- download-fields -->
 
-**Validation.** Invalid values return `400 INVALID_PARAMETERS`. `vcodec`, `acodec` and `sub_format` take the same spellings as the CLI options of the same name (`unshackle dl --help` prints each list). The API and the CLI read one list, so they cannot disagree. `range` must be one of SDR/HDR10/HDR10P/VIVID/DV/HLG/HYBRID, and `HDR10+` and `HDR Vivid` are also valid. The bitrate, download worker, and download counts must be positive integers. You cannot combine `no_subs` with `subs_only`, or `no_audio` with `audio_only`. The server runs the same option checks as `unshackle dl`, so a request that `dl` would refuse returns `400` when you submit it, and the message names the `dl` option. The language fields (`lang`, `v_lang`, `a_lang`, `s_lang`, `forced_s_lang` and the `require_*` fields) must be arrays of strings: a single string such as `"en"` returns `400`. The server checks every other field with the type of its `dl` option. A `null` or an empty string gets the default from the table.
+**Validation.** Invalid values return `400 INVALID_PARAMETERS`. `vcodec`, `acodec` and `sub_format` take the same spellings as the CLI options of the same name (`unshackle dl --help` prints each list). The API and the CLI read one list, so they cannot disagree. You cannot combine `no_subs` with `subs_only`, or `no_audio` with `audio_only`. The server runs the same option checks as `unshackle dl`, so a request that `dl` would refuse returns `400` when you submit it, and the message names the `dl` option. The language fields (`lang`, `v_lang`, `a_lang`, `s_lang`, `forced_s_lang` and the `require_*` fields) must be arrays of strings: a single string such as `"en"` returns `400`. The server checks every other field with the type of its `dl` option. A `null` or an empty string gets the default from the table.
 
 **Service options.** A service's own CLI options travel in the same body. Send them in a nested
 `service_params` object, or as flat top-level keys. When the body has `service_params`, the server
@@ -621,11 +547,16 @@ Show download jobs, with optional filtering and sorting.
           "notice": null,
           "qr": null,
           "approval": null,
-          "authentication": null
+          "authentication": null,
+          "speed_limit": 2000000.0
         }
       ]
     }
     ```
+
+`speed_limit` is the cap in bytes/sec that the job's worker runs with, or `null` for none. A queued
+job shows `null` until it starts, unless an admin gave it its own limit. The field is an addition, so
+the change is backward compatible: a client that ignores fields it does not know needs no change.
 
 With `full=true`, each job additionally includes `parameters` (with secrets redacted), `started_time`, `completed_time`, `output_files`, `error_message`, `error_details`, and `error_code`. When you start the server with `--debug-api`, each job also includes `error_traceback` and `worker_stderr`.
 
@@ -818,6 +749,37 @@ says where the login stands, with no free text; like `approval`, only the job's 
     The job keeps its download slot while it waits. It fails with `AUTH_FAILED` if nobody
     answers the prompt within 10 minutes.
 
+### `POST /api/download/jobs/{job_id}/speed-limit`
+
+Give a queued or running job its own speed limit. A running job takes it at once, mid-download,
+without a restart. A later change of the [global speed limit](#post-apispeed-limit) leaves the job's
+own limit alone. Needs `admin: true` on the API key or the `api_secret` itself.
+
+`speed_limit` is bytes/sec as a number, or a size such as `500k`, `5M` or `1.5G` (bytes, not bits).
+`0` or `null` removes the job's cap. Every transfer in the job's worker follows the change, including the
+child processes of a multiprocess segment batch, which split the cap between them.
+
+=== "Request"
+
+    ```json
+    { "speed_limit": "5M" }
+    ```
+
+=== "Response `200`"
+
+    ```json
+    { "job_id": "b0f7c8e2-...", "speed_limit": 5000000.0 }
+    ```
+
+| Status | Error code | Meaning |
+| --- | --- | --- |
+| `200` | - | Limit applied. |
+| `400` | `INVALID_INPUT` | The body is not JSON, or it has no `speed_limit`. |
+| `400` | `INVALID_PARAMETERS` | `speed_limit` is negative, not a number or size, NaN, or infinite. |
+| `403` | `FORBIDDEN` | The API key is not an admin key. |
+| `404` | `JOB_NOT_FOUND` | No such job. |
+| `409` | `CONFLICT` | The job is completed, failed or cancelled. |
+
 ---
 
 ## Server management
@@ -936,6 +898,44 @@ Remove a single persisted history entry. Returns **`204 No Content`** (empty bod
 | `204` | - | Entry removed (empty body). |
 | `404` | `NOT_FOUND` | No such entry (or outside your allowlist). |
 
+### `GET /api/speed-limit`
+
+Read `serve.global_speed_limit` and the equal share of it that each download job slot gets, both in
+bytes/sec, `null` for no cap. Any API key may read it. `/api/dashboard/status` carries the same two fields.
+
+=== "Response `200`"
+
+    ```json
+    { "global_speed_limit": 8000000.0, "job_speed_limit": 4000000.0 }
+    ```
+
+### `POST /api/speed-limit`
+
+Change the global speed limit while the server runs. Each running job without its own limit takes its
+new share at once, mid-download; jobs that start later get it too. The change lasts until the next
+config reload or restart, which go back to the file's value. Needs `admin: true` on the API key or the
+`api_secret` itself. The body and the `400` replies are those of
+[`POST /api/download/jobs/{job_id}/speed-limit`](#post-apidownloadjobsjob_idspeed-limit); `0` or `null`
+removes the cap.
+
+=== "Request"
+
+    ```json
+    { "speed_limit": "20M" }
+    ```
+
+=== "Response `200`"
+
+    ```json
+    { "global_speed_limit": 20000000.0, "job_speed_limit": 10000000.0 }
+    ```
+
+| Status | Error code | Meaning |
+| --- | --- | --- |
+| `200` | - | Limit applied. |
+| `400` | `INVALID_INPUT` or `INVALID_PARAMETERS` | Bad body or speed limit. |
+| `403` | `FORBIDDEN` | The API key is not an admin key. |
+
 ### `POST /api/maintenance/clear-cache` and `POST /api/maintenance/clear-temp`
 
 Delete and recreate the cache or temp directory. Both, and refresh-services, need `admin: true` on the API key or the `api_secret` itself; any other key gets `403 FORBIDDEN`. Neither takes a request body. The server blocks both with `409 CONFLICT` if any job is currently `downloading` (the `details` include the offending `active_jobs`).
@@ -994,130 +994,76 @@ Report the install status of the external binaries unshackle depends on (the sam
 
 ---
 
-## Remote-dl sessions
+## Remote sessions
 
-!!! note "Developer feature"
-    The `/api/session/*` endpoints power unshackle's **remote download** mode. A thin local client authenticates once against a remote server, then fetches titles, tracks, and segments, and proxies DRM licensing back through it. The server mounts these endpoints in `--remote-only` mode, and they are what the built-in `RemoteService` client drives. Most end users never call them directly.
+The `/api/session/*` and `/api/tunnel` routes carry the remote sessions of `dl --remote`. The
+[remote session protocol](remote-sessions.md) page is their reference: each route, its request and
+response, the login states, the licensing modes and the error codes.
 
-The server holds remote sessions in memory. They expire after `serve.session_ttl` (default 300s) without a request, except while the login runs, which can stay idle for the larger of `session_ttl` and 600s. A remote session whose client is gone ends sooner: see [Client presence](remote-sessions.md#client-presence). A remote session binds to the IP that made it, so the server rejects a request from a different IP with `403 FORBIDDEN`.
+## Remote services relay
 
-### Remote session lifecycle overview
+A full-mode server can run a service through one of its own `remote_services` servers.
+`GET /api/config` lists their names in `remote_services`, and `GET /api/services?remote=<name>`
+lists the services of that server, each with `remote` set to the name. Add `"remote": "<name>"` to
+`POST /api/search`, `/api/list-titles`, `/api/list-tracks` or `/api/download`, and the server opens
+a remote session with its own API key for that server: the remote server logs in and resolves titles,
+tracks and licences, and a download still runs, decrypts and muxes here. The tag may be any case or
+an alias, and your allowlist applies to it. A `--remote-only` server does not relay.
 
-```text
-POST /api/session/create        → returns session_id, status "authenticating"
-GET  /api/session/{id}/channel  → WebSocket: prompts, CDM calls, logs, login state, drain
-GET  /api/session/{id}/prompt   → without the channel: poll until authenticated (submit answers via POST)
-GET  /api/session/{id}/titles   → list titles
-POST /api/session/{id}/tracks   → tracks + chapters (with URLs) for one title; a track that resolves its URL on use has resolve_url true and no URL
-POST /api/session/{id}/segments → resolve segment URLs / DRM / headers per track
-POST /api/session/{id}/segment_filter → HLS segments the service drops (ads, bumpers)
-POST /api/session/{id}/samples  → decrypt cbcs samples of a track on the server
-POST /api/session/{id}/license  → proxy or server-CDM DRM licensing
-POST /api/session/{id}/keys     → store the content keys the client proved on a track
-POST /api/session/{id}/keys/bad → report a server-vault content key that did not decrypt
-DELETE /api/session/{id}        → tear down, harvest updated cache
-```
+- An unknown name is `400 INVALID_PARAMETERS`, a server that does not answer is
+  `SERVICE_UNAVAILABLE`, a server that rejects the API key of this server is `AUTH_FAILED` (424),
+  and a tag that it does not offer is `INVALID_SERVICE`.
+- List calls from the same API key for the same title, profile, proxy, client region and service
+  options share one remote session, which closes after 120 seconds unused.
+- When the server stops, a list call that waits on the login of a new remote session, or starts one,
+  gets `SERVER_DRAINING` (409). A call that opens a lost remote session again can be cut too:
+  `list-titles` then gets `SERVER_DRAINING`, and `list-tracks` that or `SERVICE_ERROR` (422).
+- An optional `client_name` names your client on the dashboard of the remote server as
+  `serve (<client_name>)`.
+- A relayed search opens no remote session. The server sends its own credentials, cookies and cache
+  for the `profile` with the search. A service that searches with no login gets none of them.
 
-### Slow responses
+A remote login that waits on you (a pair code or URL to approve on another device, or a question
+such as an OTP) cannot answer through a list call. Poll `GET /api/remote/logins` beside it. A remote
+download job shows the same approval as its own `approval`, and asks a question through `input_prompt`
+as a local job does.
 
-The `titles`, `tracks`, `segments` and `license` routes can take minutes on a large catalogue. When the
-answer is not ready after 30 seconds, the route sends status `200` and the headers. It then
-sends a newline every 30 seconds until the JSON body is ready. JSON parsers ignore the leading
-newlines. This keeps the connection open through a reverse proxy that closes an idle request.
+### `GET /api/remote/logins`
 
-!!! warning "A late failure has status `200`"
-    The server sent the status before the work ended. A failure after the first 30 seconds
-    arrives as the [standard error body](errors.md#the-standard-error-shape) with status `200`.
-    Check `status` in the body, not only the HTTP status. The body has no HTTP status field.
-    Use `error_code` and `retryable` to decide what to do.
-
-A slow response is not gzip-compressed. Gzip output cannot start before the body is ready, and
-the newlines must go out at once.
-
-### `POST /api/session/create`
-
-Make a remote session for a service and title. Authentication runs asynchronously in the background. This call returns immediately with `status: "authenticating"`, and you then poll the prompt endpoint. The body accepts `service` and a nonblank `title_id` (both required).
-For a login alone, send `auth_only` as the boolean `true` and leave out `title_id`: the response and the session info then carry `"auth_only": true`, and the titles and tracks endpoints answer `400 INVALID_INPUT`.
-See [remote sessions](remote-sessions.md#create-request-and-response) for what the service gets as its title and who owns the login.
-The body also accepts a broad set of optional keys, because the body allows `additionalProperties`. These are `session_id`, `credentials` (`{username, password, extra?}`), `cookies` (base64 of zlib-compressed Netscape cookie file), `proxy`, `no_proxy`, `profile`, `cache` (map of forwarded cache files, keyed by the file path relative to the service cache directory with `/` separators and no `.json` suffix, so a nested key such as `session_web/<sha1>` lands in a subdirectory), `client_region`, `proxy_region`, `cdm_type`, `range_`, `vcodec`, `quality`, `best_available`, `dl_params`, `plugins`, `client`, and any service CLI options. `plugins` maps the id of each DRM plugin that the client loads to `{version, device?}`; `device` holds the plain values of the device attributes that the plugin names in `device_facts`. The server refuses a title with a track of a plugin that is not in `plugins` (or a body with no `plugins`) on `POST /api/session/{id}/tracks` with `DRM_ERROR`, and gives `device` to the service only in a remote session that the client's device licenses. A `plugins` value over 16384 bytes of JSON, or of another shape, gets `INVALID_INPUT`. `proxy_region` is the country code the client resolved `proxy` from; the server matches it against its own accounts. `client` is a freeform object the dashboard shows as sent (the CLI puts `version`, `code_hash`, `platform` and a redacted `argv` in it); the server ignores it above 4096 bytes of JSON.
-
-`session_id` is the ID that you give the remote session, so that you can delete it before this call answers. It must be the canonical text of a version 4 UUID. Without it, the server makes the ID. A remote session with your ID ends when you send no request for it and open no channel within 150s of the create. A second create with the same ID from the same API key and IP ends the first one if the first one has not answered, and replaces its remote session when the new one is stored. A second create that fails leaves that remote session open.
-
-`dl_params` is an object with the `dl` track selection: `lang`, `v_lang`, `a_lang` and `s_lang` (arrays of language strings), `acodec` (an array of audio codec names or `dl -a` aliases such as `ddp`), and `forced_subs` and `exact_lang` (booleans). The service reads these values from `ctx.parent.params`. The server uses the `dl` default for each absent value. It refuses a malformed value, an unknown codec, range or vcodec name, and a height of 0 or less with `INVALID_PARAMETERS`. The flat `range_`, `vcodec`, `quality`, `best_available` and `generate_dv` keys are `dl` values on this route. On the list and search routes they are `dl` values only when the body has `service_params`.
-
-Service CLI options also travel in a nested `service_params` object. When the body has `service_params`, the server reads service options only from it, and a flat key with the same name stays a `dl` value. `profile` at the top level always means the credentials profile, never a service's own `--profile` option.
-
-The `proxy` value must be a full proxy URI, unless the operator gives your API key `server_proxy` in the `serve.users` config. Without `server_proxy`, a proxy URI gets `INVALID_PROXY` when its host is not a public address, does not resolve, or is not a plain host name or IP address. Without `server_proxy`, the server does not resolve country codes with its own proxy providers. It rejects the request with `INVALID_PROXY` when no `proxy` is set and the reported `client_region` differs from the server's region. A request that reports no `client_region` is not blocked. Pass `proxy` with your own proxy, or `no_proxy` to accept the server's own connection. With `server_proxy`, the server resolves a country code and picks a proxy for your `client_region` itself. A Control D resolver, `controld://<resolver>@dns.controld.com`, counts as a full proxy URI: the server runs a forwarder for it and needs no Control D configuration of its own. A proxy URI needs an `http`, `https` or `socks` scheme: the server answers `INVALID_PROXY` to a `host:port` value, also with `server_proxy`.
+The logins of your list calls that wait on a remote server. An admin key sees the logins of every API
+key.
 
 === "Response `200`"
 
     ```json
     {
-      "session_id": "d4e5f6a7-...",
-      "service": "EXAMPLE",
-      "status": "authenticating",
-      "server_account": false
+      "logins": [
+        {
+          "id": "3f2a9c...",
+          "remote": "my_server",
+          "service": "EXAMPLE",
+          "title_id": "0ABCDEF",
+          "prompt": null,
+          "notice": "Open https://example.com/activate and enter ABCD-1234",
+          "qr": "https://example.com/activate?code=ABCD-1234"
+        }
+      ]
     }
     ```
 
-`server_account` is `true` when the server authenticated with one of its own accounts (`serve.server_accounts`). A full-mode `auth_only` login for a service with no server accounts signs in the server's own profile instead, and keeps its cache on the server. Otherwise the server uses only what the client sent, and never falls back to its own credentials. When the login succeeds and the remote session does not use a server account, the login belongs to the client, and the client gets cookies, auth headers, and the remote session cache back. A remote session on the server's device is the exception: the client gets its cookies back, but no auth headers and no cache. For a server-account remote session the tracks and segments responses carry no cookies and no auth headers. The server also drops secret-looking keys from track data, and the cache stays on the server. A server-account service also refuses a client proxy URI, because the server's login would pass through it.
+| Field | Description |
+| --- | --- |
+| `id` | The ID to answer the prompt with. |
+| `remote`, `service`, `title_id` | The remote server, the service and the title of the list call. |
+| `approval` | A transient object with `message` and, when the service gives them, `url`, `code`, `expires_at` and `qr`, or `null`. Do not keep it. |
+| `authentication` | Where the login stands, as in [Remote sessions](remote-sessions.md), or `null`. |
+| `prompt` | What the login asks you (an OTP, a PIN), or `null`. |
+| `notice` | What the login shows you while it waits, such as a URL and a pair code, or `null`. |
+| `qr` | The text of a QR code to scan with the prompt or notice, or `null`. |
 
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | Session created; authentication in progress. |
-| `400` | `INVALID_INPUT` | Missing `service` or `title_id`, an `auth_only` that is not a boolean or that comes with a `title_id`, or a `session_id` that is not the canonical text of a version 4 UUID. |
-| `400` | `INVALID_PARAMETERS` | Invalid `range_`, `vcodec`, `quality` or `dl_params` value. |
-| `403` | `FORBIDDEN` | Another API key or another IP has the `session_id`, or a full-mode `auth_only` login without the `server_accounts` grant. |
-| `404` | `SESSION_NOT_FOUND` | A `DELETE` or a newer create with the same `session_id` ended this create. |
-| `400` | `INVALID_SERVICE` | Unknown or disallowed service. |
+### `POST /api/remote/logins/{login_id}/input`
 
-### `GET /api/session/{session_id}/channel`
-
-Open the remote session channel: a WebSocket that carries the prompts, CDM calls, log records, login state and drain state of the remote session, and the client's answers. Pass `since=<seq>` to get only the log records newer than that sequence number. The server closes the WebSocket with code `4404` when the remote session ends. See [The remote session channel](remote-sessions.md#the-remote-session-channel) for the messages.
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `101` | - | WebSocket open. |
-| `403` | `FORBIDDEN` | Request IP differs from the remote session creator. |
-| `404` | `SESSION_NOT_FOUND` | No such session. |
-
-### `GET /api/session/{session_id}/prompt`
-
-The polling fallback of the remote session channel. Poll for the authentication status and any pending interactive prompt (OTP, PIN, device code). Response variants:
-
-=== "Authenticating"
-
-    ```json
-    { "status": "authenticating" }
-    ```
-
-=== "Pending input"
-
-    ```json
-    { "status": "pending_input", "prompt": "Enter the code sent to your email:" }
-    ```
-
-=== "Authenticated"
-
-    ```json
-    { "status": "authenticated" }
-    ```
-
-=== "Failed"
-
-    ```json
-    { "status": "failed", "error": "Invalid credentials" }
-    ```
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | Status returned. |
-| `403` | `FORBIDDEN` | Request IP differs from the remote session creator. |
-| `404` | `SESSION_NOT_FOUND` | No such session. |
-
-### `POST /api/session/{session_id}/prompt`
-
-Submit a response to a pending prompt. Body: `{ "response": "..." }` (required).
+Answer the prompt of a remote login. Body: `{ "response": "..." }` (required).
 
 === "Response `200`"
 
@@ -1127,295 +1073,16 @@ Submit a response to a pending prompt. Body: `{ "response": "..." }` (required).
 
 | Status | Error code | Meaning |
 | --- | --- | --- |
-| `200` | - | Response accepted. |
-| `400` | `INVALID_INPUT` | Missing `response`, or no prompt is pending. |
-| `404` | `SESSION_NOT_FOUND` | No such session. |
-
-### `GET /api/session/{session_id}/logs`
-
-The polling fallback of the remote session channel. Drain the service's server-side log output for this remote session. The server mirrors every log call the service makes (`self.log.info`, warnings, errors) into a bounded per-session buffer, so a remote client can see why an auth, title, or license step failed. Pass `since=<seq>` to get only records newer than the last drained sequence number. Works in every auth state, including `failed`.
-
-=== "Response `200`"
-
-    ```json
-    {
-      "session_id": "a1b2c3",
-      "logs": [
-        { "seq": 1, "level": "INFO", "message": "Signed in as profile 'Main'", "ts": 1724990000.1 },
-        { "seq": 2, "level": "WARNING", "message": " - ThePlatform returned no streams", "ts": 1724990002.7 }
-      ],
-      "last_seq": 2
-    }
-    ```
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | Records returned (empty list when nothing new). |
-| `404` | `SESSION_NOT_FOUND` | No such session. |
-
-The buffer keeps the newest 500 records. Only the service instance's own logger is mirrored; core pipeline loggers stay on the server. A server-account session gets no log relay at all - auth-time service output can carry the operator account's identity, so it stays server-side.
-
-### `GET /api/session/{session_id}/titles`
-
-Fetch the titles for an authenticated remote session.
-A slow answer arrives as a [slow response](#slow-responses).
-
-=== "Response `200`"
-
-    ```json
-    {
-      "session_id": "d4e5f6a7-...",
-      "titles": [ { "type": "episode", "name": "Pilot", "id": "ep-1" } ]
-    }
-    ```
-
-`collection` is present only when the service returned a music collection. It holds the facts of the collection itself: `kind`, `title`, `artist`, `year`, `total_tracks`, `total_discs`, `artwork_url`, `total_duration`, `owner` and `description`, for example `"collection": { "kind": "playlist", "title": "Example Playlist", "total_tracks": 93 }`. A fact that the collection does not have is absent.
-
-Requires an authenticated remote session. Otherwise it returns `404 SESSION_NOT_FOUND`. An `auth_only` session returns `400 INVALID_INPUT`.
-
-### `POST /api/session/{session_id}/tracks`
-
-Get tracks and chapters for a specific title within the remote session. Body: `{ "title_id": "..." }` (required). Unlike `list-tracks`, track objects here **include** download URLs, along with session headers/cookies and manifest data the client needs to download directly. A slow answer arrives as a [slow response](#slow-responses).
-
-`manifests` holds each served DASH/ISM manifest once. One URL can have more than one entry, such as when a service merges a second manifest under the same URL. `track_ids` names the tracks that each entry restores, and the client matches such a track only in that entry's manifest. For DASH, `filtered_period_ids` names the periods that the download skips, such as ad periods. A service can build an AdaptationSet of its own that the served manifest does not contain. `track_manifests` holds a one-track MPD for each such track, and the client re-parses that in place of the whole manifest. That MPD starts at the period of the track and keeps the content periods after it.
-
-`hls_playlists` holds the media playlist text of each HLS track that the service holds as text, with the track URL. A `file:` URL is never sent: such an entry has `url` set to `null`. The client keeps an entry only when it parses as a media playlist whose segment URIs are absolute `http` or `https` URLs, and is for the same URL as its track. Otherwise it logs `Refusing track <id>: its HLS playlist ...` and drops the track.
-
-=== "Response `200`"
-
-    ```json
-    {
-      "title": { "type": "episode", "name": "Pilot", "id": "ep-1" },
-      "video": [ { "id": "v-1", "url": "https://...", "drm": [ ... ] } ],
-      "audio": [ { "id": "a-1", "url": "https://..." } ],
-      "subtitles": [ { "id": "s-1", "url": "https://..." } ],
-      "chapters": [ { "timestamp": "00:00:00.000", "name": "Intro" } ],
-      "attachments": [ { "url": "https://...", "name": "font.ttf", "mime_type": "font/ttf", "description": "" } ],
-      "manifests": [ { "type": "dash", "url": "https://...", "data": "<base64 zlib xml>", "track_ids": [ "v-1", "a-1" ], "filtered_period_ids": [ "ad-1" ] } ],
-      "track_manifests": [ { "track_id": "s-1", "type": "dash", "url": "https://...", "data": "<base64 zlib xml>" } ],
-      "hls_playlists": [ { "track_id": "v-1", "url": "https://...", "data": "<base64 zlib m3u8>" } ],
-      "session_headers": { "User-Agent": "..." },
-      "session_cookies": { "sid": "..." },
-      "session_cookie_jar": [ { "name": "sid", "value": "...", "domain": ".example.com", "path": "/", "secure": true } ],
-      "server_cdm_type": "widevine"
-    }
-    ```
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | Tracks returned. |
-| `400` | `INVALID_INPUT` | Missing or unknown `title_id`, or an `auth_only` session. |
-| `404` | `SESSION_NOT_FOUND` | No such session. |
-
-### `POST /api/session/{session_id}/segments`
-
-Get the download URL, DRM info, headers, cookies, and track data for the selected tracks. Body: `{ "track_ids": ["v-1", "a-1"] }` (required). A track that the tracks response sent with `resolve_url` gets its URL from the service here. The server makes one service call at a time per remote session, so parallel requests wait for each other. A slow answer arrives as described in [Slow responses](#slow-responses).
-
-=== "Response `200`"
-
-    ```json
-    {
-      "tracks": {
-        "v-1": { "descriptor": "DASH", "url": "https://...", "drm": [ ... ], "headers": { ... }, "cookies": { ... }, "cookie_jar": [ ... ], "data": { ... } }
-      }
-    }
-    ```
-
-`data` has the form of the track `data` in `list-tracks`: the JSON-safe part of the service-set `track.data`, without the `hls`, `dash`, and `ism` parser keys. `cookies` gives names and values only. `cookie_jar` gives the same cookies with their domain, path and `secure` flag, in the `session_cookie_jar` form of the tracks response.
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | Segment info returned. |
-| `400` | `INVALID_INPUT` | Missing `track_ids`. |
-| `404` | `TRACK_NOT_FOUND` | An unknown track ID was requested. |
-
-### `POST /api/session/{session_id}/segment_filter`
-
-Get the HLS segments a service drops (ads, bumpers, dub cards). The server runs the service's own segment filter over the track's media playlist and returns only the URIs, so the client drops the same segments the service does. Body: `{ "track_id": "v-1" }` (required). `unwanted` is `null` when the track has no filter. The client keeps every segment when the server does not have this route. When the server answers with an error, the client stops the track download.
-
-=== "Response `200`"
-
-    ```json
-    { "unwanted": ["https://cdn.example/hls/ad1.ts"] }
-    ```
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | Unwanted segment URIs, or `null`. |
-| `400` | `INVALID_INPUT` | Missing `track_id`. |
-| `404` | `TRACK_NOT_FOUND` | An unknown track ID was requested. |
-| `422` | `SERVICE_ERROR` | The playlist request or the filter failed. |
-
-### `POST /api/session/{session_id}/samples`
-
-Decrypt the samples of a track that the service decrypts itself after the download. The tracks response lists those track IDs in `sample_decrypt_tracks`. The client downloads the file, then sends each `stsd` sample entry's samples here, and writes the plaintexts back in place. The query string names the track and the 1-based entry: `?track_id=a-1&entry=2`.
-
-- An empty body asks how the entry decrypts. The JSON response is `{ "key": "<hex>" }`, which the client then uses itself, or `{ "decrypter": true }`.
-- An `application/octet-stream` body is a sample frame: a big-endian `uint32` count, one `uint32` length per sample, then the samples. Each sample is a ciphertext cut to whole AES blocks. The response is a frame of the same shape with the plaintexts in the same order.
-
-The client sends at most 8 MiB of samples per request, and the route accepts a body of up to 16 MiB. Binary frames keep the upload the size of the samples, and the server does not compress them. The route needs the `server_cdm` grant for the service, because the decrypter can use a process or an account of the server.
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | The content key, `decrypter`, or the plaintext frame. |
-| `400` | `INVALID_INPUT` | Missing `track_id`, a bad `entry`, a malformed frame, or a track the service does not decrypt. |
-| `413` | - | The body is larger than 16 MiB. |
-| `403` | `FORBIDDEN` | The API key has no `server_cdm` grant for the service. |
-| `404` | `TRACK_NOT_FOUND` | An unknown track ID was requested. |
-| `422` | `SERVICE_ERROR` | The service's decrypter failed. |
-
-### `POST /api/session/{session_id}/license`
-
-Get the content keys for the DRM. The `mode` field selects one of two modes.
-A slow answer arrives as a [slow response](#slow-responses).
-
-**Proxy mode** (`mode: "proxy"`, the default) forwards the client's CDM `challenge` to the service's license endpoint and returns the raw license bytes:
-
-=== "Request"
-
-    ```json
-    { "track_id": "v-1", "challenge": "<base64 CDM challenge>", "drm_type": "widevine" }
-    ```
-
-=== "Response `200`"
-
-    ```json
-    { "license": "<base64 license bytes>" }
-    ```
-
-**Server-CDM mode** (`mode: "server_cdm"`) runs the full CDM flow on the server using the device configured for your API key, returning content keys directly. Use `track_id` for a single track or `track_ids` for a batch:
-
-=== "Single: Response `200`"
-
-    ```json
-    { "keys": { "<kid_hex>": "<key_hex>" }, "vault_keys": ["<kid_hex>"], "drm_type": "widevine" }
-    ```
-
-=== "Batch: Response `200`"
-
-    ```json
-    { "keys": { "v-1": { "<kid_hex>": "<key_hex>" } }, "vault_keys": ["<kid_hex>"], "drm_type": "widevine" }
-    ```
-
-| Field | Description |
-| --- | --- |
-| `track_id` / `track_ids` | Single track, or a batch of tracks. |
-| `challenge` | Base64 CDM challenge (proxy mode). |
-| `pssh` | Base64 PSSH. Server-CDM mode licenses this PSSH. Proxy mode gives it to the service licence callback as `pssh` (Widevine) or `pssh_b64` (PlayReady), the PSSH of the header the challenge is for. A proxy-mode PSSH that names a KID the track does not carry goes to no callback. |
-| `drm_type` | `widevine` (default), `playready`, or the id of a DRM plugin that both peers load. In server-CDM mode the server's `cdm` mapping for the service decides the DRM system and the response `drm_type` names the system that licensed. A mapping with a device for each system takes the system of the device the remote session loaded. With no mapping, the client's value decides when the track carries that system; else a system the track carries decides, PlayReady first. The tracks response `server_cdm_type` names the system the same order gives for the title's tracks. A track whose DRM is a whole-file cipher takes `clearkeyctr` with no `pssh`: the service on the server licenses it. A track of a DRM plugin that licenses locally takes the plugin id with no `pssh` and `mode` `server_cdm`: the server answers in `keys` with the content key from a server vault or from a licence of its own plugin device, only in a session that uses the server CDM, and only under the licence cap (`SERVER_CDM_CAPPED` above it). |
-| `mode` | `proxy` (default) or `server_cdm`. |
-| `clear_tracks` (response) | Requested track ids that carry no DRM, so they have no keys. Absent when every requested track is encrypted. |
-| `file_keys` (response) | Content keys of whole-file ciphers, by track id, for a single track and for a batch. Absent when no requested track holds such a cipher. |
-| `vault_keys` (response) | KIDs whose content key came from a server vault, not the CDM. The client proves such a content key with a decode before it trusts it; the field is absent when every content key came from the CDM. |
-| `bridge_kids` (response) | For a batch: the KIDs of the init segments of each FairPlay-only track that the server licensed through the FairPlay bridge, by track id. The client needs the content key of each of these KIDs, or the download of that track stops. Absent when the batch has no such track. |
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | License/keys returned. |
-| `400` | `INVALID_INPUT` | Missing challenge/PSSH, or no CDM device configured for the API key. |
-| `400` | `INVALID_PARAMETERS` | Unsupported `drm_type`. |
-| `404` | `TRACK_NOT_FOUND` | Unknown track ID. |
-| `404` | `NO_CONTENT` | Server CDM produced no keys. |
-| `422` | `SERVICE_ERROR` | The service aborted during licensing. |
-
-### `POST /api/session/{session_id}/keys`
-
-Store the content keys that the client proved on a track and that the server did not serve to this remote session. The server stores a content key only for a KID that a track of the remote session names and that no local server vault holds a content key for. It never stores a pair flagged bad, and it never removes a flag. The server answers when its local vaults hold the pairs, and sends them to its other vaults after the answer. The client sends each key of a licence when the licence returns, and each vault key after its decode check passes. A licence key of a FairPlay-only track that the client licensed through the bridge goes only after its decode check passes, so a client without FFmpeg does not send it.
-
-```json
-{ "track_id": "<track_id>", "keys": { "<kid_hex>": "<key_hex>" } }
-```
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | `{}`, whatever the server stored. |
-| `404` | `SESSION_NOT_FOUND` | Unknown remote session. |
-
-### `POST /api/session/{session_id}/keys/bad`
-
-Report a content key from `vault_keys` that did not decrypt the track. The server flags the pair in its local vaults and reports it to the vault that served it, and the next licence for that KID reaches the CDM. When the CDM returns the same pair, the server removes the flag. The client never learns the server vault names.
-
-```json
-{ "kid": "<kid_hex>", "key": "<key_hex>" }
-```
-
-| Status | Error code | Meaning |
-| --- | --- | --- |
-| `200` | - | `{"flagged": true}`: the pair is flagged. `{"flagged": false}`: the CDM licensed the pair, so it is not flagged. |
-| `400` | `INVALID_INPUT` | This remote session was not served that pair. |
-| `404` | `SESSION_NOT_FOUND` | Unknown remote session. |
-
-### `GET /api/session/{session_id}`
-
-Return remote session metadata and validity.
-
-=== "Response `200`"
-
-    ```json
-    {
-      "session_id": "d4e5f6a7-...",
-      "service": "EXAMPLE",
-      "valid": true,
-      "expires_in": 300,
-      "draining": false,
-      "track_count": 4,
-      "title_count": 10
-    }
-    ```
-
-`404 SESSION_NOT_FOUND` if the remote session does not exist or has expired.
-
-### `DELETE /api/session/{session_id}`
-
-Tear down a remote session. The server cancels its input bridge, harvests any updated cache files, and deletes the remote session and its cache directory. A create of the same API key and IP that still runs under this ID ends too: it makes no remote session and answers `404 SESSION_NOT_FOUND`. If no remote session exists yet, the `DELETE` answers `200` with no `cache`.
-
-=== "Response `200`"
-
-    ```json
-    {
-      "status": "ok",
-      "cache": { "tokens": "<base64 zlib bytes>", "session_web/<sha1>": "<base64 zlib bytes>" }
-    }
-    ```
-
-The `cache` field is present only if the remote session produced cache files and the login belongs to the client. Each cache key is the file path relative to the session cache directory, with `/` separators and no `.json` suffix, so a file in a subdirectory keeps its place on the client. The server rejects a cache key with a drive letter, a root, a `..` segment, or an empty segment, and so does the client. `404 SESSION_NOT_FOUND` if the remote session does not exist.
-
----
-
-## Error responses
-
-The server serialises every structured error raised inside a handler to the same JSON envelope:
-
-```json
-{
-  "status": "error",
-  "error_code": "INVALID_PARAMETERS",
-  "message": "Invalid video codec: XYZ",
-  "timestamp": "2026-07-03T12:00:00+00:00",
-  "details": { "field": "vcodec" },
-  "retryable": true,
-  "debug_info": { "exception_type": "APIError", "traceback": "..." }
-}
-```
-
-- `details` appears only when non-empty.
-- `retryable` appears only when the error is retryable (e.g. network errors, rate limiting).
-- `debug_info` appears only when you start the server with `--debug-api`.
-
-!!! warning "Authentication errors differ"
-    Errors raised by the API-key middleware use a distinct shape (`{"status": 401, "message": "Secret Key is Empty."}`, `{"status": 401, "message": "Secret Key is Invalid."}`, or `{"status": 429, "message": "Rate limit exceeded."}` with a `Retry-After` header) with an integer `status` and no `error_code`, `timestamp`, or `details`. A `429` from the middleware therefore carries no `error_code`, unlike the `RATE_LIMITED` code below, which a handler raises for a rate limit the *service* imposed. A malformed JSON body on any POST, by contrast, returns the standard envelope with `error_code: "INVALID_INPUT"`.
-
-### Error codes and default status
-
-The [error code catalogue](errors.md#error-code-catalogue) gives the default HTTP status of each error code.
-
-When a generic (uncategorized) exception reaches a handler, unshackle inspects its message and type to pick a code. For example, messages mentioning "connection" or "timeout" become `NETWORK_ERROR` (424, retryable), "rate limit" or "429" become `RATE_LIMITED` (429, retryable), and anything unrecognized collapses to `INTERNAL_ERROR` (422).
+| `200` | - | Answer accepted. |
+| `400` | `INVALID_INPUT` | No `response`. |
+| `404` | `NOT_FOUND` | No such remote login for this API key. |
+| `409` | `CONFLICT` | The login asks nothing now. |
 
 ---
 
 ## See also
 
-- [REST API overview](index.md). What the server is and when to use it.
+- [Server Overview](index.md). What the server is and when to use it.
 - [Authentication](authentication.md). Keys, server modes, and the `X-Secret-Key` header.
-- [Quickstart](quickstart.md). A first end-to-end request walkthrough.
-- [Downloading](../../guide/downloading.md). The `dl` flags mirrored by `POST /api/download`.
+- [REST API Quick Start](quickstart.md). A first end-to-end request walkthrough.
+- [CLI reference: `dl`](../../guide/cli-reference.md#dl). The `dl` flags mirrored by `POST /api/download`.

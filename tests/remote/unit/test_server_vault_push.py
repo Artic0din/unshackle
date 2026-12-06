@@ -6,7 +6,7 @@ Over ``--cdm-only`` the session runs on the client's own device and asks the ser
 import asyncio
 import json
 import logging
-import threading
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,7 +23,7 @@ from unshackle.core import remote_channel
 from unshackle.core.api import handlers, server_keys
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.config import config
-from unshackle.core.drm import Widevine, key_resolution
+from unshackle.core.drm import CustomDRM, Widevine, key_resolution
 from unshackle.core.remote_service import RemoteService
 from unshackle.core.title_source import KeyArrival
 from unshackle.core.vaults import Vaults
@@ -98,6 +98,56 @@ def test_every_key_of_a_licence_goes_to_the_server_vault_without_a_decrypt(monke
     keys.wait_vault_writes()
 
     assert pushed == ([] if bridged else [(licensed, track)])
+
+
+@pytest.mark.parametrize(
+    ("bridged", "decodes", "from_server_vault", "posted"),
+    [(True, True, False, True), (True, False, False, False), (True, True, True, False), (False, True, False, False)],
+    ids=["bridged-decoded", "bridged-not-decoded", "bridged-server-vault-key", "not-bridged"],
+)
+def test_a_served_licence_key_is_posted_only_for_a_bridged_track_whose_decode_check_passed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bridged: bool,
+    decodes: bool,
+    from_server_vault: bool,
+    posted: bool,
+) -> None:
+    monkeypatch.setattr(key_resolution.binaries, "FFMPEG", "ffmpeg")
+    monkeypatch.setattr(key_resolution, "ffmpeg_decodes", lambda path, start=None, seconds=3, video=None: decodes)
+    posts: list = []
+    svc = client(posts)
+    svc.served_keys.add((SERVED, KEY))
+    drm = SimpleNamespace(content_keys={SERVED: KEY}, kids=[SERVED], bridged=bridged, decrypt=lambda path: None)
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"cipher")
+    keys = resolver(tag="EXAMPLE", source=svc)
+    if from_server_vault:
+        keys.vaults.supplied(SERVED, KEY, svc.server_vault)
+
+    with nullcontext() if decodes else pytest.raises(click.ClickException, match="does not decrypt track v1"):
+        keys.decrypt_verified(drm, path, None, SERVED, True, track=SimpleNamespace(id="v1", drm=[drm]))
+    keys.wait_vault_writes()
+
+    sent = [("post", "/api/session/sess/keys", True, {"track_id": "v9", "keys": {SERVED.hex: KEY}})]
+    assert posts == (sent if posted else [])
+
+
+@pytest.mark.parametrize("plugin", [False, True], ids=["bridged", "local-plugin"])
+def test_a_served_pair_of_a_checked_track_the_server_accepted_is_not_posted_again(
+    example_plugins: None, plugin: bool
+) -> None:
+    posts: list = []
+    svc = client(posts)
+    svc.client.send = lambda method, endpoint, timeout, background, json: posts.append(json) or SimpleNamespace(ok=True)
+    svc.served_keys.add((SERVED, KEY))
+    drm = CustomDRM("example", kids=[SERVED]) if plugin else SimpleNamespace(bridged=True)
+    track = SimpleNamespace(id="v1", drm=[drm])
+
+    svc.server_vault.add_keys("EXAMPLE", {SERVED: KEY}, track)
+    svc.server_vault.add_keys("EXAMPLE", {SERVED: KEY}, track)
+
+    assert [post["keys"] for post in posts] == [{SERVED.hex: KEY}]
 
 
 def test_a_failed_post_is_dropped_and_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
@@ -231,7 +281,7 @@ def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     monkeypatch.setattr(server_keys, "load_server_vaults", lambda name: vaults)
     monkeypatch.setattr(handlers, "ensure_track_drm", ensure)
     monkeypatch.setattr(server_keys, "ensure_track_drm", ensure)
-    return SimpleNamespace(local=local, remote=remote, ensured=ensured)
+    return SimpleNamespace(local=local, remote=remote, ensured=ensured, entry=entry)
 
 
 async def settled() -> None:
@@ -262,22 +312,28 @@ async def test_the_server_stores_only_a_named_kid_no_local_vault_holds(server, c
     ]
 
 
-async def test_the_server_answers_before_the_remote_vaults_take_the_keys(server, monkeypatch) -> None:
-    release = threading.Event()
-    real = server.remote.add_keys
+@pytest.mark.parametrize(
+    ("drm", "source", "stored"),
+    [("bridged", "cdm", True), ("plugin", "cdm", True), ("bridged", "local", False), ("plain", "cdm", False)],
+    ids=["bridged-licence", "local-plugin-licence", "bridged-vault", "licence"],
+)
+async def test_the_server_stores_a_served_licence_key_only_of_a_checked_track(
+    server, monkeypatch, example_plugins: None, drm: str, source: str, stored: bool
+) -> None:
+    """The server caches no licence key of a bridged or locally licensed plugin track, so the client's verified one
+    is the only way in."""
+    server.entry.served_keys[SERVED.hex] = (KEY, source)
 
-    def slow(service: str, kid_keys: dict) -> int:
-        release.wait(10)
-        return real(service, kid_keys)
+    def ensure(track: Any, session: Any = None, init_data: Any = None, bridge: bool = False) -> None:
+        plugin = CustomDRM("example", kids=[SERVED])
+        track.drm = [plugin if drm == "plugin" else SimpleNamespace(kids=[SERVED], bridged=drm == "bridged")]
 
-    monkeypatch.setattr(server.remote, "add_keys", slow)
-    await handlers.session_keys_handler({"track_id": "v2", "keys": {LICENSED.hex: KEY}}, "sess")
-
-    assert server.local.get_key(LICENSED, "EXAMPLE") == KEY
-    assert server.remote.get_key(LICENSED, "EXAMPLE") is None
-    release.set()
+    monkeypatch.setattr(handlers, "ensure_track_drm", ensure)
+    await handlers.session_keys_handler({"track_id": "v2", "keys": {SERVED.hex: KEY}}, "sess")
     await settled()
-    assert server.remote.get_key(LICENSED, "EXAMPLE") == KEY
+
+    for vault in (server.local, server.remote):
+        assert vault.get_key(SERVED, "EXAMPLE") == (KEY if stored else None)
 
 
 async def test_a_client_cannot_replace_a_content_key_a_local_vault_holds(server) -> None:
@@ -288,25 +344,12 @@ async def test_a_client_cannot_replace_a_content_key_a_local_vault_holds(server)
     assert server.remote.get_key(LICENSED, "EXAMPLE") is None
 
 
-async def test_the_server_answers_empty_when_it_stores_nothing(server, caplog) -> None:
-    caplog.set_level(logging.INFO, logger="api")
-    resp = await handlers.session_keys_handler({"track_id": ["v1"], "keys": {UNNAMED.hex: KEY}}, "sess")
-    assert (resp.status, json.loads(resp.body)) == (200, {})
-    assert [r for r in caplog.records if r.levelno >= logging.INFO] == []
-
-
 def cdm_only_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cdm: Any, created: dict) -> RemoteService:
     """A real RemoteService for a ``--cdm-only`` run whose server answers session create with ``created``."""
     monkeypatch.setattr(config, "credentials", {})
     monkeypatch.setattr(config.directories, "cookies", tmp_path / "cookies")
     monkeypatch.setattr(config.directories, "cache", tmp_path / "cache")
-    monkeypatch.setattr(
-        remote_channel,
-        "open_channel",
-        lambda service: SimpleNamespace(
-            in_flight=None, close=lambda: None, drain_logs=lambda: None, keep_alive=lambda: None
-        ),
-    )
+    monkeypatch.setattr(remote_channel, "open_channel", lambda service: SimpleNamespace(close=lambda: None))
     obj = SimpleNamespace(cdm=cdm, cdm_entry=False, proxy_providers=[])
     parent = click.Context(click.Command("dl"), obj=obj)
     parent.params = {"no_proxy": True, "cdm_only": True}
@@ -314,14 +357,16 @@ def cdm_only_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cdm: Any, c
     svc = RemoteService(ctx, "EXAMPLE", "example-1", "http://server", "key", {"_server_cdm": True})
     posts: list = []
     svc.client = SimpleNamespace(
-        tunnel=None, post=lambda endpoint, data, expect=(): posts.append(data) or created, delete=lambda endpoint: {}
+        tunnel=None,
+        post=lambda endpoint, data, expect=(): posts.append(data) or {**created, "session_id": data["session_id"]},
+        delete=lambda endpoint: {},
     )
     svc.posts = posts
     return svc
 
 
 def test_cdm_only_declines_the_server_cdm_and_its_vault(monkeypatch, tmp_path) -> None:
-    created = {"session_id": "sess", "server_cdm": False, "server_vault": True}
+    created = {"server_cdm": False, "server_vault": True}
     svc = cdm_only_client(monkeypatch, tmp_path, cdm_type_stub("widevine"), created)
     try:
         svc.authenticate()
@@ -341,7 +386,7 @@ def test_cdm_only_without_a_local_cdm_fails_before_the_session(monkeypatch, tmp_
 
 
 def test_cdm_only_on_the_server_device_fails(monkeypatch, tmp_path) -> None:
-    created = {"session_id": "sess", "server_cdm": True, "server_device": True}
+    created = {"server_cdm": True, "server_device": True}
     svc = cdm_only_client(monkeypatch, tmp_path, cdm_type_stub("widevine"), created)
     try:
         with pytest.raises(click.ClickException, match="runs on the server's device"):

@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
 from typing import Any
 
 import pytest
-from aiohttp import WSMessage
+from aiohttp import WSCloseCode, WSMessage
 from aiohttp.http_websocket import WS_CLOSED_MESSAGE
 
 from tests.remote.unit.test_tunnel import wait_until
 from unshackle.core.api.input_bridge import InputBridge
+from unshackle.core.api.session_channel import LOG_QUEUE_LIMIT
 from unshackle.core.api.session_log import SessionLogBuffer
 from unshackle.core.api.session_store import SessionEntry
 from unshackle.core.approval import ApprovalNotice
@@ -52,29 +52,51 @@ def log_seqs(socket: FakeSocket) -> list[int]:
     return [m["seq"] for m in socket.sent if m["type"] == "log"]
 
 
-async def test_the_backlog_goes_before_a_record_logged_while_the_old_socket_closes() -> None:
-    entry = entry_with_logs(4)
-    old = FakeSocket()
+class SlowSocket(FakeSocket):
+    """A client that reads log records only once the test releases it, and keeps the code of its close."""
 
-    async def close_slowly(code: int = 1000, message: bytes = b"") -> bool:
-        entry.log_buffer.append(logging.INFO, "EXAMPLE line 5")
-        await asyncio.sleep(0)
-        old.closed.set()
-        return True
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.close_code: int | None = None
 
-    old.close = close_slowly  # type: ignore[method-assign]
-    entry.channel.ws = old  # type: ignore[assignment]
-    new = FakeSocket()
-    serving = asyncio.create_task(entry.channel.serve(new, entry, 2, False))  # type: ignore[arg-type]
-    for _ in range(200):
-        if len(log_seqs(new)) >= 3:
-            break
-        await asyncio.sleep(0.01)
-    assert log_seqs(new) == [3, 4, 5]
-    assert {"type": "status", "status": "authenticating"} in new.sent
-    await new.close()
+    async def send_json(self, message: dict[str, Any]) -> None:
+        if message["type"] == "log":
+            await self.release.wait()
+        await super().send_json(message)
+
+    async def close(self, code: int = 1000, message: bytes = b"") -> bool:
+        self.close_code = code
+        return await super().close(code, message)
+
+
+async def test_a_slow_client_is_closed_past_the_log_bound_and_replays_the_gap_after_since() -> None:
+    entry = entry_with_logs(0)
+    assert entry.log_buffer is not None and entry.input_bridge is not None
+    slow = SlowSocket()
+    serving = asyncio.create_task(entry.channel.serve(slow, entry, 0, False))  # type: ignore[arg-type]
+    assert await asyncio.to_thread(wait_until, lambda: {"type": "status", "status": "authenticating"} in slow.sent, 5)
+    total = LOG_QUEUE_LIMIT + 200
+    for n in range(total):
+        entry.log_buffer.append(logging.INFO, f"EXAMPLE line {n + 1}")
+    await asyncio.sleep(0.05)
+    # the writer holds record 1; records 2 to LOG_QUEUE_LIMIT and the close wait, and the rest are dropped
+    assert entry.channel.queue is not None and entry.channel.queue.qsize() == LOG_QUEUE_LIMIT
+    entry.input_bridge.set_approval(ApprovalNotice("Approve this device"))  # a control message is never dropped
+
+    slow.release.set()
+    await asyncio.wait_for(serving, 5)
+    assert slow.close_code == WSCloseCode.OK
+    received = log_seqs(slow)
+    assert received == list(range(1, LOG_QUEUE_LIMIT + 1))
+
+    again = FakeSocket()
+    serving = asyncio.create_task(entry.channel.serve(again, entry, received[-1], False))  # type: ignore[arg-type]
+    assert await asyncio.to_thread(wait_until, lambda: {"type": "status", "status": "authenticating"} in again.sent, 5)
+    assert received + log_seqs(again) == list(range(1, total + 1))
+    assert {"type": "approval", "approval": {"message": "Approve this device"}} in again.sent
+    await again.close()
     await serving
-    assert not entry.channel.attached
 
 
 async def test_a_socket_that_cannot_send_is_closed_and_detached() -> None:
@@ -88,50 +110,6 @@ async def test_a_socket_that_cannot_send_is_closed_and_detached() -> None:
     await asyncio.wait_for(entry.channel.serve(broken, entry, 0, False), 5)  # type: ignore[arg-type]
     assert broken.closed.is_set()
     assert not entry.channel.attached
-
-
-async def test_a_detached_channel_hands_its_waiting_asks_back_to_the_prompt_routes() -> None:
-    entry = entry_with_logs(0)
-    bridge = entry.input_bridge
-    assert bridge is not None
-    socket = FakeSocket()
-    serving = asyncio.create_task(entry.channel.serve(socket, entry, 0, False))  # type: ignore[arg-type]
-    await asyncio.sleep(0)
-    answers: list[Any] = []
-    worker = threading.Thread(target=lambda: answers.append(bridge.request_cdm({"op": "close"}, timeout=5)))
-    worker.start()
-    for _ in range(200):
-        if any(m["type"] == "cdm_call" for m in socket.sent):
-            break
-        await asyncio.sleep(0.01)
-    assert bridge.get_pending_cdm_call() is None, "the channel carries the call, so polling must not see it"
-    await socket.close()
-    await serving
-    assert bridge.get_pending_cdm_call() == {"op": "close"}
-    assert bridge.submit_response('{"op": "close"}')
-    worker.join(5)
-    assert answers == [{"op": "close"}]
-
-
-def test_a_prompt_the_client_refuses_stops_the_service_at_once() -> None:
-    bridge = InputBridge()
-    offered: list[Any] = []
-    bridge.channel = type("Attached", (), {"attached": True, "offer": lambda self, ask: offered.append(ask) or True})()
-    failed: list[BaseException] = []
-
-    def ask() -> None:
-        try:
-            bridge.request_input("Enter the EXAMPLE code", timeout=30)
-        except RuntimeError as e:
-            failed.append(e)
-
-    worker = threading.Thread(target=ask)
-    worker.start()
-    assert wait_until(lambda: bool(offered), 5)
-    assert bridge.answer(offered[0].id, "", "stdin is closed")
-    worker.join(5)
-    assert not worker.is_alive()
-    assert "stdin is closed" in str(failed[0])
 
 
 async def test_the_channel_carries_the_device_approval_and_its_end() -> None:

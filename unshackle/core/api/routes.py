@@ -58,6 +58,7 @@ from unshackle.core.api.handlers import (
     remote_logins_handler,
     remote_services_info,
     request_policy,
+    require_admin,
     retry_download_job_handler,
     search_handler,
     server_account_regions,
@@ -69,14 +70,17 @@ from unshackle.core.api.handlers import (
     session_info_handler,
     session_keys_handler,
     session_license_handler,
-    session_logs_handler,
     session_prompt_get_handler,
     session_prompt_post_handler,
+    session_release_handler,
     session_samples_handler,
     session_segment_filter_handler,
     session_segments_handler,
     session_titles_handler,
     session_tracks_handler,
+    set_job_speed_limit_handler,
+    set_speed_limit_handler,
+    speed_limit_handler,
     tunnel_check_handler,
     tunnel_handler,
 )
@@ -89,8 +93,8 @@ from unshackle.core.remote_protocol import (
     HEALTH_ROUTE,
     KEYS_ROUTE,
     LICENSE_ROUTE,
-    LOGS_ROUTE,
     PROMPT_ROUTE,
+    RELEASE_ROUTE,
     SAMPLES_ROUTE,
     SEARCH_ROUTE,
     SEGMENT_FILTER_ROUTE,
@@ -982,388 +986,598 @@ async def download(request: web.Request) -> web.Response:
               - service
               - title_id
             properties:
-              remote:
-                type: string
-                description: >
-                  A remote_services server name from GET /api/config. The service runs through that
-                  server (login, titles, tracks, licences); a download still runs on this server.
-              client_name:
-                type: string
-                description: Names this client on the remote server's dashboard, as serve (client_name)
               service:
                 type: string
-                description: Service tag
+                description: >-
+                  Service tag.
               title_id:
                 type: string
-                description: Title identifier
+                description: >-
+                  Title identifier.
               profile:
                 type: string
-                description: Profile to use for credentials and cookies (default - None)
+                description: >-
+                  Profile for credentials and cookies.
               quality:
                 type: array
                 items:
                   type: integer
+                default: []
                 description: >-
-                  Download resolution(s) (default - best available; lowest with worst). An API key with a
-                  server_cdm_max_height for the service must pass a quality at or under that height.
+                  Resolution(s) to download, such as `[1080]`. An empty list takes the best available, or the lowest
+                  with `worst`. An API key with a `server_cdm_max_height` for the service must send a quality at or
+                  under that height.
               vcodec:
                 oneOf:
                   - type: string
                   - type: array
                     items:
                       type: string
-                description: Video codec(s) to download (e.g., "HEVC" or ["AVC", "HEVC"]) - accepts AVC, H.264, H264, HEVC, H.265, H265, VVC, H.266, H266, VC1, VC-1, VP8, VP9, AV1, LCEVC (default - [])
+                default: []
+                description: >-
+                  Video codec(s) to download, such as `"HEVC"` or `["AVC", "HEVC"]`. Takes AVC, H.264, H264, HEVC,
+                  H.265, H265, VVC, H.266, H266, VC1, VC-1, VP8, VP9, AV1 and LCEVC.
               acodec:
                 oneOf:
                   - type: string
                   - type: array
                     items:
                       type: string
-                description: Audio codec(s) to download (e.g., "AAC" or ["AAC", "EC3"]) - accepts AAC, AC3, DD, EC3, DD+, EAC3, DDP, AC4, AC-4, OPUS, OGG, VORB, VORBIS, DTS, DTSX, DTS-X, DTSHD, DTS-HD, MPEGH, MPEG-H, AV3A, Audio Vivid, ALAC, FLAC, MP3 (default - [])
+                default: []
+                description: >-
+                  Audio codec(s) to download, such as `"AAC"` or `["AAC", "EC3"]`. Takes AAC, AC3, DD, EC3, DD+, EAC3,
+                  DDP, AC4, AC-4, OPUS, OGG, VORB, VORBIS, DTS, DTSX, DTS-X, DTSHD, DTS-HD, MPEGH, MPEG-H, AV3A, Audio
+                  Vivid, ALAC, FLAC and MP3.
               vbitrate:
                 type: integer
-                description: Video bitrate in kbps (default - None)
+                minimum: 1
+                description: >-
+                  Video bitrate in kbps.
               abitrate:
                 type: integer
-                description: Audio bitrate in kbps (default - None)
+                minimum: 1
+                description: >-
+                  Audio bitrate in kbps.
               vbitrate_range:
                 type: string
                 description: >-
-                  Video bitrate range in kbps as "MIN-MAX" (e.g., "6000-7000"). Selects the highest bitrate in the
-                  range. Cannot be used with vbitrate (default - None)
+                  Video bitrate window in kbps as `"MIN-MAX"`, such as `"6000-7000"`. Selects the highest bitrate in
+                  the window. Not valid with `vbitrate`.
               abitrate_range:
                 type: string
                 description: >-
-                  Audio bitrate range in kbps as "MIN-MAX" (e.g., "128-256"). Selects the highest bitrate in the
-                  range. Cannot be used with abitrate (default - None)
+                  Audio bitrate window in kbps as `"MIN-MAX"`, such as `"128-256"`. Selects the highest bitrate in the
+                  window. Not valid with `abitrate`.
               range:
                 type: array
                 items:
                   type: string
+                default: ["SDR"]
                 description: >-
-                  Video colour range (SDR, HDR10, HDR10+, VIVID, HLG, DV, HYBRID) (default - ["SDR"]).
-                  An API key with a server_cdm_max_height for the service cannot set HYBRID.
+                  Dynamic range(s) to download: SDR, HLG, HDR10, HDR10P, VIVID, DV or HYBRID, in any case. `HDR10+`
+                  and `HDR Vivid` are also valid. An API key with a `server_cdm_max_height` for the service cannot
+                  send HYBRID.
               channels:
                 type: number
-                description: Audio channels (e.g., 2.0, 5.1, 7.1) (default - None)
+                description: >-
+                  Audio channels, a positive number such as 2.0, 5.1 or 7.1. 5.1 also matches a 6.0 layout.
               no_atmos:
                 type: boolean
-                description: Exclude Atmos audio tracks (default - false)
+                default: false
+                description: >-
+                  Exclude Atmos audio tracks.
               range_priority:
                 type: array
                 items:
                   type: string
                 description: >-
-                  Ranges AUTO tries in order when range is not sent: DV+HDR10+, DV+HDR10, DV, HDR10+, HDR10, VIVID,
-                  HLG, SDR. The service is asked for each, and the best one the title has wins at each resolution
-                  (default - the server's video.range_priority; [] clears it)
+                  Ranges AUTO tries in order when `range` is not sent: DV+HDR10+, DV+HDR10, DV, HDR10+, HDR10, VIVID,
+                  HLG, SDR. The service is asked for each, and the best one the title has wins at each resolution.
+                  Without a value, the server's `video.range_priority` sets the order; `[]` clears it.
               vcodec_priority:
                 type: array
                 items:
                   type: string
                 description: >-
-                  Video codecs AUTO prefers in order when vcodec is not sent, e.g. ["HEVC", "AVC", "OTHER"]; OTHER
-                  ranks every unlisted codec (default - the server's video.codec_priority; [] clears it)
+                  Video codecs AUTO prefers in order when `vcodec` is not sent, as in `["HEVC", "AVC", "OTHER"]`.
+                  `OTHER` ranks every unlisted codec. Without a value, the server's `video.codec_priority` sets the
+                  order; `[]` clears it.
               acodec_priority:
                 type: array
                 items:
                   type: string
                 description: >-
-                  Audio formats AUTO prefers in order: ATMOS and the acodec names, e.g. ["ATMOS", "EAC3", "AAC"]
-                  (default - the server's audio.codec_priority; [] clears it)
+                  Audio formats AUTO prefers in order: ATMOS and the acodec names, as in `["ATMOS", "EAC3", "AAC"]`.
+                  Without a value, the server's `audio.codec_priority` sets the order; `[]` clears it.
               audio_quality_priority:
                 type: array
                 items:
                   type: string
                 description: >-
-                  Channel layouts AUTO prefers in order, bitrate breaking ties, e.g. ["7.1", "5.1", "2.0", "1.0"]
-                  (default - the server's audio.channel_priority; [] clears it)
+                  Channel layouts AUTO prefers in order, bitrate breaking ties, as in `["7.1", "5.1", "2.0", "1.0"]`.
+                  Without a value, the server's `audio.channel_priority` sets the order; `[]` clears it.
               wanted:
-                type: array
-                items:
-                  type: string
-                description: Wanted episodes (e.g., ["S01E01", "S01E02"]) or music tracks by their number in the track list (e.g., ["1-5"], ["2x3"] for disc 2 track 3) (default - all)
+                oneOf:
+                  - type: string
+                  - type: array
+                    items:
+                      type: string
+                default: []
+                description: >-
+                  Episodes or seasons to download, as a list or as one comma-separated string, such as `["S01E01",
+                  "S01E02"]`. Takes the part form `"S01E01.2"` and the air-date forms `"2026-08-11"` and
+                  `"2026-08-01:2026-08-31"`. For a music release, a selector is a number in the track list, `"1-5"` or
+                  `"1,3,7"`, or `"{disc}x{track}"` such as `"2x3"`. An empty list downloads all titles.
               latest_episode:
                 type: boolean
-                description: Download only the single most recent episode (default - false)
+                default: false
+                description: >-
+                  Download only the most recent episode.
               latest_episodes:
                 type: integer
                 minimum: 1
-                description: Download only the N most recent episodes; overrides latest_episode (default - null)
+                description: >-
+                  Download only the N most recent episodes. It overrides `latest_episode`.
               max_downloads:
                 type: integer
                 minimum: 1
                 description: >-
-                  Stop after N titles have downloaded. A skipped title, or a title already in the completion archive,
-                  does not count (default - null)
+                  Stop the job after N titles have downloaded. A title in `skipped_titles` or `already_present` does
+                  not count.
               lang:
                 type: array
                 items:
                   type: string
-                description: Language for video and audio (use 'orig' for original; a '-' prefix excludes, e.g. ["all", "-es"]) (default - ["orig"])
+                default: ["orig"]
+                description: >-
+                  Languages for video and audio. `orig` is the original language, and a `-` prefix excludes a
+                  language, as in `["all", "-es"]`.
               language:
                 type: string
                 nullable: true
                 description: >-
-                  Language tag the service uses, such as en-GB. Without lang, a_lang or s_lang it also selects the
-                  tracks (default - services.<TAG>.default_language)
+                  Language tag the service uses, such as `en-GB`. Without `lang`, `a_lang` or `s_lang` it also selects
+                  the tracks. Without a value, `services.<TAG>.default_language` sets it.
               country:
                 type: string
                 nullable: true
-                description: Two-letter country code the service uses, such as AU (default - services.<TAG>.default_country)
+                description: >-
+                  Two-letter country code the service uses, such as `AU`. Without a value,
+                  `services.<TAG>.default_country` sets it.
               v_lang:
                 type: array
                 items:
                   type: string
-                description: Language for video tracks only (a '-' prefix excludes) (default - [])
+                default: []
+                description: >-
+                  Languages for video tracks only. A `-` prefix excludes a language.
               a_lang:
                 type: array
                 items:
                   type: string
-                description: Language for audio tracks only (a '-' prefix excludes) (default - [])
+                default: []
+                description: >-
+                  Languages for audio tracks only. A `-` prefix excludes a language.
               s_lang:
                 type: array
                 items:
                   type: string
-                description: Language for subtitle tracks (a '-' prefix excludes, e.g. ["all", "-es"]); a missing one is skipped with a warning (default - ["all"])
+                default: ["all"]
+                description: >-
+                  Languages for subtitle tracks. A `-` prefix excludes a language, as in `["all", "-es"]`. A missing
+                  language gives a warning and the job continues.
               require_audio:
                 type: array
                 items:
                   type: string
-                description: Audio languages that must exist, else the job fails or, with skip_missing, skips the title (default - [])
+                default: []
+                description: >-
+                  Audio languages that must exist. When one is missing, the job fails, also with `best_available`, or
+                  skips the title with `skip_missing`.
               require_video:
                 type: array
                 items:
                   type: string
-                description: Video languages that must exist, else the job fails or, with skip_missing, skips the title (default - [])
+                default: []
+                description: >-
+                  Video languages that must exist. When one is missing, the job fails, also with `best_available`, or
+                  skips the title with `skip_missing`.
               require_subs:
                 type: array
                 items:
                   type: string
-                description: Subtitle languages that must exist, else the job fails or, with skip_missing, skips the title (default - [])
+                default: []
+                description: >-
+                  Subtitle languages that must exist. When one is missing, the job fails, or skips the title with
+                  `skip_missing`. `s_lang` still selects the subtitles to keep.
               skip_missing:
                 type: boolean
-                description: Skip a title that misses a required language or track and continue with the next title; the job fails when it skips every title (default - false)
+                default: false
+                description: >-
+                  Skip a title that misses a required language or track, and continue with the next title. The
+                  `skipped_titles` of the job lists each skip. The job fails when it has one title or skips all
+                  titles.
+              skip_existing:
+                type: boolean
+                default: false
+                description: >-
+                  Skip a variant that the completion archive of this API key records as complete, matched after track
+                  selection by service, title ID, quality, range and codec. It does not read the files on disk or
+                  compare the audio and subtitle choices.
+              force:
+                type: boolean
+                default: false
+                description: >-
+                  Ignore the completion archive for this job. The overwrite behaviour does not change.
               forced_subs:
                 type: boolean
-                description: Include forced subtitle tracks (default - false)
+                default: false
+                description: >-
+                  Include forced subtitle tracks.
               forced_subs_only:
                 type: boolean
-                description: Download forced subtitle tracks and no other subtitle tracks, implies forced_subs (default - false)
+                default: false
+                description: >-
+                  Download forced subtitle tracks and no other subtitle tracks. Implies `forced_subs`. Not valid with
+                  `no_subs`, `video_only`, `audio_only` or `chapters_only`.
               forced_s_lang:
                 type: array
                 items:
                   type: string
-                description: Languages wanted for forced subtitles, implies forced_subs (a '-' prefix excludes) (default - [])
+                default: []
+                description: >-
+                  Languages for forced subtitles. Implies `forced_subs`. A `-` prefix excludes a language.
               sdh_mode:
                 type: string
                 enum: ["off", "instead", "in_addition"]
-                description: SDH and CC subtitles; off drops them and skips Closed Caption extraction, instead keeps them in place of the plain track of their language, in_addition keeps both (default - subtitle.sdh_mode, else in_addition)
+                description: >-
+                  SDH and CC subtitles. `off` drops them and skips Closed Caption extraction, `instead` keeps them in
+                  place of the plain track of their language, and `in_addition` keeps both. Without a value,
+                  `subtitle.sdh_mode` sets it, else `in_addition`.
               exact_lang:
                 type: boolean
-                description: A language tag without a region never falls back to another variant; a tag with a region is always exact (default - false)
+                default: false
+                description: >-
+                  A language tag without a region never falls back to another variant. A tag with a region is always
+                  exact.
               sub_format:
                 type: string
-                description: Output subtitle format such as SRT or VTT, or "original" to keep the source format (default - None)
+                description: >-
+                  Output subtitle format, such as SRT or VTT, or `original` to keep the source format.
               sub_font:
                 type: string
-                description: Font for subtitles converted to ASS, implies sub_format ASS (default - None)
+                description: >-
+                  Font for subtitles converted to ASS. Implies `sub_format` ASS. With another `sub_format`, the
+                  request returns `400`.
               subtitle_track_name_template:
                 type: string
-                description: Template for muxed subtitle track names, such as "{name} [{variant}]"; "" turns off subtitle.track_name_template (default - None)
+                description: >-
+                  Template for muxed subtitle track names, such as `"{name} [{variant}]"`. `""` turns off
+                  `subtitle.track_name_template`.
               subtitle_file_name_template:
                 type: string
-                description: Template for sidecar and no-mux subtitle file names without the extension, such as "{base}.{tag}{flag}"; "" turns off subtitle.file_name_template (default - None)
+                description: >-
+                  Template for sidecar and no-mux subtitle file names without the extension, such as
+                  `"{base}.{tag}{flag}"`. `""` turns off `subtitle.file_name_template`.
               video_only:
                 type: boolean
-                description: Only download video tracks (default - false)
+                default: false
+                description: >-
+                  Download only video tracks. Two or more of `video_only`, `audio_only`, `subs_only` and `chapters_only` combine, as on the CLI.
               audio_only:
                 type: boolean
-                description: Only download audio tracks (default - false)
+                default: false
+                description: >-
+                  Download only audio tracks. Two or more of `video_only`, `audio_only`, `subs_only` and `chapters_only` combine, as on the CLI.
               subs_only:
                 type: boolean
-                description: Only download subtitle tracks (default - false)
+                default: false
+                description: >-
+                  Download only subtitle tracks. Two or more of `video_only`, `audio_only`, `subs_only` and `chapters_only` combine, as on the CLI.
               chapters_only:
                 type: boolean
-                description: Only download chapters (default - false)
+                default: false
+                description: >-
+                  Download only chapters. Two or more of `video_only`, `audio_only`, `subs_only` and `chapters_only` combine, as on the CLI.
               no_subs:
                 type: boolean
-                description: Do not download subtitle tracks (default - false)
+                default: false
+                description: >-
+                  Do not download subtitle tracks.
               skip_subtitle_errors:
                 type: boolean
-                description: Skip a subtitle that fails to download and keep the other tracks (default - false)
+                default: false
+                description: >-
+                  Skip a subtitle that fails to download and keep the other tracks.
               no_audio:
                 type: boolean
-                description: Do not download audio tracks (default - false)
+                default: false
+                description: >-
+                  Do not download audio tracks.
               no_chapters:
                 type: boolean
-                description: Do not download chapters (default - false)
+                default: false
+                description: >-
+                  Do not download chapters.
               no_video:
                 type: boolean
-                description: Do not download video tracks (default - false)
+                default: false
+                description: >-
+                  Do not download video tracks.
               no_attachments:
                 type: boolean
-                description: Do not download or mux attachments such as cover art or subtitle fonts (default - false)
+                default: false
+                description: >-
+                  Do not download or mux attachments, such as cover art or subtitle fonts.
               audio_description:
                 type: boolean
-                description: Download audio description tracks (default - false)
+                default: false
+                description: >-
+                  Download audio description tracks.
               audio_description_only:
                 type: boolean
-                description: Download audio description tracks and no standard audio tracks (default - false)
+                default: false
+                description: >-
+                  Download audio description tracks and no standard audio tracks. Not valid with `no_audio`,
+                  `video_only`, `subs_only` or `chapters_only`.
               slow:
                 oneOf:
                   - type: boolean
                   - type: string
-                description: Add randomized delay between downloads. `true` for default 60-120s, or `"MIN-MAX"` string (e.g., `"20-40"`). Min must be >= 20 (default - null)
+                  - type: array
+                    items:
+                      type: integer
+                description: >-
+                  Add a random delay between title downloads. `true` is 60-120 seconds. `"MIN-MAX"` or `[MIN, MAX]`
+                  sets the window in seconds, such as `"20-40"`. MIN must be 5 or more and not more than MAX.
               split_audio:
                 type: boolean
-                description: Make separate output files per audio codec instead of merging all audio (default - null)
-              skip_existing:
-                type: boolean
-                description: Skip resolved variants in the caller completion archive without checking files on disk (default - false)
-              force:
-                type: boolean
-                description: Bypass the completion archive check without changing overwrite behaviour (default - false)
+                description: >-
+                  Make one output file for each audio codec, instead of one file with all audio.
               skip_dl:
                 type: boolean
-                description: Skip downloading, only retrieve decryption keys (default - false)
+                default: false
+                description: >-
+                  Skip the download and get only the content keys.
+              license_first:
+                type: boolean
+                default: false
+                description: >-
+                  Get the content keys of every track of a title before any track of the title downloads. A licence
+                  failure stops the run before that title downloads data. No effect with `skip_dl`. A service with
+                  `LICENSE_FIRST` always does this.
               all_drm:
                 type: boolean
-                description: License each track with both Widevine and PlayReady. A DRM system sends a challenge only for a KID that no vault has, unless `cdm_only` is true. Needs a CDM for each DRM system and cannot be used with `cdm` (default - false)
+                default: false
+                description: >-
+                  License each track with both Widevine and PlayReady. Needs a CDM for each DRM system. A DRM system
+                  sends a challenge only for a KID that no key vault has, unless `cdm_only` is true. Not valid with
+                  `cdm`, which selects one device.
               export:
                 type: boolean
-                description: Export manifest, DRM init data, keys, and track info to a JSON file in the exports directory (default - false)
+                default: false
+                description: >-
+                  Export the manifest, DRM init data, keys and track information to a JSON file in the exports
+                  directory.
               cdm_only:
                 type: boolean
-                description: Only use CDM for content key retrieval (true) or only vaults (false). With `remote`, true licenses every track with the CDM of this server and uses no CDM or vault of the remote server (default - None)
-              cdm:
-                type: string
-                description: CDM device name on the server to license with, overriding the cdm config mapping. Requires serve.cdm_overrides to allow it (default - None)
+                description: >-
+                  Get content keys only from the CDM (`true`) or only from key vaults (`false`). With `remote`, `true`
+                  licenses each track with the CDM of this server and uses no CDM or key vault of the remote server.
               proxy:
                 type: string
-                description: Full proxy URI on a public host, a Control D resolver as controld://<resolver>@dns.controld.com, or a country code when the API key has server_proxy (default - None)
+                description: >-
+                  Proxy for all requests. Without `server_proxy` on the API key, it must be a full proxy URI on a
+                  public host. With `server_proxy`, it can also be a country code, which the proxy providers of the
+                  server resolve. A Control D resolver, `controld://<resolver>@dns.controld.com`, is a full proxy URI:
+                  the server runs a forwarder for it.
               no_proxy:
                 type: boolean
-                description: Force disable all proxy use (default - false)
+                default: false
+                description: >-
+                  Use no proxy.
               no_proxy_download:
                 type: boolean
-                description: Bypass proxy for all downloads. Manifest, license, and auth still use proxy (default - false)
+                default: false
+                description: >-
+                  Use no proxy for the downloads. Manifest, licence and authentication requests still use `proxy`.
               proxy_download:
                 type: string
-                description: Proxy for the downloads only, in the same form as proxy. Manifest, license, and auth use proxy (default - None)
-              tag:
-                type: string
-                description: Set the group tag (default - None)
-              tmdb_id:
-                type: integer
-                description: Use this TMDB ID for tagging instead of a title search. Set enrich to also take its title, year and original language. Mutually exclusive with imdb_id and tvdb_id. Needs tmdb_api_key (default - None)
-              anilist_id:
-                oneOf:
-                  - type: integer
-                  - type: string
-                description: AniList ID for tagging instead of a title search, or a MyAnimeList ID as the string mal:21. Combines with one of tmdb_id, imdb_id and tvdb_id, which wins over the IDs mapped from AniList (default - None)
-              enrich:
-                type: boolean
-                description: Overwrite show title, year and original language with the external source's. Requires one of tmdb_id, imdb_id, tvdb_id or anilist_id (default - false)
-              daily:
-                type: boolean
-                description: Treat the title as daily content and fill missing air dates from TVDB. Needs enrich (default - false)
+                description: >-
+                  Proxy for the downloads only, in the same form as `proxy`. Manifest, licence and authentication
+                  requests use `proxy`.
               no_folder:
                 type: boolean
-                description: Disable folder creation for TV shows (default - false)
+                default: false
+                description: >-
+                  Write the files directly in the output directory, with no folder for the title, for every kind of
+                  title.
               no_source:
                 type: boolean
-                description: Disable source tag from output file name (default - false)
+                default: false
+                description: >-
+                  Leave the source tag out of the output file name.
               no_mux:
                 type: boolean
-                description: Do not mux tracks into a container file (default - false)
+                default: false
+                description: >-
+                  Do not mux the tracks into a container file.
               mux_video:
                 type: boolean
-                description: Mux video tracks, or save them as separate files beside the muxed file (default - muxing.mux_video, else true)
+                description: >-
+                  Mux video tracks, or save them as separate files beside the muxed file. Without a value,
+                  `muxing.mux_video` sets it, else true.
               mux_audio:
                 type: boolean
-                description: Mux audio tracks, or save them as separate files beside the muxed file (default - muxing.mux_audio, else true)
+                description: >-
+                  Mux audio tracks, or save them as separate files beside the muxed file. Without a value,
+                  `muxing.mux_audio` sets it, else true.
               mux_subtitles:
                 type: boolean
-                description: Mux subtitle tracks, or save them as sidecar files (default - muxing.mux_subtitles, else true)
+                description: >-
+                  Mux subtitle tracks, or save them as sidecar files. Without a value, `muxing.mux_subtitles` sets
+                  it, else true.
               existing_file_policy:
                 type: string
                 nullable: true
                 enum: [replace, skip, keep_both, null]
                 description: >-
-                  When an output file already exists, replace it, skip the new one, or keep both with a numbered name
-                  (default - config existing_file_policy, replace)
-              include_sample:
-                type: boolean
-                description: Also cut a 60 second sample from each muxed file into a Sample folder next to it (default - false)
+                  When an output file already exists, replace it, skip the new one, or keep both with a numbered
+                  name. Without a value, the `existing_file_policy` config option sets it, else `replace`.
               sample:
                 oneOf:
                   - type: boolean
                   - type: string
-                description: Download a short sample and write it to a Sample folder. `true` for 60 seconds from 2 minutes in, or a `"START-END"` string in seconds (e.g., `"0-60"`) (default - null)
+                description: >-
+                  Download a short sample and write it, with a `SAMPLE` tag in the file name, to a `Sample` folder in
+                  the output folder. `true` is 60 seconds from 2 minutes in. `"START-END"` is a window in seconds,
+                  such as `"0-60"`.
+              include_sample:
+                type: boolean
+                default: false
+                description: >-
+                  Download the full title, then also cut a 60 second sample from each muxed file into a `Sample`
+                  folder next to it.
               workers:
                 type: integer
-                description: Max workers/threads per track download (default - None)
+                minimum: 1
+                description: >-
+                  Maximum threads for each track download.
               adaptive_workers:
                 type: boolean
-                description: Scale per-track segment workers to measured CDN throughput, up to the workers cap (default - false)
+                default: false
+                description: >-
+                  Scale the segment workers of each track to the measured CDN throughput, up to the `workers` limit.
               download_processes:
                 type: integer
-                description: Split a track's segments across this many processes. Only engages for large batches (default - 1)
+                minimum: 1
+                default: 1
+                description: >-
+                  Split the segments of a track across this number of processes. Only a large batch uses them.
               continue_downloads:
                 type: boolean
-                description: Keep completed segment files across runs and resume a previously failed download (default - false)
+                default: false
+                description: >-
+                  Keep the completed segment files across runs and continue a download that failed before.
               downloads:
                 type: integer
-                description: Amount of tracks to download concurrently (default - 1)
-              best_available:
-                type: boolean
+                minimum: 1
+                default: 1
                 description: >-
-                  Continue with best available if requested quality unavailable (default - false).
-                  An API key with a server_cdm_max_height for the service cannot set it.
-              generate_dv:
-                type: boolean
-                description: >-
-                  With HYBRID in range, make Dolby Vision from the HDR10+ metadata or the decoded video
-                  when a title has no Dolby Vision track (default - false). With HDR10 or HDR10P in range
-                  and no HYBRID, make it for that base and ignore a Dolby Vision track. With none of the
-                  three in range, the field has no effect.
+                  Number of tracks to download at the same time.
               worst:
                 type: boolean
+                default: false
                 description: >-
-                  Select the lowest bitrate track within the specified quality, or at the lowest resolution if no
-                  quality is set (default - false)
+                  Select the lowest-bitrate video at each resolution in `quality`, or at the lowest resolution when
+                  `quality` is empty.
+              best_available:
+                type: boolean
+                default: false
+                description: >-
+                  Continue with the best available quality when the requested quality is not available. With
+                  `all_drm`, a DRM system that does not license is a warning. An API key with a
+                  `server_cdm_max_height` for the service cannot set it.
+              generate_dv:
+                type: boolean
+                default: false
+                description: >-
+                  With HYBRID in `range`, make Dolby Vision from the HDR10+ metadata or the decoded video when a title
+                  has no Dolby Vision track. With HDR10 or HDR10P in `range` and no HYBRID, make it for that base and
+                  ignore a Dolby Vision track. With none of the three in `range`, the field has no effect.
               repack:
                 type: boolean
-                description: Add REPACK tag to the output filename (default - false)
+                default: false
+                description: >-
+                  Add a REPACK tag to the output file name.
+              tag:
+                type: string
+                description: >-
+                  Release group tag.
+              tmdb_id:
+                type: integer
+                minimum: 1
+                description: >-
+                  Use this TMDB ID for tagging instead of a title search. Set `enrich` to also take its title, year
+                  and original language. Not valid with `imdb_id` or `tvdb_id`. Needs `tmdb_api_key` on the server.
               imdb_id:
                 type: string
-                description: Use this IMDB ID (e.g. tt1375666) for tagging instead of a title search. Set enrich to also take its title, year and original language. Mutually exclusive with tmdb_id and tvdb_id (default - None)
+                description: >-
+                  Use this IMDB ID for tagging instead of a title search. It must look like `tt1375666`. Set `enrich` to also
+                  take its title, year and original language. Not valid with `tmdb_id` or `tvdb_id`.
               tvdb_id:
                 type: integer
-                description: Use this TVDB ID for tagging and episode ordering instead of a series lookup. Set enrich to also take its title, year and original language. Mutually exclusive with tmdb_id and imdb_id. Needs tvdb_api_key (default - None)
+                minimum: 1
+                description: >-
+                  Use this TVDB ID for tagging and episode order instead of a series lookup. Set `enrich` to also take
+                  its title, year and original language. Not valid with `tmdb_id` or `imdb_id`. Needs `tvdb_api_key`
+                  on the server.
               tvdb_order:
                 type: string
                 enum: [official, dvd, absolute, alternate, regional]
-                description: Renumber episodes to a TVDB season order (default - the tvdb_order config option)
+                description: >-
+                  Renumber the episodes to a TVDB season order. Without a value, the `tvdb_order` config option sets
+                  the order.
               continuous_episodes:
                 type: boolean
-                description: Number each season on from the season before it, e.g. S02E05 after a four-episode season one (default - false)
+                default: false
+                description: >-
+                  Number each season on from the season before it, so season two starts at episode 5 after four
+                  episodes. Season 0 and episode 0 keep their numbers. `wanted` selects by the new numbers, but the
+                  list endpoints show the numbers of the service.
+              anilist_id:
+                oneOf:
+                  - type: integer
+                  - type: string
+                description: >-
+                  Use this AniList ID, a positive integer, for tagging instead of a title search, or a MyAnimeList ID as a string such as `mal:21`. Combines with one of `tmdb_id`, `imdb_id` and `tvdb_id`, which wins over the IDs that
+                  AniList maps. Needs no API key.
+              enrich:
+                type: boolean
+                default: false
+                description: >-
+                  Overwrite the show title, year and original language with those of the external source. Needs one of
+                  `tmdb_id`, `imdb_id`, `tvdb_id` or `anilist_id`.
+              daily:
+                type: boolean
+                default: false
+                description: >-
+                  Treat the title as daily content and fill missing episode air dates from TVDB. The fill needs
+                  `enrich` and a TVDB ID. An air date that the service sets stays.
               output_dir:
                 type: string
-                description: >
-                  Output directory for this download, relative to the server's downloads
-                  directory. A path resolving outside it is rejected (default - None).
+                description: >-
+                  Output directory for this download, relative to the downloads directory of the server. The server refuses a path that resolves outside it with `400`.
               output_template:
                 type: string
                 nullable: true
-                description: Filename template for this job. Omitting it uses the configured template for each title kind.
+                description: >-
+                  Filename template for this job. Without a value, the configured template for each title kind
+                  applies.
               no_cache:
                 type: boolean
-                description: Bypass title cache for this download (default - false)
+                default: false
+                description: >-
+                  Bypass the title cache for this download.
               reset_cache:
                 type: boolean
-                description: Clear title cache before fetching (default - false)
+                default: false
+                description: >-
+                  Clear the title cache before the title lookup.
+              remote:
+                type: string
+                description: >-
+                  A `remote_services` server name from `GET /api/config`. The service runs through that server (login,
+                  titles, tracks, licences); the download still runs on this server.
+              client_name:
+                type: string
+                description: >-
+                  Names this client on the dashboard of the remote server, as `serve (<client_name>)`.
+              cdm:
+                type: string
+                description: >-
+                  CDM device name on the server to license with, in place of the `cdm` config mapping. Needs
+                  `serve.cdm_overrides` to allow it.
     responses:
       '202':
         description: Download job created
@@ -1726,6 +1940,145 @@ async def download_job_input(request: web.Request) -> web.Response:
     job_id = request.match_info["job_id"]
     data = await json_body(request)
     return await download_job_input_handler(data, job_id, request)
+
+
+@api_handler
+async def download_job_speed_limit(request: web.Request) -> web.Response:
+    """
+    Set a download job's speed limit.
+    ---
+    summary: Set a download job's speed limit
+    description: >
+      Give a queued or running job its own speed limit, which a later change of the global speed limit leaves be.
+      A running job takes it at once, mid-download, except segments a multiprocess batch already handed to its
+      child processes. The job shows it in `speed_limit`. Needs the admin key.
+    parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - speed_limit
+            properties:
+              speed_limit:
+                oneOf:
+                  - type: number
+                    minimum: 0
+                  - type: string
+                    example: 5M
+                nullable: true
+                description: Bytes/sec, or a size such as 500k, 5M or 1.5G (bytes, not bits); 0 or null for no cap
+    responses:
+      '200':
+        description: Limit applied
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                job_id:
+                  type: string
+                speed_limit:
+                  type: number
+                  nullable: true
+      '400':
+        description: Invalid request body or speed limit
+      '403':
+        description: The API key is not an admin key
+      '404':
+        description: Job not found
+      '409':
+        description: Job is completed, failed or cancelled
+    """
+    require_admin(request)
+    data = await json_body(request)
+    return await set_job_speed_limit_handler(data, request.match_info["job_id"], request)
+
+
+@api_handler
+async def speed_limit(request: web.Request) -> web.Response:
+    """
+    Get the global speed limit.
+    ---
+    summary: Get the global speed limit
+    description: The server-wide speed limit and the equal share of it that each download job slot gets.
+    responses:
+      '200':
+        description: Speed limits
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                global_speed_limit:
+                  type: number
+                  nullable: true
+                  description: serve.global_speed_limit in bytes/sec, null for no cap
+                job_speed_limit:
+                  type: number
+                  nullable: true
+                  description: The share of it each job slot gets, in bytes/sec
+    """
+    return await speed_limit_handler(request)
+
+
+@api_handler
+async def update_speed_limit(request: web.Request) -> web.Response:
+    """
+    Set the global speed limit.
+    ---
+    summary: Set the global speed limit
+    description: >
+      Change serve.global_speed_limit until the next config reload. Each running job without its own limit takes
+      its new share at once, mid-download. Needs the admin key.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - speed_limit
+            properties:
+              speed_limit:
+                oneOf:
+                  - type: number
+                    minimum: 0
+                  - type: string
+                    example: 5M
+                nullable: true
+                description: Bytes/sec, or a size such as 500k, 5M or 1.5G (bytes, not bits); 0 or null for no cap
+    responses:
+      '200':
+        description: Speed limits after the change
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                global_speed_limit:
+                  type: number
+                  nullable: true
+                  description: serve.global_speed_limit in bytes/sec, null for no cap
+                job_speed_limit:
+                  type: number
+                  nullable: true
+                  description: The share of it each job slot gets, in bytes/sec
+      '400':
+        description: Invalid request body or speed limit
+      '403':
+        description: The API key is not an admin key
+    """
+    require_admin(request)
+    data = await json_body(request)
+    return await set_speed_limit_handler(data, request)
 
 
 @api_handler
@@ -2096,8 +2449,9 @@ async def session_create(request: web.Request) -> web.Response:
                   this request answers. The canonical text of a version 4 UUID; the server answers any other value with
                   INVALID_INPUT. A create of the same API key and IP with the same ID replaces the remote session of
                   that ID. The server answers the ID of another API key or IP with FORBIDDEN. Without it the server
-                  makes the ID. A remote session with this ID ends when its client sends no request and opens no
-                  channel within 150 seconds.
+                  makes the ID, for a sign-in client of the prompt routes; such a session gets CLIENT_OUTDATED (426)
+                  from every route that needs the channel, and only the session TTL ends it. A remote session with a
+                  named ID ends when its client sends no request and opens no channel within 150 seconds.
               credentials:
                 type: object
                 additionalProperties: true
@@ -2179,11 +2533,6 @@ async def session_create(request: web.Request) -> web.Response:
                 description: |
                   Security level of the client's local CDM, in the device's own numbers
                   (Widevine 1 to 3, PlayReady 150 to 3000)
-              cdm_relay:
-                type: boolean
-                description: |
-                  True when the client answers CDM calls, so the service sees a stand-in for its
-                  device instead of the server's. A plugin `cdm_type` gets no relay
               cdm_system_id:
                 type: integer
                 description: System ID of the client's Widevine device
@@ -2195,8 +2544,10 @@ async def session_create(request: web.Request) -> web.Response:
                 type: object
                 additionalProperties: true
                 description: |
-                  The client's own identity config for the service. The server takes only the keys
-                  the service lists in `client_config`, and only when the client's device licenses.
+                  The client's own config for the service. The server takes the keys the service lists
+                  in `client_config` only when the client's device licenses. It merges `preferences`, an
+                  object of strings, numbers and booleans, over its own `preferences` block in every
+                  remote session.
               plugins:
                 type: object
                 description: |
@@ -2273,6 +2624,8 @@ async def session_create(request: web.Request) -> web.Response:
         description: SESSION_NOT_FOUND when a DELETE or a newer create ended the `session_id` first
       '401':
         description: Authentication failed
+      '426':
+        description: CLIENT_OUTDATED when the body has `cdm_relay`
     """
     data = await json_body(request, MAX_LOGIN_BODY_BYTES)
     return await session_create_handler(data, request)
@@ -2359,6 +2712,8 @@ async def session_titles(request: web.Request) -> web.Response:
         description: INVALID_INPUT for a sign-in-only (auth_only) session
       '404':
         description: Remote session not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     return await session_titles_handler(session_id, request)
@@ -2405,6 +2760,8 @@ async def session_tracks(request: web.Request) -> web.Response:
         description: >-
           DRM_ERROR when a track of the title needs a DRM plugin that the client did not list in
           `plugins` when it created the remote session, or the client sent no `plugins` list.
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2448,6 +2805,8 @@ async def session_segments(request: web.Request) -> web.Response:
           arrives as the error body with status 200.
       '404':
         description: Remote session or track not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2488,6 +2847,8 @@ async def session_segment_filter(request: web.Request) -> web.Response:
           Absolute URIs of the unwanted segments, or null when the track has no segment filter
       '404':
         description: Remote session or track not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2531,6 +2892,8 @@ async def session_samples(request: web.Request) -> web.Response:
         description: The API key has no server_cdm grant for the service
       '404':
         description: Remote session or track not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     frame = await request.clone(client_max_size=2 * cbcs.SAMPLE_BATCH_BYTES).read()
     return await session_samples_handler(
@@ -2601,6 +2964,8 @@ async def session_license(request: web.Request) -> web.Response:
           arrives as the error body with status 200.
       '404':
         description: Remote session or track not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2647,10 +3012,60 @@ async def session_bad_key(request: web.Request) -> web.Response:
         description: The remote session was not served that pair
       '404':
         description: Remote session not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
     return await session_bad_key_handler(data, session_id, request)
+
+
+@api_handler
+async def session_release(request: web.Request) -> web.Response:
+    """
+    Release the playback of a title the client ended.
+    ---
+    summary: Release the playback of a title
+    description: >-
+      The client sends it once per title it started, when the download of that title ends. The
+      service of the remote session then releases what it holds for that playback, such as a stream lease
+      or a heartbeat, before the client starts the next title.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - title_id
+              - outcome
+            properties:
+              title_id:
+                type: string
+                description: A title ID of the remote session
+              outcome:
+                type: string
+                enum: [completed, cancelled, failed]
+                description: How the download of the title ended
+    responses:
+      '200':
+        description: "released false when the service raised; the server logs the error"
+      '400':
+        description: An unknown outcome, or a title the remote session does not have
+      '404':
+        description: Remote session not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
+    """
+    session_id = request.match_info["session_id"]
+    data = await json_body(request)
+    return await session_release_handler(data, session_id, request)
 
 
 @api_handler
@@ -2661,9 +3076,10 @@ async def session_keys(request: web.Request) -> web.Response:
     summary: Store proven content keys
     description: >-
       The client decrypted a track and the output decoded. It sends the content keys that the server
-      did not serve to this remote session. The server stores a content key only for a KID that a
-      track of the remote session names and that no server vault holds a content key for, and never
-      a pair flagged bad. The reply is always empty.
+      did not serve to this remote session, and the served licence keys of a track whose licence keys
+      only a decode check proves, which the server does not cache. The server stores a content key
+      only for a KID that a track of the remote session names and that no server vault holds a content
+      key for, and never a pair flagged bad. The reply is always empty.
     parameters:
       - name: session_id
         in: path
@@ -2693,6 +3109,8 @@ async def session_keys(request: web.Request) -> web.Response:
         description: An empty object, whatever the server stored
       '404':
         description: Remote session not found
+      '426':
+        description: CLIENT_OUTDATED when the client has not attached the remote session channel
     """
     session_id = request.match_info["session_id"]
     data = await json_body(request)
@@ -2757,10 +3175,14 @@ async def session_channel(request: web.Request) -> web.StreamResponse:
       A WebSocket that a --remote client holds open for its remote session. The server sends each message it
       starts as a JSON text frame with a type field - prompt and cdm_call (each with an id), log, status, and drain
       (with draining true or false).
-      The client answers a prompt or a CDM call with {"type": "answer", "id": <id>, "response": <text>}.
+      The call of a cdm_call has an op - challenge (with drm, init_data, license_type, privacy_mode and
+      service_certificate), keys (with the CDM session and license) or close (with the CDM session).
+      The client answers a prompt or a CDM call with {"type": "answer", "id": <id>, "response": <text>}; a CDM
+      call's response is a JSON object as text, or {"error": ...} for an op the client does not know.
       On attach the server first sends the log records after since, the drain state, the waiting prompts and
       CDM calls, then the login state. The remote session does not expire while the channel is open. When the
-      server removes the remote session, it closes the channel with code 4404.
+      server removes the remote session, it closes the channel with code 4404. A client more than 1000 log records
+      behind gets a close with code 1000, and reconnects with since for the records the log buffer still holds.
     parameters:
       - name: session_id
         in: path
@@ -2855,6 +3277,9 @@ async def session_prompt_get(request: web.Request) -> web.Response:
                     (with `drm`, `init_data`, `license_type`, `privacy_mode` and `service_certificate`),
                     `keys` (with `session` and `license`) or `close` (with `session`). The client answers
                     with a JSON object in the POST `response`, or `{"error": ...}` for an op it does not know.
+                ask_id:
+                  type: string
+                  description: The id of the CDM call, or else of the prompt, that the client sends back with its answer
                 error:
                   type: string
                   description: Error message (only for the failed status)
@@ -2863,61 +3288,6 @@ async def session_prompt_get(request: web.Request) -> web.Response:
     """
     session_id = request.match_info["session_id"]
     return await session_prompt_get_handler(session_id, request)
-
-
-@api_handler
-@categorized
-async def session_logs(request: web.Request) -> web.Response:
-    """
-    Drain the remote session's service log records.
-    ---
-    summary: Get session logs
-    description: The service's server-side log output for this remote session, newer than the given sequence number
-    parameters:
-      - name: session_id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: since
-        in: query
-        required: false
-        schema:
-          type: integer
-          default: 0
-        description: Return only records with a sequence number greater than this
-    responses:
-      '200':
-        description: Log records, oldest first
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                logs:
-                  type: array
-                  items:
-                    type: object
-                    properties:
-                      seq:
-                        type: integer
-                      level:
-                        type: string
-                      message:
-                        type: string
-                      ts:
-                        type: number
-                last_seq:
-                  type: integer
-      '404':
-        description: Remote session not found
-    """
-    session_id = request.match_info["session_id"]
-    try:
-        since = int(request.query.get("since", 0))
-    except ValueError:
-        since = 0
-    return await session_logs_handler(session_id, since, request)
 
 
 @api_handler
@@ -2946,6 +3316,9 @@ async def session_prompt_submit(request: web.Request) -> web.Response:
               response:
                 type: string
                 description: User's response to the prompt
+              ask_id:
+                type: string
+                description: The ask_id of the poll reply this answers; without it the oldest served ask gets the answer
     responses:
       '200':
         description: Response accepted
@@ -3071,7 +3444,7 @@ async def dashboard_sessions(request: web.Request) -> web.Response:
                     type: integer
                   auth_status:
                     type: string
-                    enum: [authenticated, authenticating, pending_input, failed]
+                    enum: [authenticated, authenticating, failed]
                   auth_error:
                     type: string
                     nullable: true
@@ -3293,7 +3666,7 @@ async def dashboard_session_logs(request: web.Request) -> web.Response:
       server's log level. This is where the real reason for a failed authentication sits, in
       full, while the remote session summary carries only a truncated `auth_error`.
       Reading this does not refresh the remote session's idle timer and does not take records
-      from the client draining the same buffer through `/api/session/{session_id}/logs`.
+      from the client's session channel.
       Poll when the remote session summary's `log_seq` changes.
     tags: [Dashboard]
     parameters:
@@ -3719,6 +4092,9 @@ ROUTES: list[tuple[str, str, Handler, bool]] = [
     ("POST", "/api/download/jobs/{job_id}/retry", retry_download_job, False),
     ("POST", "/api/download/jobs/{job_id}/priority", prioritize_download_job, False),
     ("POST", "/api/download/jobs/{job_id}/input", download_job_input, False),
+    ("POST", "/api/download/jobs/{job_id}/speed-limit", download_job_speed_limit, False),
+    ("GET", "/api/speed-limit", speed_limit, False),
+    ("POST", "/api/speed-limit", update_speed_limit, False),
     ("GET", "/api/profiles", profiles, False),
     ("GET", "/api/config", server_config, False),
     ("GET", "/api/history", download_history, False),
@@ -3744,10 +4120,10 @@ ROUTES: list[tuple[str, str, Handler, bool]] = [
     ("POST", LICENSE_ROUTE, session_license, True),
     ("POST", KEYS_ROUTE, session_keys, True),
     ("POST", BAD_KEY_ROUTE, session_bad_key, True),
-    ("GET", LOGS_ROUTE, session_logs, True),
+    ("POST", RELEASE_ROUTE, session_release, True),
+    ("GET", CHANNEL_ROUTE, session_channel, True),
     ("GET", PROMPT_ROUTE, session_prompt_get, True),
     ("POST", PROMPT_ROUTE, session_prompt_submit, True),
-    ("GET", CHANNEL_ROUTE, session_channel, True),
     ("GET", SESSION_ROUTE, session_info, True),
     ("DELETE", SESSION_ROUTE, session_delete, True),
 ]

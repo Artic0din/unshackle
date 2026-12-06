@@ -4,7 +4,14 @@ import requests
 from langcodes import Language
 
 from unshackle.core.config import config
-from unshackle.core.providers._base import ExternalIds, MetadataProvider, MetadataResult, fuzzy_match, title_ratio
+from unshackle.core.providers._base import (
+    ExternalIds,
+    MetadataProvider,
+    MetadataResult,
+    result_matches,
+    strip_year,
+    title_ratio,
+)
 
 KIND_TO_TYPE: dict[str, str] = {
     "movie": "movie",
@@ -61,7 +68,8 @@ class OMDBProvider(MetadataProvider):
     def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
         self.log.debug("Searching OMDb for %r (%s, %s)", title, kind, year)
 
-        params: dict[str, str] = {"s": title}
+        search_title = strip_year(title, year) if year else title
+        params: dict[str, str] = {"s": search_title}
         type_filter = KIND_TO_TYPE.get(kind)
         if type_filter:
             params["type"] = type_filter
@@ -84,10 +92,13 @@ class OMDBProvider(MetadataProvider):
             name = candidate.get("Title") or ""
             if not name:
                 continue
-            ratio = title_ratio(title, name)
+            ratio = title_ratio(search_title, name)
             if ratio > best_ratio:
                 candidate_year = parse_year(candidate.get("Year"))
                 if year and candidate_year and abs(year - candidate_year) > 1:
+                    continue
+                # a closer name can still fail the title check, so rank only results that pass it
+                if not result_matches(MetadataResult(title=name, year=candidate_year), title, year):
                     continue
                 best_ratio = ratio
                 best_match = candidate
@@ -97,9 +108,7 @@ class OMDBProvider(MetadataProvider):
             return None
 
         result_title = best_match.get("Title")
-        if not result_title or not fuzzy_match(result_title, title):
-            self.log.debug("OMDb title mismatch: searched %r, got %r", title, result_title)
-            return None
+        result_year = parse_year(best_match.get("Year"))
 
         imdb_id = best_match.get("imdbID")
         self.log.debug("OMDb -> %s (ID %s)", result_title, imdb_id)
@@ -109,7 +118,7 @@ class OMDBProvider(MetadataProvider):
 
         return MetadataResult(
             title=result_title,
-            year=parse_year(best_match.get("Year")),
+            year=result_year,
             kind=kind,
             external_ids=ExternalIds(imdb_id=imdb_id),
             original_language=primary_language(detail or best_match),

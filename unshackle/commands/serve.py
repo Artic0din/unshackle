@@ -44,7 +44,7 @@ from unshackle.core.api.stats import (
 from unshackle.core.config import Config, config
 from unshackle.core.console import console
 from unshackle.core.constants import HTTP_LOGGERS, context_settings
-from unshackle.core.downloaders import format_speed, parse_speed_limit, set_speed_limit
+from unshackle.core.downloaders import format_speed, parse_speed_limit
 from unshackle.core.remote_protocol import HEALTH_ROUTE
 
 
@@ -302,7 +302,6 @@ def reload_config(app: web.Application, *, no_key: bool, serve_widevine: bool, s
     if playready_app := app.get("playready_app"):
         playready_app["config"]["users"] = playready_config["users"]
         playready_app["config"]["devices"] = _device_map(playready_config["devices"])
-    set_speed_limit(parse_speed_limit(serve.get("global_speed_limit")), lock=True)
     log.info(
         "Config reloaded: "
         f"keys added {sorted(key_id(k) for k in new_users - old_users)}, "
@@ -365,7 +364,7 @@ def _install_config_reload(app: web.Application, *, no_key: bool, serve_widevine
     "--remote-only",
     is_flag=True,
     default=False,
-    help="Only expose remote service session endpoints (health, services, search, session).",
+    help="Only expose the remote session routes (health, services, search, session, tunnel).",
 )
 @click.option(
     "-q",
@@ -492,14 +491,13 @@ def serve(
         stats.mode = "remote_only" if remote_only else "api_only" if api_only else "cdm_only" if cdm_only else "full"
         dashboard = bool(dashboard_key())
         if dashboard:
-            log.info(f"Developer dashboard endpoints available at http://{host}:{port}/api/dashboard/")
+            log.info(f"Server dashboard endpoints available at http://{host}:{port}/api/dashboard/")
         elif quiet:
-            log.info("Developer dashboard disabled: set serve.dashboard.key in unshackle.yaml to enable it")
+            log.info("Server dashboard disabled: set serve.dashboard.key in unshackle.yaml to enable it")
 
         if not cdm_only:
             global_speed_limit = parse_speed_limit(config.serve.get("global_speed_limit"))
             if global_speed_limit:
-                set_speed_limit(global_speed_limit, lock=True)
                 log.info(f"Global speed limit: {format_speed(global_speed_limit)} (split evenly across job slots)")
 
             global_services = config.serve.get("services")

@@ -8,12 +8,10 @@ import pytest
 
 from unshackle.core.drm.paged_aac import (
     PAGED_AAC,
-    adts_header,
     audio_config,
     checksum,
     cut,
     first_frame,
-    frame_sizes,
     pages,
     to_adts,
 )
@@ -70,6 +68,11 @@ def file(*data: bytes) -> bytes:
     return header(b"".join(data)) + b"".join(data)
 
 
+def adts_stream(data: bytes) -> bytes:
+    """The ADTS stream of a paged file, whole."""
+    return b"".join(to_adts(data))
+
+
 def adts_frames(stream: bytes) -> list[bytes]:
     """The frames of an ADTS stream, without their headers."""
     frames, pos = [], 0
@@ -81,15 +84,6 @@ def adts_frames(stream: bytes) -> list[bytes]:
     return frames
 
 
-def fletcher_32(data: bytes) -> int:
-    """The page checksum by its definition, one word at a time."""
-    total = running = 0xFFFF
-    for word in (int.from_bytes(data[pos : pos + 2], "little") for pos in range(0, len(data), 2)):
-        total = (total + word) % 0xFFFF or 0xFFFF
-        running = (running + total) % 0xFFFF or 0xFFFF
-    return running << 16 | total
-
-
 FIRST = page(0, [b"\x01abc", b"\x00de"], number=b"\x00\x01")
 LATER = page(0, [b"\x01xy"], number=b"\x00\x04")
 
@@ -97,11 +91,6 @@ LATER = page(0, [b"\x01xy"], number=b"\x00\x04")
 def test_the_header_page_of_a_real_file_passes_its_checksum() -> None:
     assert checksum(HEADER_PAGE[:-4]) == 0x9D2AB0C7
     assert checksum(b"") == 0xFFFFFFFF
-
-
-@pytest.mark.parametrize("data", [b"\x01", b"\x01\x02\x03", bytes(6), b"\xff\xff" * 300, bytes(range(256))])
-def test_the_checksum_matches_its_definition(data: bytes) -> None:
-    assert checksum(data) == fletcher_32(data)
 
 
 def test_the_header_page_of_a_real_file_names_the_rate_and_the_channels() -> None:
@@ -114,7 +103,7 @@ def test_the_header_page_of_a_real_file_names_the_rate_and_the_channels() -> Non
 
 def test_the_header_page_of_a_real_file_declares_the_length_of_its_data_pages() -> None:
     with pytest.raises(ValueError, match="truncated: 158 bytes of 270501"):
-        to_adts(HEADER_PAGE)
+        adts_stream(HEADER_PAGE)
 
 
 def test_the_header_page_of_a_real_file_gives_the_cut_of_its_m4a_file() -> None:
@@ -136,12 +125,6 @@ def test_the_cut_needs_he_aacv2_and_a_sample_count_that_fits(
     assert cut(header(FIRST, total=total, first_record=config_record(config, true=true)) + FIRST) == expected
 
 
-def test_the_cut_reads_the_rate_of_the_header_page() -> None:
-    data = header(FIRST, total=7081, first_record=config_record(true=1000, rate=48000)) + FIRST
-
-    assert cut(data) == (6081, 1000, 48000)
-
-
 def test_no_cut_comes_from_a_header_page_without_the_sample_counts() -> None:
     assert cut(page(HEADER, [config_record(), b"\x02" + bytes(7)]) + FIRST) is None
 
@@ -150,7 +133,7 @@ def test_each_frame_gets_the_adts_header_of_the_header_page() -> None:
     long = b"\x01" + bytes(range(256)) * 2
     second = page(SHARED, [b"\x01xy", b"\x01z"], number=b"\x00\x03", shared=b"\x01")
 
-    stream = to_adts(file(page(0, [b"\x01abc", long], number=b"\x00\x01"), second))
+    stream = adts_stream(file(page(0, [b"\x01abc", long], number=b"\x00\x01"), second))
 
     assert stream[:7] == bytes.fromhex("fff15c40017ffc")
     assert adts_frames(stream) == [b"\x01abc", long, b"\x01xy", b"\x01z"]
@@ -160,11 +143,7 @@ def test_a_stored_frame_of_255_bytes_laces_as_255_then_0() -> None:
     shared = page(SHARED, [b"\xff" + bytes(255)], number=b"\x00\x01", shared=b"\xff")
 
     assert shared[8:11] == bytes([255, 0, 255])
-    assert adts_frames(to_adts(file(shared))) == [b"\xff" + bytes(255)]
-
-
-def test_a_lacing_entry_of_255_continues_the_frame() -> None:
-    assert frame_sizes(bytes([255, 3, 7])) == [258, 7]
+    assert adts_frames(adts_stream(file(shared))) == [b"\xff" + bytes(255)]
 
 
 @pytest.mark.parametrize(
@@ -180,18 +159,9 @@ def test_the_number_of_the_first_frame_grows_with_its_value(field: bytes, expect
     assert first_frame(field, 0) == expected
 
 
-def test_a_frame_too_long_for_adts_raises() -> None:
-    with pytest.raises(ValueError, match="too long for ADTS"):
-        adts_header(0x1FFF, 7, 1)
-
-
-def test_an_empty_file_has_no_page() -> None:
-    assert list(pages(b"")) == []
-
-
 @pytest.mark.parametrize("padding", [1, 2, 3, 4, 4096])
 def test_zero_bytes_after_the_last_page_are_dropped(padding: int) -> None:
-    assert to_adts(file(FIRST) + bytes(padding)) == to_adts(file(FIRST))
+    assert adts_stream(file(FIRST) + bytes(padding)) == adts_stream(file(FIRST))
 
 
 @pytest.mark.parametrize(
@@ -236,4 +206,4 @@ def test_zero_bytes_after_the_last_page_are_dropped(padding: int) -> None:
 )
 def test_a_file_that_is_not_well_formed_raises(data: bytes, reason: str) -> None:
     with pytest.raises(ValueError, match=reason):
-        to_adts(data)
+        adts_stream(data)

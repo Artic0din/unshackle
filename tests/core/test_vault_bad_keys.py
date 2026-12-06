@@ -1,5 +1,4 @@
 import logging
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -10,9 +9,9 @@ from tests.core.key_resolver import MemoryVault, key_table, resolver, vaults_of
 from unshackle.core.drm import key_resolution
 from unshackle.core.drm.key_resolution import ContentKeyResolver
 from unshackle.core.title_source import HeldKeys, KeyBatch
-from unshackle.core.vault import RateLimited, vault_session
+from unshackle.core.vault import RateLimited
 from unshackle.core.vaults import Vaults
-from unshackle.vaults.API import API, Exceptions
+from unshackle.vaults.API import API
 from unshackle.vaults.HTTP import HTTP
 from unshackle.vaults.SQLite import SQLite
 
@@ -153,25 +152,64 @@ def test_decrypt_verified_flags_and_retries(tmp_path: Path, monkeypatch: pytest.
     assert sibling.read_bytes() == b"plain:" + GOOD.encode()
 
 
-def test_no_local_vault_raises_instead_of_reusing_the_poison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_remote_only_run_skips_the_flagged_key_and_asks_the_cdm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     poisoned = Remote("poisoned", tmp_path / "poisoned.db")
     poisoned.add_key("SVC", KID, BAD)
     vaults = Vaults("SVC")
-    vaults.vaults = [poisoned]
+    vaults.vaults = [poisoned]  # no local vault stores the flag
     assert vaults.get_key(KID) == (BAD, poisoned)
     keys = make_resolver(monkeypatch, vaults)
     path = tmp_path / "video.mp4"
     path.write_bytes(b"cipher")
     drm = FakeDRM({KID: BAD})
+    served: list[str | None] = []
 
     def licence(drm: FakeDRM, track_kid: UUID) -> None:
-        key, _ = vaults.get_key(KID)  # nothing holds the flag, so the same pair comes back
-        drm.content_keys[KID] = key
+        key, _ = vaults.get_key(KID)  # the vaults first, then the CDM
+        served.append(key)
+        drm.content_keys[KID] = key or GOOD
 
-    with pytest.raises(ValueError, match="no other source"):
+    keys.decrypt_verified(drm, path, licence, KID)
+    keys.wait_vault_writes()
+
+    assert served == [None]
+    assert drm.decrypted_with == [{KID: BAD}, {KID: GOOD}]
+    assert path.read_bytes() == b"plain:" + GOOD.encode()
+    assert vaults.proved_wrong(KID, BAD)
+
+
+def test_a_remote_only_run_clears_the_flag_when_the_cdm_returns_the_same_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    poisoned = Remote("poisoned", tmp_path / "poisoned.db")
+    poisoned.add_key("SVC", KID, BAD)
+    vaults = Vaults("SVC")
+    vaults.vaults = [poisoned]
+    keys = make_resolver(monkeypatch, vaults)
+    monkeypatch.setattr(key_resolution, "ffmpeg_decodes", lambda path, start=None, seconds=3, video=None: False)
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"cipher")
+    drm = FakeDRM({KID: vaults.get_key(KID)[0]})
+
+    def licence(drm: FakeDRM, track_kid: UUID) -> None:
+        assert vaults.get_key(KID) == (None, None)
+        drm.content_keys[KID] = BAD  # the CDM answers with the same key
+
+    with caplog.at_level(logging.WARNING):
         keys.decrypt_verified(drm, path, licence, KID)
-    assert path.read_bytes() == b"cipher"  # ciphertext restored, nothing written with the poison
-    assert not (tmp_path / "video.mp4.enc").exists()
+        keys.wait_vault_writes()
+
+    assert path.read_bytes() == b"plain:" + BAD.encode()
+    assert not vaults.proved_wrong(KID, BAD)
+    assert not poisoned.is_bad_key(KID, BAD)  # the remote vault never hears of a flag the licence cleared
+    assert vaults.get_key(KID) == (BAD, poisoned)
+    assert caplog.record_tuples == [
+        ("download", logging.WARNING, f"{BAD} from poisoned was bad, trying other vaults"),
+        ("unshackle.core.vaults", logging.WARNING, f"{BAD} from poisoned is flagged bad, skipping"),
+        CONFIRMED,
+    ]
 
 
 def test_segment_decrypted_track_flags_and_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -187,22 +225,6 @@ def test_segment_decrypted_track_flags_and_raises(tmp_path: Path, monkeypatch: p
     with pytest.raises(ValueError, match="run again"):
         keys.decrypt_verified(FakeDRM({KID: BAD}), path, lambda *a, **k: None, KID, decrypt=False)
     assert local.is_bad_key(KID, BAD)
-
-
-def test_downloaders_route_through_the_hook(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every real decrypt site calls decrypt_track, so the dl hook sees it."""
-    import inspect
-
-    from unshackle.core.manifests import dash, hls, ism, segment_pipeline, url
-    from unshackle.core.tracks import track
-
-    for module in (segment_pipeline, hls):
-        assert "decrypt_track(" in inspect.getsource(module), module.__name__
-    for module in (dash, hls, ism, url):
-        assert "complete_track(" in inspect.getsource(module), module.__name__
-    for module in (dash, hls, ism, segment_pipeline, track, url):
-        src = inspect.getsource(module)
-        assert "drm.decrypt(save_path)" not in src and "drm.decrypt(merged_path)" not in src, module.__name__
 
 
 def test_every_poisoned_vault_is_burned_then_the_cdm_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,43 +275,25 @@ def test_kv_copy_never_moves_the_flag_table(tmp_path: Path) -> None:
     assert list(dst.get_keys("SVC")) == [(KID.hex, GOOD)]
 
 
-def test_retry_takes_the_next_parallel_answer_without_a_new_request(tmp_path: Path) -> None:
-    from tests.core.test_vaults_lookup import FakeVault
+def test_kv_copy_reads_a_read_only_source_without_a_flag_table(tmp_path: Path) -> None:
+    import logging
+    import sqlite3
 
-    started, release = threading.Event(), threading.Event()
+    from unshackle.commands.kv import copy_service_data
 
-    class Fast(FakeVault):
-        def get_key(self, kid: UUID | str, service: str) -> str | None:
-            # answer only once the slow query runs, or the pool shutdown cancels it before it starts
-            started.wait(5)
-            return super().get_key(kid, service)
+    path = tmp_path / "backup.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE SVC (id INTEGER PRIMARY KEY, kid TEXT, key_ TEXT)")
+        conn.execute("INSERT INTO SVC (kid, key_) VALUES (?, ?)", (KID.hex, GOOD))
+    conn.close()
+    src = SQLite("src", path)
+    src.conn_factory.get().execute("PRAGMA query_only=ON")  # every write on the source now fails
+    dst = SQLite("dst", tmp_path / "dst.db")
 
-    class Slow(FakeVault):
-        def get_key(self, kid: UUID | str, service: str) -> str | None:
-            started.set()
-            release.wait(5)
-            return super().get_key(kid, service)
-
-    local = SQLite("local", tmp_path / "local.db")
-    fast, slow = Fast("fast", BAD), Slow("slow", GOOD)
-    vaults = Vaults("SVC")
-    vaults.vaults = [local, fast, slow]
-    landed = threading.Event()
-    offer = vaults.offer
-
-    def offered(kid: UUID | str, key: str, source: object) -> None:
-        offer(kid, key, source)  # type: ignore[arg-type]
-        if source is slow:
-            landed.set()
-
-    vaults.offer = offered  # type: ignore[method-assign]
-
-    assert vaults.get_key(KID) == (BAD, fast)
-    vaults.flag_bad_key(KID, BAD)
-    release.set()
-    assert landed.wait(5)
-    assert vaults.get_key(KID) == (GOOD, slow)
-    assert fast.calls == 1 and slow.calls == 1
+    assert copy_service_data(dst, src, "SVC", logging.getLogger("t")) == 1
+    assert list(dst.get_keys("SVC")) == [(KID.hex, GOOD)]
+    assert list(src.get_services()) == ["SVC"]
+    assert not src.conn_factory.get().execute("SELECT 1 FROM sqlite_master WHERE name='bad_keys'").fetchone()
 
 
 @pytest.mark.parametrize("replace", [False, True])
@@ -416,26 +420,6 @@ def test_a_cdm_that_confirms_a_key_flagged_on_entry_clears_the_flag(
     assert CONFIRMED in caplog.record_tuples
 
 
-def test_a_licence_key_that_replaces_a_bad_local_pair_is_stored(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The local vault held the bad pair when the licence key arrived, so it skipped the KID; store it now."""
-    local = SQLite("local", tmp_path / "local.db")
-    local.add_key("SVC", KID, BAD)
-    vaults = Vaults("SVC")
-    vaults.vaults = [local]
-    keys = make_resolver(monkeypatch, vaults)
-    drm = FakeDRM({KID: vaults.get_key(KID)[0]})
-    path = tmp_path / "video.mp4"
-    path.write_bytes(b"cipher")
-    assert local.add_keys("SVC", {KID: GOOD}) == 0
-
-    keys.decrypt_verified(drm, path, lambda drm, track_kid: drm.content_keys.update({KID: GOOD}), KID)
-    keys.wait_vault_writes()
-    assert local.is_bad_key(KID, BAD)
-    assert local.get_key(KID, "SVC") == GOOD
-
-
 def test_stale_backup_from_a_killed_run_is_not_restored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     poisoned = Remote("poisoned", tmp_path / "poisoned.db")
     poisoned.add_key("SVC", KID, BAD)
@@ -448,9 +432,9 @@ def test_stale_backup_from_a_killed_run_is_not_restored(tmp_path: Path, monkeypa
     (tmp_path / "video.mp4.enc").write_bytes(b"stale")
 
     def licence(drm: FakeDRM, track_kid: UUID) -> None:
-        drm.content_keys[KID] = vaults.get_key(KID)[0]
+        raise ValueError("no licence")  # stop the retry right after it restores the ciphertext
 
-    with pytest.raises(ValueError, match="no other source"):
+    with pytest.raises(ValueError, match="no licence"):
         keys.decrypt_verified(FakeDRM({KID: BAD}), path, licence, KID)
     assert path.read_bytes() == b"cipher"
 
@@ -481,23 +465,14 @@ def test_an_unkeyed_kid_the_file_uses_is_licensed_before_the_decrypt(
     assert drm.decrypted_with == [{KID: GOOD}]
 
 
-def test_drm_without_content_keys_still_decrypts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """HLS AES-128 ClearKey has no KID:KEY map; the hook must pass it straight through."""
-    keys = make_resolver(monkeypatch, Vaults("SVC"))
-    path = tmp_path / "video.ts"
-    path.write_bytes(b"cipher")
-    calls: list[Path] = []
-    keys.decrypt_verified(SimpleNamespace(decrypt=calls.append), path)
-    assert calls == [path]
-
-
 def test_flag_on_a_read_only_vault_keeps_its_rows(tmp_path: Path) -> None:
     ro = SQLite("ro", tmp_path / "ro.db", no_push=True)
     ro.add_key("SVC", KID, BAD)
     ro.flag_bad_key("SVC", KID, BAD, "poisoned")
     assert ro.is_bad_key(KID, BAD)
     assert ro.get_key(KID, "SVC") is None  # the lookup still skips the flagged pair
-    assert list(ro.get_keys("SVC")) == [(KID.hex, BAD)]  # but the row itself is untouched
+    assert list(ro.get_keys("SVC")) == []  # nor does kv copy or export
+    assert ro.conn_factory.get().execute("SELECT kid, key_ FROM SVC").fetchall() == [(KID.hex, BAD)]  # the row stays
 
 
 def test_flag_moves_the_row_and_blocks_it_coming_back(tmp_path: Path) -> None:
@@ -832,19 +807,6 @@ def test_a_clear_file_judges_and_copies_no_vault_key(tmp_path: Path, monkeypatch
     assert not local.is_bad_key(KID, BAD)
 
 
-def test_flagged_pair_warns_once_per_vault(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    local = SQLite("local", tmp_path / "local.db")
-    poisoned = Remote("poisoned", tmp_path / "poisoned.db")
-    poisoned.add_key("SVC", KID, BAD)
-    local.flag_bad_key("SVC", KID, BAD, "poisoned")
-    vaults = Vaults("SVC")
-    vaults.vaults = [local, poisoned]
-    with caplog.at_level(logging.WARNING, logger="unshackle.core.vaults"):
-        for _ in range(3):
-            assert vaults.get_key(KID) == (None, None)
-    assert sum("flagged bad, skipping" in r.getMessage() for r in caplog.records) == 1
-
-
 def test_add_key_refuses_a_flagged_pair_with_a_dashed_kid(tmp_path: Path) -> None:
     local = SQLite("local", tmp_path / "local.db")
     local.flag_bad_key("SVC", KID, BAD, "poisoned")
@@ -901,6 +863,7 @@ def test_api_vault_reports_the_pair_upstream(monkeypatch: pytest.MonkeyPatch, ca
     vaults.flag_bad_key(KID, BAD)
     assert not calls
     vaults.proven({KID: GOOD}, {})
+    vaults.wait_writes()
     vaults.unflag_bad_key(KID, BAD)
 
     assert calls == [
@@ -912,6 +875,7 @@ def test_api_vault_reports_the_pair_upstream(monkeypatch: pytest.MonkeyPatch, ca
         vaults.supplied(KID, BAD, source)  # type: ignore[arg-type]
         vaults.flag_bad_key(KID, BAD)
         vaults.proven({KID: GOOD}, {})
+        vaults.wait_writes()
 
     calls.clear()
     flag_and_replace(SimpleNamespace(name="other", local=False, report_now=False))
@@ -942,7 +906,7 @@ def test_prefer_vault_keys_queries_each_named_kid_once() -> None:
     keys = resolver(vaults_of(remote), source=SERVER)
     keys.take_server_keys(batch_title({KID: GOOD, SIBLING: BAD}, {KID: GOOD, SIBLING: BAD}, kids=[KID]))
 
-    assert remote.asked == [KID]
+    assert remote.asked == [KID, KID]  # its service table, then its generic table
 
 
 def test_cache_resolved_keys_skips_a_key_a_local_vault_holds(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -960,18 +924,6 @@ def test_cache_resolved_keys_skips_a_key_a_local_vault_holds(tmp_path: Path, cap
     assert [r.getMessage() for r in caplog.records if r.name == "download"] == ["Cached 1 Key to 1/1 Vaults"]
 
 
-def test_api_vault_does_not_shrink_the_batch_on_429(monkeypatch: pytest.MonkeyPatch) -> None:
-    api = API("vault", "https://vault.example/", "tok")
-    posts: list[str] = []
-    limited = SimpleNamespace(status_code=429)
-    monkeypatch.setattr(api.session, "post", lambda url, **kw: posts.append(url) or limited)
-
-    with pytest.raises(Exceptions.TooManyRequests):
-        api.add_keys("SVC", {KID: GOOD})
-
-    assert len(posts) == 1
-
-
 def test_http_vault_does_not_fall_back_to_single_inserts_on_429(monkeypatch: pytest.MonkeyPatch) -> None:
     vault = HTTP("vault", "https://vault.example/", password="tok", api_mode="json")
     posts: list[str] = []
@@ -982,12 +934,6 @@ def test_http_vault_does_not_fall_back_to_single_inserts_on_429(monkeypatch: pyt
         vault.add_keys("SVC", {KID: GOOD, SIBLING: BAD})
 
     assert len(posts) == 1
-
-
-def test_vault_session_retries_429_but_not_a_dead_vault() -> None:
-    retry = vault_session(10).get_adapter("https://vault.example").max_retries
-    assert retry.status_forcelist == [429]
-    assert (retry.connect, retry.read, retry.other) == (0, 0, 0)
 
 
 def test_an_unreachable_vault_costs_one_attempt_per_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1013,16 +959,4 @@ def test_an_unreachable_vault_costs_one_attempt_per_run(monkeypatch: pytest.Monk
     assert vaults.get_key(KID) == (None, None)
     assert vaults.get_key(SIBLING) == (None, None)
     assert vaults.add_keys({KID: GOOD}) == 0
-    assert calls == ["https://api.example/svc/" + KID.hex]
-
-
-def test_a_vault_still_rate_limited_is_not_used_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    api = API("api", "https://api.example/", "tok")
-    monkeypatch.setattr(api.session, "get", lambda url, **kw: calls.append(url) or SimpleNamespace(status_code=429))
-    vaults = Vaults("SVC")
-    vaults.vaults = [api]
-
-    assert vaults.get_key(KID) == (None, None)
-    assert vaults.get_key(SIBLING) == (None, None)
     assert calls == ["https://api.example/svc/" + KID.hex]

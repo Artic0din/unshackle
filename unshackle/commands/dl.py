@@ -28,7 +28,7 @@ from rich.rule import Rule
 from rich.spinner import Spinner
 from rich.table import Table
 
-from unshackle.core import binaries, login, plugins, process_exit
+from unshackle.core import binaries, login, notifications, plugins, process_exit
 from unshackle.core.cdm.choice import choose_cdm
 from unshackle.core.cdm.detect import cdm_label, cdm_system, cdm_type_stub, is_remote_cdm
 from unshackle.core.cdm.loader import default_device
@@ -59,7 +59,8 @@ from unshackle.core.downloaders import (
     retries_exhausted,
     set_speed_limit,
 )
-from unshackle.core.drm import held_key, own_cipher, verify
+from unshackle.core.downloaders.vod_renewal import download_renewing
+from unshackle.core.drm import held_key, key_probe, own_cipher, verify
 from unshackle.core.drm.discovery import fairplay_only
 from unshackle.core.drm.key_resolution import ContentKeyResolver, needs_no_cdm_system
 from unshackle.core.drm.verify import has_encrypted_sample_entry
@@ -78,6 +79,7 @@ from unshackle.core.placement import (
     track_file_tail,
     unique_path,
 )
+from unshackle.core.playback import PlaybackScope, playback_outcome, with_playback_scope
 from unshackle.core.providers.tvdb import SEASON_TYPES
 from unshackle.core.proxies.resolve import (
     is_loopback,
@@ -139,6 +141,7 @@ from unshackle.core.utils.click_types import (
 )
 from unshackle.core.utils.collections import ci_get, merge_dict
 from unshackle.core.utils.hdr10plus import probed_tracks
+from unshackle.core.utils.nfo import write_sidecars
 from unshackle.core.utils.post_scripts import NO_POST_SCRIPTS, build_context, dispatch, season_context
 from unshackle.core.utils.redact import mask_proxy
 from unshackle.core.utils.selector import select_multiple
@@ -535,6 +538,45 @@ def download_tracks_in_passes(
             DOWNLOAD_CANCELLED.clear()  # never leave a failed track's cancel set for later code
 
 
+def license_before_download(
+    tracks: Iterable[AnyTrack],
+    max_concurrent: int,
+    run_one: Callable[[AnyTrack, int], None],
+    on_track_downloaded: Callable[[AnyTrack], None],
+    *,
+    skip_subtitle_errors: bool,
+) -> None:
+    """Run each track of a title as a licence-only download, as ``--skip-dl`` does (``--license-first``).
+
+    The download after it finds the content keys held and sends no licence. A failed licence raises before any
+    segment of the title downloads; a subtitle that ``skip_subtitle_errors`` lets fail is left to the download.
+    The service gets no TRACK_DOWNLOADED event for a track that has no file yet.
+    """
+    DOWNLOAD_LICENCE_ONLY.set()
+    events.unsubscribe(events.Types.TRACK_DOWNLOADED, on_track_downloaded)
+    try:
+        download_tracks_in_passes(
+            tracks,
+            max_concurrent,
+            run_one,
+            skip_subtitle_errors=skip_subtitle_errors,
+            on_subtitle_skipped=lambda _: None,
+        )
+    finally:
+        DOWNLOAD_LICENCE_ONLY.clear()
+        events.subscribe(events.Types.TRACK_DOWNLOADED, on_track_downloaded)
+
+
+def without_skip_states(progress: Callable[..., None], **kwargs: Any) -> None:
+    """Pass an update to ``progress``, but not the SKIPPING or SKIPPED state that ends a licence-only download.
+
+    A SKIPPED track that a failed licence cancelled still shows SKIPPED.
+    """
+    state = kwargs.get("downloaded")
+    if state != "[yellow]SKIPPING" and (state != "[yellow]SKIPPED" or DOWNLOAD_CANCELLED.is_set()):
+        progress(**kwargs)
+
+
 DISK_NEED_FACTOR = 2
 """Times its estimated track size that a title needs on the temp volume: each encrypted track and its decrypted copy."""
 
@@ -591,6 +633,8 @@ class DiskCheck:
 
 
 class dl:
+    playback: PlaybackScope
+
     def find_custom_font(self, font_name: str) -> Path | None:
         """
         Find font in custom fonts directory.
@@ -1318,23 +1362,29 @@ class dl:
         default=None,
         help="Add a delay between each Title download to act more like a real device. "
         "Use --slow for a 60-120s delay, or --slow MIN-MAX (e.g., --slow 20-40) for a custom range. "
-        "Minimum delay is 20 seconds.",
+        "MIN must be at least 5 seconds.",
     )
     @click.option(
         "--list",
         "list_",
         is_flag=True,
         default=False,
-        help="Skip downloading and list available tracks and what tracks would have been downloaded.",
+        help="List every track of each title, then stop before track selection.",
     )
     @click.option(
         "--list-titles",
         is_flag=True,
         default=False,
-        help="Skip downloading, only list available titles that would have been downloaded.",
+        help="List every title the service returned, then stop. -w and --latest-episode(s) do not apply.",
     )
     @click.option(
         "--skip-dl", is_flag=True, default=False, help="Skip downloading while still retrieving the decryption keys."
+    )
+    @click.option(
+        "--license-first",
+        is_flag=True,
+        default=False,
+        help="Get the content keys of every track of a title before any track of the title downloads.",
     )
     @click.option(
         "--all-drm",
@@ -1382,7 +1432,12 @@ class dl:
         default=None,
         help="Proxy for the downloads only, in the same form as --proxy. Manifest, license, and auth use --proxy.",
     )
-    @click.option("--no-folder", is_flag=True, default=False, help="Disable folder creation for TV Shows.")
+    @click.option(
+        "--no-folder",
+        is_flag=True,
+        default=False,
+        help="Write the files directly in the output directory, with no title folder.",
+    )
     @click.option(
         "--no-source", is_flag=True, default=False, help="Disable the source tag from the output file name and path."
     )
@@ -1408,6 +1463,12 @@ class dl:
         default=None,
         help="When an output file already exists: replace it, skip the new one, or keep both with a numbered name. "
         "Defaults to config existing_file_policy (replace).",
+    )
+    @click.option(
+        "--nfo/--no-nfo",
+        default=None,
+        help="Write Kodi/Jellyfin/Emby/Plex .nfo files beside movies and episodes, or not. "
+        "Defaults to config nfo.enabled (off).",
     )
     @click.option(
         "--sample",
@@ -1861,7 +1922,14 @@ class dl:
 
     def cli_result(self, *args: Any, **kwargs: Any) -> RunOutcome:
         """Run :meth:`result` for the CLI and exit 1 when a download failed, unless a signal already stops the run."""
-        outcome = self.result(*args, **kwargs)
+        try:
+            outcome = self.result(*args, **kwargs)
+        except Exception as e:
+            if not process_exit.stopping():
+                notifications.notify_outcome(self.service, error=e)
+            raise
+        if not process_exit.stopping():
+            notifications.notify_outcome(self.service, outcome.files, outcome.error)
         if outcome.error is not None and not process_exit.stopping():
             sys.exit(1)
         return outcome
@@ -1871,6 +1939,7 @@ class dl:
         return RunOutcome(list(self.completed_files), list(self.skipped_subtitles), self.download_error)
 
     @with_task_temp
+    @with_playback_scope
     def result(
         self,
         service: TitleSource,
@@ -1941,7 +2010,7 @@ class dl:
         downloads: int,
         worst: bool,
         best_available: bool,
-        speed_limit: str | None = None,
+        speed_limit: str | float | None = None,
         split_audio: bool | None = None,
         merge_video: bool | None = None,
         real_video_bitrate: bool = False,
@@ -1960,11 +2029,14 @@ class dl:
         audio_quality_priority: list[str] | None = None,
         range_fallback: bool = False,
         existing_file_policy: str | None = None,
+        nfo: bool | None = None,
+        license_first: bool = False,
         *_: Any,
         **__: Any,
     ) -> RunOutcome:
         RunCancel.pressed = False
         existing_file_policy = existing_file_policy or config.existing_file_policy
+        nfo_config = {**config.nfo, "enabled": config.nfo["enabled"] if nfo is None else nfo}
         if all_drm:
             DOWNLOAD_ALL_DRM.set()
         else:
@@ -2125,6 +2197,10 @@ class dl:
         ):
             try:
                 cookies = login.get_cookie_jar(self.service, self.profile)
+                # the cookies before authenticate, so each save writes only the cookies this run changed; Firefox
+                # cookies, which the file may not hold, also seed the rows it lacks
+                cookie_baseline = login.snapshot_login_cookies(cookies)
+                cookie_seed = not getattr(cookies, "filename", None)
                 credential = login.get_credentials(self.service, self.profile)
                 service.authenticate(cookies, credential)
                 service.cookie_file = getattr(cookies, "filename", None)
@@ -2443,6 +2519,7 @@ class dl:
             if max_downloads and downloaded >= max_downloads:
                 self.log.info(f"Reached --max-downloads {max_downloads}: stopping before {title}")
                 break
+            self.playback.begin(title)
             published = len(self.completed_files)
 
             if progress_sink:
@@ -2615,9 +2692,10 @@ class dl:
                     exact_match=exact_lang,
                 )
 
+            music = isinstance(title, Song)
             if list_:
                 redraw_header([audio for audio in title.tracks.audio if not acodec or audio.codec in acodec])
-                available_tracks, _ = title.tracks.tree()
+                available_tracks, _ = title.tracks.tree(music=music)
                 print_listing(listing_panel(available_tracks, "Available Tracks"))
                 continue
 
@@ -2653,7 +2731,7 @@ class dl:
                 settle_post_script_group(title)
                 continue
 
-            selected_tracks, tracks_progress_callables = title.tracks.tree(add_progress=True)
+            selected_tracks, tracks_progress_callables = title.tracks.tree(add_progress=True, music=music)
 
             log_event(
                 "track_select",
@@ -2756,24 +2834,33 @@ class dl:
                         prepare_drm_for: Callable[[AnyTrack], partial],
                         progress_callables: list[partial],
                         disk_check: DiskCheck | None,
+                        licence_only: bool = False,
                     ) -> None:
+                        if licence_only and isinstance(track, Subtitle) and not track.drm:
+                            return
                         # read before the download, whose decrypt of a held-key DRM clears track.drm
                         held = next((drm for drm in track.drm or [] if held_key(drm)), None)
-                        track.download(
-                            session=track.session or service.session,
-                            no_proxy_download=no_proxy_download,
-                            proxy_download=proxy_download,
-                            prepare_drm=prepare_drm_for(track),
-                            cdm=self.cdm,
-                            max_workers=workers,
-                            adaptive_workers=adaptive_workers,
-                            download_processes=download_processes,
-                            progress=progress_callables[i],
-                            on_segments=disk_check.add_segments if disk_check else None,
-                            sample_decrypter=service.sample_decrypter(track),
-                            fairplay_bridge=service.fairplay_bridge() is not None,
+                        progress = progress_callables[i]
+                        download_renewing(
+                            track,
+                            title,
+                            service,
+                            lambda: track.download(
+                                session=track.session or service.session,
+                                no_proxy_download=no_proxy_download,
+                                proxy_download=proxy_download,
+                                prepare_drm=prepare_drm_for(track),
+                                cdm=self.cdm,
+                                max_workers=workers,
+                                adaptive_workers=adaptive_workers,
+                                download_processes=download_processes,
+                                progress=partial(without_skip_states, progress) if licence_only else progress,
+                                on_segments=disk_check.add_segments if disk_check and not licence_only else None,
+                                sample_decrypter=service.sample_decrypter(track),
+                                fairplay_bridge=service.fairplay_bridge() is not None,
+                            ),
                         )
-                        if self.export:
+                        if self.export and not licence_only:
                             self.export.record(title, track, held)
 
                     def on_subtitle_skipped(track: Subtitle, *, title: Title_T) -> None:
@@ -2787,16 +2874,25 @@ class dl:
 
                     skipped_before = len(self.skipped_subtitles)
                     grow_session_pool(service.session, downloads * (workers or default_max_workers()))
+                    run_one = partial(
+                        download_track,
+                        title=title,
+                        prepare_drm_for=prepare_drm_for,
+                        progress_callables=tracks_progress_callables,
+                        disk_check=disk_check,
+                    )
+                    if (license_first or service.LICENSE_FIRST) and not skip_dl:
+                        license_before_download(
+                            title.tracks,
+                            downloads,
+                            partial(run_one, licence_only=True),
+                            service.on_track_downloaded,
+                            skip_subtitle_errors=skip_subtitle_errors,
+                        )
                     download_tracks_in_passes(
                         title.tracks,
                         downloads,
-                        partial(
-                            download_track,
-                            title=title,
-                            prepare_drm_for=prepare_drm_for,
-                            progress_callables=tracks_progress_callables,
-                            disk_check=disk_check,
-                        ),
+                        run_one,
                         skip_subtitle_errors=skip_subtitle_errors,
                         on_subtitle_skipped=partial(on_subtitle_skipped, title=title),
                     )
@@ -2820,6 +2916,7 @@ class dl:
                         )
 
             except KeyboardInterrupt:
+                self.playback.end("cancelled")
                 console.print(Padding(":x: Download Cancelled...", (0, 5, 1, 5)))
                 log_event(
                     "download_tracks",
@@ -2836,6 +2933,7 @@ class dl:
                 # Reported and swallowed (no re-raise): cli_result exits 1 on it, and the API
                 # worker reads it from the outcome rather than completing with no output.
                 self.download_error = e
+                self.playback.end(playback_outcome(e))
                 console.print(Padding(Group(*self.failure_lines(e)), (1, 5)))
                 if not isinstance(e, click.ClickException) and not retries_exhausted(e):
                     console.print_exception()
@@ -2978,6 +3076,22 @@ class dl:
                             continue
 
                         with console.status(f"Checking Video track {video_track_n + 1} for Closed Captions..."):
+                            # CEA-708 services the manifest declares take the place of the single CCExtractor track
+                            cea708_tracks = video_track.extract_cea708() if has_manifest_cc else []
+                            for cc in cea708_tracks:
+                                if selection.rejects_caption(cc, title):
+                                    try:
+                                        cc.delete()
+                                    except OSError as e:
+                                        self.log.debug(f"Could not delete rejected Closed Caption temp file: {e}")
+                                else:
+                                    title.tracks.add(cc)
+                            if cea708_tracks:
+                                self.log.info(
+                                    f"Extracted {len(cea708_tracks)} CEA-708 Closed Caption(s) "
+                                    f"from Video track {video_track_n + 1}"
+                                )
+                                continue
                             try:
                                 cc_lang = (
                                     Language.get(video_track.closed_captions[0]["language"])
@@ -2994,8 +3108,11 @@ class dl:
                                 )
                                 if cc:
                                     cc.cc = True
-                                    if sdh_mode == "instead" and selection.rejects_caption(cc, title):
-                                        cc.delete()
+                                    if selection.rejects_caption(cc, title):
+                                        try:
+                                            cc.delete()
+                                        except OSError as e:
+                                            self.log.debug(f"Could not delete rejected Closed Caption temp file: {e}")
                                     else:
                                         title.tracks.add(cc)
                                         self.log.info(
@@ -3131,8 +3248,24 @@ class dl:
                             used_names=run_file_names,
                             skipped=skipped_outputs,
                         )
+                        # NFO and artwork go beside a video skip left too, like its subtitles; not in {sidecars},
+                        # which lists subtitle files only
+                        nfo_files = (
+                            write_sidecars(
+                                placed or final_path,
+                                title,
+                                metadata.post_script_ids(),
+                                nfo_config,
+                                existing_file_policy,
+                                self.log,
+                                show_root=placement.root if placement.has_title_folder else None,
+                            )
+                            if isinstance(title, (Movie, Episode)) and not sample
+                            else []
+                        )
                         if not placed:
                             continue
+                        self.completed_files.extend(nfo_files)
                         final_path = placed
                         if beside:
                             sidecar_files.setdefault(muxed_path, []).extend(beside)
@@ -3209,10 +3342,13 @@ class dl:
             if service.login_cookies is not None:
                 cookie_file = login.get_cookie_path(self.service, self.profile)
                 if cookie_file:
-                    login.save_cookies(cookie_file, service.login_cookies)
+                    cookie_baseline = login.save_cookies(
+                        cookie_file, service.login_cookies, cookie_baseline, cookie_seed
+                    )
+                    cookie_seed = False
 
+        self.playback.end("completed")
         self.keys.wait_vault_writes()
-        service.close()
 
         if post_script_folders and post_script_sample:
             run_context = dict.fromkeys(post_script_sample, "")
@@ -3370,6 +3506,7 @@ class dl:
             debug_logger=self.debug_logger,
         )
         verify.DECRYPT_HOOK = self.keys.decrypt_verified
+        key_probe.PROBE_HOOK = partial(key_probe.settle, self.keys)
 
     def cdm_for(self, system: str, quality: int | None = None) -> object | None:
         """Get the CDM for one DRM system, ``widevine``, ``playready`` or a DRM plugin id.
@@ -3482,7 +3619,7 @@ class dl:
         if not isinstance(cdm_name, str):
             from unshackle.core.cdm import load_cdm
 
-            return load_cdm(cdm_name, service_name=service, vaults=self.vaults)
+            return load_cdm(cdm_name, service_name=service)
         return self.load_named_cdm(service, profile, cdm_name)
 
     def load_named_cdm(self, service: str, profile: str | None, cdm_name: str) -> Any:
@@ -3494,5 +3631,5 @@ class dl:
 
         cache_key = (service, profile, cdm_name)
         if cache_key not in cdm_cache:
-            cdm_cache[cache_key] = load_cdm(cdm_name, service_name=service, vaults=self.vaults)
+            cdm_cache[cache_key] = load_cdm(cdm_name, service_name=service)
         return cdm_cache[cache_key]

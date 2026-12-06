@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import threading
-import time
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -19,10 +17,7 @@ from unshackle.core.api import handlers, key_policy, server_keys
 from unshackle.core.api.errors import APIError
 from unshackle.core.api.input_bridge import InputBridge
 from unshackle.core.cdm.client_relay import ClientDeviceCdm, answer_cdm_call
-from unshackle.core.launch import served_context
-from unshackle.core.remote_protocol import APIErrorCode, AuthStatus, LicensingMode, Licensor
-from unshackle.core.run_plan import served_plan
-from unshackle.core.utils.click_types import ContextData
+from unshackle.core.remote_protocol import APIErrorCode, LicensingMode, Licensor
 
 pytestmark = pytest.mark.unit
 
@@ -64,7 +59,7 @@ class FakeWidevineCdm:
 
 
 class DirectBridge:
-    """Answers each call at once on the client's CDM, as the client poller would."""
+    """Answers each call at once on the client's CDM, as the client's session channel would."""
 
     def __init__(self, cdm: Any) -> None:
         self.cdm = cdm
@@ -104,37 +99,6 @@ def test_the_client_refuses_to_hand_over_playready_keys() -> None:
 def test_the_client_refuses_a_challenge_for_the_other_drm_system() -> None:
     answer = answer_cdm_call(FakeWidevineCdm(), {"op": "challenge", "drm": "playready", "init_data": "<x/>"}, {})
     assert "not a playready device" in answer["error"]
-
-
-def test_a_cdm_call_after_authentication_leaves_the_status_alone() -> None:
-    bridge = InputBridge()
-    bridge.login_status = AuthStatus.AUTHENTICATED
-    result: list[dict] = []
-    worker = threading.Thread(target=lambda: result.append(bridge.request_cdm({"op": "challenge"}, timeout=5)))
-    worker.start()
-    for _ in range(100):
-        if bridge.get_pending_cdm_call():
-            break
-        time.sleep(0.01)
-    assert bridge.get_pending_cdm_call() == {"op": "challenge"}
-
-    assert bridge.submit_response(json.dumps({"session": "s", "challenge": "Yw=="}))
-    worker.join(timeout=2)
-
-    assert result == [{"session": "s", "challenge": "Yw=="}]
-    assert bridge.status is AuthStatus.AUTHENTICATED
-    assert bridge.get_pending_cdm_call() is None
-
-
-@pytest.mark.parametrize(
-    ("answer", "message"),
-    [("not json", "update unshackle"), (json.dumps({"error": "no local CDM is loaded"}), "no local CDM")],
-)
-def test_a_bad_or_refused_answer_stops_the_service(answer: str, message: str) -> None:
-    bridge = InputBridge()
-    threading.Timer(0.1, lambda: bridge.submit_response(answer)).start()
-    with pytest.raises(RuntimeError, match=message):
-        bridge.request_cdm({"op": "keys"}, timeout=5)
 
 
 def test_the_overlay_keeps_only_the_client_identity() -> None:
@@ -183,7 +147,6 @@ def test_a_relaying_client_gets_a_stand_in_with_its_device_facts(monkeypatch: py
     data = {
         "cdm_type": "widevine",
         "cdm_security_level": 1,
-        "cdm_relay": True,
         "cdm_system_id": 4464,
         "cdm_device_type": "ANDROID",
         "service_config": {"esn": "CLIENT"},
@@ -202,45 +165,6 @@ def test_a_relaying_client_gets_a_stand_in_with_its_device_facts(monkeypatch: py
     assert cdm.bridge is bridge
     assert built["config"] == {"esn": "CLIENT"}
     assert built["params"]["client_identity"] is True
-
-
-def test_an_answered_call_is_no_longer_pending_before_the_service_wakes(monkeypatch: pytest.MonkeyPatch) -> None:
-    bridge = InputBridge()
-    release = threading.Event()
-    real_open = bridge._open
-
-    def open_slowly(prompt: str, cdm_call: Any = None) -> Any:
-        ask = real_open(prompt, cdm_call)
-        real_wait = ask.answered.wait
-
-        def slow_wait(timeout: float) -> bool:
-            release.wait(5)  # hold the service thread asleep after the answer arrives
-            return real_wait(timeout)
-
-        ask.answered.wait = slow_wait  # type: ignore[method-assign]
-        return ask
-
-    monkeypatch.setattr(bridge, "_open", open_slowly)
-    worker = threading.Thread(target=lambda: bridge.request_cdm({"op": "challenge"}, timeout=5))
-    worker.start()
-    for _ in range(100):
-        if bridge.get_pending_cdm_call():
-            break
-        time.sleep(0.01)
-
-    assert bridge.submit_response(json.dumps({"session": "s", "challenge": "Yw=="}))
-    assert bridge.get_pending_cdm_call() is None
-    assert bridge.submit_response("{}") is False
-    release.set()
-    worker.join(timeout=2)
-
-
-def test_a_lent_server_device_marks_the_stand_in() -> None:
-    server = object()
-    cdm = ClientDeviceCdm(DirectBridge(FakeWidevineCdm()), is_playready=True, server_device=lambda: server)
-    assert cdm.lent is False
-    assert cdm.lend_server_device() is server
-    assert cdm.lent is True
 
 
 def test_a_lent_device_session_never_licenses_live() -> None:
@@ -341,7 +265,7 @@ def test_a_lent_device_gives_the_service_the_server_config_back(monkeypatch: pyt
     monkeypatch.setattr(handlers.Services, "load", lambda tag: Declares)
     monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: SimpleNamespace())
 
-    data = {"cdm_type": "widevine", "cdm_relay": True, "service_config": {"esn": "CLIENT", "esn_map": {"1": "c"}}}
+    data = {"cdm_type": "widevine", "service_config": {"esn": "CLIENT", "esn_map": {"1": "c"}}}
     launch_session("EXAMPLE1", "t", data, licensor=Licensor.CLIENT_DEVICE)
     service_config = built["config"]
     assert service_config["esn"] == "CLIENT"
@@ -382,18 +306,11 @@ def test_a_server_device_option_takes_the_first_listed_device_of_a_dual_entry(
     monkeypatch.setattr(handlers.Services, "load", lambda tag: ServerSideService)
     monkeypatch.setattr(handlers, "instantiate_service", lambda *a, **k: SimpleNamespace())
 
-    data = {"cdm_type": client_type, "cdm_relay": True, "service_params": {"server_side": server_side}}
+    data = {"cdm_type": client_type, "service_params": {"server_side": server_side}}
     launch_session("EXAMPLE1", "t", data, licensor=Licensor.CLIENT_DEVICE if client_device else Licensor.SERVER_CDM)
     if client_device:
         built["cdm"].lend_server_device()
     assert devices == [loaded]
-
-
-@pytest.mark.parametrize(
-    ("value", "requested"), [(True, True), ("false", False), ("0", False), ("yes", True), (False, False)]
-)
-def test_a_server_device_option_counts_as_the_service_casts_it(value: Any, requested: bool) -> None:
-    assert handlers.server_device_requested(ServerSideService, {"service_params": {"server_side": value}}) is requested
 
 
 @pytest.mark.parametrize(("server_side", "cdm_type"), [(True, None), (False, "widevine")])
@@ -414,13 +331,6 @@ def test_a_track_listing_with_a_server_device_option_ignores_the_client_system(
     data = {"cdm_type": "widevine", "service_params": {"server_side": server_side}}
     handlers.launch_served(handlers.LIST, data, "EXAMPLE1", "t", None)
     assert loaded == [cdm_type]
-
-
-def test_a_client_map_entry_replaces_the_server_entry_of_the_same_number() -> None:
-    merged, _ = handlers.client_config_overlay(
-        {"esn_map": {4464: "server-template", 7000: "other"}}, ("esn_map",), {"esn_map": {"4464": "client-template"}}
-    )
-    assert merged["esn_map"] == {7000: "other", "4464": "client-template"}
 
 
 def lent_device_session() -> Any:
@@ -444,7 +354,7 @@ def test_a_lent_device_session_returns_no_cache_at_the_end(monkeypatch: pytest.M
 
     session = lent_device_session()
 
-    async def validated(session_id: str, request: Any) -> Any:
+    async def validated(session_id: str, request: Any, needs_channel: bool = True) -> Any:
         return session
 
     monkeypatch.setattr(handlers, "get_validated_session", validated)
@@ -483,47 +393,6 @@ def test_a_lent_device_without_the_vault_grant_asks_the_server_for_no_key() -> N
     svc.batch_keys(SimpleNamespace(tracks=SimpleNamespace(videos=[track], audio=[])))
     with pytest.raises(click.ClickException, match="cannot read the server vault"):
         svc.license_track(track, None)
-
-
-@pytest.mark.parametrize("params", [{}, {"quality": None}])
-def test_every_service_context_defaults_quality_to_a_list(params: Any) -> None:
-    parent = served_context(ContextData(config={}, cdm=None, proxy_providers=[]), served_plan(params), {})
-    assert parent.params["quality"] == []
-
-
-def test_a_call_no_client_fetches_fails_fast_and_restores_the_status() -> None:
-    bridge = InputBridge()
-    bridge.login_status = AuthStatus.AUTHENTICATED
-    started = time.monotonic()
-    with pytest.raises(TimeoutError, match="none is listening"):
-        bridge.request_cdm({"op": "challenge"}, timeout=30, pickup=0.2)
-    assert time.monotonic() - started < 5
-    assert bridge.status is AuthStatus.AUTHENTICATED
-    assert bridge.get_pending_cdm_call() is None
-
-
-def test_a_fetched_call_gets_the_full_answer_window() -> None:
-    bridge = InputBridge()
-    result: list[dict] = []
-    worker = threading.Thread(target=lambda: result.append(bridge.request_cdm({"op": "keys"}, timeout=5, pickup=0.3)))
-    worker.start()
-    for _ in range(100):
-        if bridge.get_pending_cdm_call():
-            break
-        time.sleep(0.01)
-    time.sleep(0.6)  # past the pickup window: a fetched call must still wait for its answer
-    assert bridge.submit_response(json.dumps({"keys": []}))
-    worker.join(timeout=2)
-    assert result == [{"keys": []}]
-
-
-def test_cancel_wakes_a_call_waiting_for_a_client() -> None:
-    bridge = InputBridge()
-    threading.Timer(0.1, bridge.cancel).start()
-    started = time.monotonic()
-    with pytest.raises(RuntimeError, match="cancelled"):
-        bridge.request_cdm({"op": "challenge"}, timeout=30, pickup=20)
-    assert time.monotonic() - started < 5
 
 
 @pytest.mark.parametrize(

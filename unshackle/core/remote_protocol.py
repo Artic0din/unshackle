@@ -2,12 +2,12 @@
 
 ``dl --remote`` (:mod:`unshackle.core.remote_service`) and the server (:mod:`unshackle.core.api`) both read this
 record. Titles, tracks and DRM keep the form of :mod:`unshackle.core.wire`, and ``dl_params`` that of
-:mod:`unshackle.core.dl_options`. Every name and value here is on the wire, so a change must stay readable by an
-older peer.
+:mod:`unshackle.core.dl_options`. Every name and value here is on the wire.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
 from typing import Any, NotRequired, TypedDict, TypeVar
@@ -25,7 +25,7 @@ SAMPLES_ROUTE = SESSION_ROUTE + "/samples"
 LICENSE_ROUTE = SESSION_ROUTE + "/license"
 KEYS_ROUTE = SESSION_ROUTE + "/keys"
 BAD_KEY_ROUTE = SESSION_ROUTE + "/keys/bad"
-LOGS_ROUTE = SESSION_ROUTE + "/logs"
+RELEASE_ROUTE = SESSION_ROUTE + "/release"
 PROMPT_ROUTE = SESSION_ROUTE + "/prompt"
 CHANNEL_ROUTE = SESSION_ROUTE + "/channel"
 
@@ -34,7 +34,10 @@ CHANNEL_SESSION_GONE = 4404
 
 
 class AuthStatus(StrEnum):
-    """Authentication lifecycle states for a remote session, as the ``status`` of a prompt reply."""
+    """Authentication lifecycle states for a remote session, as the ``status`` of a session channel message.
+
+    ``pending_input`` is only the status of a prompt route reply, while an ask waits for its answer.
+    """
 
     AUTHENTICATING = "authenticating"
     PENDING_INPUT = "pending_input"
@@ -52,6 +55,7 @@ class APIErrorCode(str, Enum):
 
     AUTH_FAILED = "AUTH_FAILED"
     FORBIDDEN = "FORBIDDEN"
+    CLIENT_OUTDATED = "CLIENT_OUTDATED"
     SERVER_CDM_CAPPED = "SERVER_CDM_CAPPED"
     GEOFENCE = "GEOFENCE"
 
@@ -123,6 +127,11 @@ class ClientInfo(TypedDict):
 DEVICE_FACT_TYPES = (str, int, float, bool, type(None))
 
 
+def is_preference(value: Any) -> bool:
+    """True for a value that a remote client sends in its ``preferences`` block: a string, a number or a boolean."""
+    return isinstance(value, (str, int, bool)) or (isinstance(value, float) and math.isfinite(value))
+
+
 class ClientPlugin(TypedDict, total=False):
     """A DRM plugin of a remote client: its version, and the facts of the plugin device the client licenses with."""
 
@@ -150,7 +159,6 @@ class SessionCreate(ClientLogin, total=False):
     server_cdm: bool
     cdm_type: str
     cdm_security_level: int
-    cdm_relay: bool
     cdm_system_id: int
     cdm_device_type: str
     service_config: dict[str, Any]
@@ -166,7 +174,7 @@ class SessionCreate(ClientLogin, total=False):
 
 
 class SessionCreated(TypedDict, total=False):
-    """The reply to a remote session creation. An older server leaves out the licensing fields."""
+    """The reply to a remote session creation."""
 
     session_id: str
     service: str
@@ -196,7 +204,7 @@ class Licensor(StrEnum):
 class LicensingMode:
     """Who licenses a remote session, its licence cap and its access to the server vault, fixed at session create.
 
-    Only a client-device session, lent or not, can read the server vault. The wire keeps the older fields
+    Only a client-device session, lent or not, can read the server vault. On the wire it is the fields
     ``server_cdm``, ``server_cdm_max_height``, ``server_vault`` and ``server_device``.
     """
 
@@ -289,10 +297,10 @@ class TracksReply(TypedDict, total=False):
     session_headers: dict[str, str]
     session_cookies: dict[str, str]
     session_cookie_jar: list[dict[str, Any]]
-    server_cdm: bool | None
     server_cdm_type: str
     sample_decrypt_tracks: list[str]
     fairplay_bridge: bool
+    license_first: bool
 
 
 class SegmentsRequest(TypedDict):
@@ -348,6 +356,13 @@ class BadKeyReport(TypedDict):
     key: str
 
 
+class PlaybackRelease(TypedDict):
+    """The title whose playback the client ended, and how: ``completed``, ``cancelled`` or ``failed``."""
+
+    title_id: str
+    outcome: str
+
+
 class TrackKeys(TypedDict):
     track_id: str
     keys: dict[str, str]
@@ -358,19 +373,24 @@ class PromptReply(TypedDict, total=False):
 
     ``approval`` is the device approval the login shows (``ApprovalNotice.to_dict()``): transient, never logged.
     ``authentication`` is the redacted login lifecycle state (``AuthenticationObservation.to_dict()``).
+    ``ask_id`` names the prompt, or the CDM call when there is one, that the client answers.
     """
 
     status: str
     prompt: str | None
     qr: str
     cdm_call: dict[str, Any]
+    ask_id: str
     error: str
     approval: dict[str, str]
     authentication: dict[str, Any]
 
 
 class PromptAnswer(TypedDict):
+    """The client's answer; ``ask_id`` is the one its prompt reply gave, and an older client sends none."""
+
     response: str
+    ask_id: NotRequired[str]
 
 
 class LogRecord(TypedDict):
@@ -381,12 +401,6 @@ class LogRecord(TypedDict):
     message: str
     ts: float
     qr: NotRequired[str]
-
-
-class LogsReply(TypedDict):
-    session_id: str
-    logs: list[LogRecord]
-    last_seq: int
 
 
 class TitlesReply(TypedDict):
@@ -427,7 +441,7 @@ class ChannelPrompt(TypedDict):
 
 
 class ChannelCdmCall(TypedDict):
-    """A call the service makes on the client's CDM, in the shape of the prompt route's ``cdm_call``."""
+    """A call the service makes on the client's CDM."""
 
     type: str
     id: str
@@ -435,7 +449,7 @@ class ChannelCdmCall(TypedDict):
 
 
 class ChannelLog(LogRecord):
-    """One service log record, as the logs route gives it."""
+    """One service log record."""
 
     type: str
 
@@ -486,7 +500,5 @@ class SessionInfo(TypedDict, total=False):
     service: str
     auth_only: bool
     valid: bool
-    expires_in: int
-    draining: bool
     track_count: int
     title_count: int

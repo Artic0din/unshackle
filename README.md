@@ -73,6 +73,6 @@ license, appears to be the cap. Before concluding any service needs a
 stronger device, check whether the manifest or the endpoint's device
 expectations are what actually limit quality.
 
-## License
+## Licence
 
 [GPL-3.0](LICENSE). Do not use unshackle for content you do not have the rights to. Keep the core free and open. Keep service code private. Be kind.

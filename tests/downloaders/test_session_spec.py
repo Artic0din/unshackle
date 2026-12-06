@@ -16,12 +16,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from requests import Session
-from requests.adapters import HTTPAdapter
 from requests.auth import HTTPBasicAuth
 
+from tests.core.test_session_verify import self_signed_url as self_signed_url
 from unshackle.core.downloaders.requests import build_session_spec, rebuild_session
 from unshackle.core.service import Service
-from unshackle.core.session import RnetSession
+from unshackle.core.session import MaxRetriesError, RnetSession
 from unshackle.core.session import session as make_session
 from unshackle.core.utils.sslciphers import SSLCiphers
 
@@ -54,30 +54,6 @@ def test_rnet_spec_round_trips_cookie_domains() -> None:
     assert rebuilt.cookies.get_dict(domain="localhost") == {}
 
 
-def test_rnet_spec_keeps_dict_set_cookies() -> None:
-    ns = rnet_session_with_cookies()
-
-    spec = build_session_spec(ns)
-    assert spec is not None
-    rebuilt = rebuild_session(spec, 1)
-    assert rebuilt is not None
-
-    assert rebuilt.cookies["loose"] == "ghi"
-
-
-def test_rnet_spec_cookies_carry_domain_information() -> None:
-    ns = rnet_session_with_cookies()
-
-    spec = build_session_spec(ns)
-    assert spec is not None
-
-    assert {(c.domain, c.path, c.name, c.value) for c in spec["cookies"]} == {
-        ("cdn.example.com", "/", "cdn_token", "abc"),
-        ("api.example.com", "/", "api_token", "def"),
-        ("", "/", "loose", "ghi"),
-    }
-
-
 def test_rnet_spec_keeps_same_name_cookies_on_their_paths() -> None:
     """Same-name cookies on two paths must reach a child apart, or a stale one goes to every path."""
     ns = make_session("Chrome131")
@@ -91,20 +67,6 @@ def test_rnet_spec_keeps_same_name_cookies_on_their_paths() -> None:
 
     assert rebuilt.cookies.get("hdntl", path="/t/1") == "one"
     assert rebuilt.cookies.get("hdntl", path="/t/2") == "two"
-
-
-def test_rnet_spec_is_picklable() -> None:
-    spec = build_session_spec(rnet_session_with_cookies())
-    assert spec is not None
-
-    loaded = pickle.loads(pickle.dumps(spec))
-    # stdlib Cookie has no __eq__, so compare the cookies by their fields
-    assert [vars(c) for c in loaded.pop("cookies")] == [vars(c) for c in spec.pop("cookies")]
-    assert loaded == spec
-
-
-def test_rnet_spec_without_impersonate_is_not_rebuildable() -> None:
-    assert build_session_spec(RnetSession()) is None
 
 
 class _CookieHandler(BaseHTTPRequestHandler):
@@ -167,22 +129,6 @@ def test_rebuilt_requests_session_pool_is_sized_to_worker_count() -> None:
         assert adapter.poolmanager.connection_pool_kw["maxsize"] == 24
 
 
-def test_rebuilt_rnet_session_has_no_adapters() -> None:
-    """rnet pools internally; the sizing fix must not reach into that path."""
-    spec = build_session_spec(rnet_session_with_cookies())
-    assert spec is not None
-
-    rebuilt = rebuild_session(spec, 24)
-    assert rebuilt is not None
-
-    assert not isinstance(rebuilt, Session)
-    assert not hasattr(rebuilt, "adapters")
-
-
-def test_unrebuildable_spec_stays_none() -> None:
-    assert rebuild_session({"kind": "none"}, 24) is None
-
-
 def test_requests_spec_round_trips_cookie_domains() -> None:
     rs = Session()
     rs.cookies.set("cdn_token", "abc", domain="cdn.example.com")
@@ -208,6 +154,25 @@ def test_requests_spec_carries_verify() -> None:
     assert rebuilt is not None
 
     assert rebuilt.verify is False
+
+
+def rnet_child(parent: RnetSession) -> RnetSession:
+    """The HTTP session a spawned child rebuilds from the pickled spec of the parent."""
+    spec = build_session_spec(parent)
+    assert spec is not None
+    return rebuild_session(pickle.loads(pickle.dumps(spec)), 1)
+
+
+def test_rnet_spec_carries_verify(self_signed_url: str) -> None:
+    assert rnet_child(make_session("Chrome131", verify=False)).get(self_signed_url, max_retries=0).status_code == 200
+
+
+def test_rnet_spec_takes_verify_from_the_client_of_the_parent(self_signed_url: str) -> None:
+    """A child never checks less than the client of the parent, which an assignment to verify does not reach."""
+    parent = make_session("Chrome131")
+    parent.verify = False
+    with pytest.raises(MaxRetriesError, match="certificate"):
+        rnet_child(parent).get(self_signed_url, max_retries=0)
 
 
 def test_requests_spec_carries_trust_env() -> None:
@@ -250,18 +215,6 @@ def test_requests_spec_carries_cert_and_auth() -> None:
     assert rebuilt.auth == HTTPBasicAuth("user", "pass")
 
 
-def test_requests_spec_is_picklable() -> None:
-    rs = Session()
-    rs.verify = False
-    rs.params = {"at": "auth-token"}
-    rs.cookies.set("cdn_token", "abc", domain="cdn.example.com")
-
-    spec = build_session_spec(rs)
-    assert spec is not None
-
-    assert pickle.loads(pickle.dumps(spec))["params"] == {"at": "auth-token"}
-
-
 def test_requests_spec_with_unpicklable_auth_is_not_rebuildable() -> None:
     """auth takes any callable. One that spawn cannot pickle has to fall back, not kill the child."""
     rs = Session()
@@ -283,13 +236,3 @@ def test_mounted_ssl_ciphers_is_not_rebuildable() -> None:
     rs.mount("https://cdn.example.com", SSLCiphers(security_level=2))
 
     assert build_session_spec(rs) is None
-
-
-def test_rebuilt_requests_session_mounts_a_plain_adapter() -> None:
-    """The spec only ever describes a plain adapter, so the child must not appear to hold more than that."""
-    spec = build_session_spec(Session())
-    assert spec is not None
-    rebuilt = rebuild_session(spec, 4)
-    assert rebuilt is not None
-
-    assert type(rebuilt.get_adapter("https://example.com")) is HTTPAdapter

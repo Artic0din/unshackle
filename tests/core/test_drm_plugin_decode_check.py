@@ -92,10 +92,12 @@ def test_a_wrong_plugin_key_stops_the_track_and_leaves_no_output(server, tmp_pat
     assert memory.told == [(KID, WRONG)] and not memory.added
 
 
-def test_the_right_plugin_key_keeps_a_track_that_decodes(server, tmp_path, monkeypatch) -> None:
-    track = download(server, tmp_path, monkeypatch, KEY, MemoryVault(), vault=False)
+def test_the_right_plugin_key_keeps_a_track_that_decodes_and_reaches_the_vaults(server, tmp_path, monkeypatch) -> None:
+    memory = MemoryVault()
+    track = download(server, tmp_path, monkeypatch, KEY, memory, vault=False)
 
     assert track.path.read_bytes() == b"".join(PLAIN)
+    assert memory.added == {KID: KEY}
 
 
 def test_a_track_the_plugin_finish_leaves_unjudged_judges_and_copies_no_vault_key(

@@ -12,27 +12,32 @@ from m3u8 import M3U8
 
 from unshackle.core.cdm.choice import drm_system
 from unshackle.core.cdm.detect import cdm_system
-from unshackle.core.constants import DOWNLOAD_ALL_DRM, AnyTrack
-from unshackle.core.drm import DRM_T, PlayReady, Widevine, own_cipher
+from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY, AnyTrack
+from unshackle.core.drm import DRM_T, CustomDRM, PlayReady, Widevine, own_cipher
 from unshackle.core.manifests.hls import HLS
-from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, key_spans
+from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, key_spans, uri_key
 from unshackle.core.manifests.segment_pipeline import license_drm, licensing
 from unshackle.core.tracks.track import DownloadContext
 
 
-def segment_key(keys: list[m3u8.model.Key], cdm: object, drm_preference: str | None = None) -> m3u8.Key | None:
-    """The EXT-X-KEY of a span that unshackle uses, one the CDM can license first; None for METHOD=NONE."""
+def segment_key(keys: list[m3u8.model.Key], cdm: object, drm_preference: str | None, fmp4: bool) -> m3u8.Key | None:
+    """The EXT-X-KEY of a span that unshackle uses, one the CDM can license first; None for METHOD=NONE.
+
+    `fmp4` is true for a span with an init segment (see `HLS.get_supported_key`).
+    """
     if cdm and (cdm_keys := HLS.filter_keys_for_cdm(keys, cdm, drm_preference)):
-        return HLS.get_supported_key(cdm_keys)
-    return HLS.get_supported_key(keys)
+        return HLS.get_supported_key(cdm_keys, fmp4)
+    return HLS.get_supported_key(keys, fmp4)
 
 
 @dataclass
 class HlsKeyPlan:
     """Which EXT-X-KEY tag, Key ID and DRM decrypt each keyed span of the wanted segments of an HLS track.
 
-    `keys` maps the start of each keyed span to its EXT-X-KEY tag. `drm` is the DRM in force before the first
-    tag: the track's own DRM or a FairPlay bridge stub, until `license` puts the DRM of the first tag in its place.
+    `keys` maps the start of each keyed span to its EXT-X-KEY tag, and the start of each untagged span to None when a
+    later span has a tag, so the download keeps each span of that clear lead out of every decrypt pass. `drm` is the DRM
+    in force before the first tag: the track's own DRM or a FairPlay bridge stub, until `license` puts the DRM of
+    the first tag in its place.
     Each pair of tag and init Key ID gets one DRM and one licence.
     """
 
@@ -59,7 +64,8 @@ class HlsKeyPlan:
         """The plan of `wanted_segments`, which bridges a track with no DRM when `bridge` is true.
 
         A bridged track, or one whose own DRM stands in, loses the EXT-X-KEY tags of `manifest`, and the bridge stub
-        becomes its DRM. Raises NotImplementedError for a keyed span with no EXT-X-KEY tag that unshackle can use.
+        becomes its DRM. Wanted segments that all come before the first EXT-X-KEY are clear: the track loses a DRM that
+        is not a plugin's. Raises NotImplementedError for a keyed span with no EXT-X-KEY tag that unshackle can use.
         """
         log = logging.getLogger("HLS")
         drm = track.get_drm_for_cdm(cdm) if track.drm else None
@@ -79,7 +85,17 @@ class HlsKeyPlan:
             log.debug(f"{track.id}: its key tags name key systems unshackle cannot license, using the DRM of the track")
 
         spans = key_spans(manifest, wanted_segments)
-        keys = {span.start: segment_key(span.keys, cdm, track.drm_preference) for span in spans if span.keys}
+        keys: dict[int, m3u8.model.Key | None] = {}
+        if any(span.keys for span in spans):
+            keys = {
+                span.start: segment_key(span.keys, cdm, track.drm_preference, bool(span.init_section))
+                if span.keys
+                else None
+                for span in spans
+            }
+        elif any(manifest.keys) and not isinstance(drm, CustomDRM):
+            # every wanted segment comes before the first EXT-X-KEY, so it is clear, as in a download of all of them
+            drm = track.drm = None
         first_init = next((segment.init_section for segment in manifest.segments if segment.init_section), None)
         return cls(track, session, read_init, spans, keys, drm, first_init)
 
@@ -121,7 +137,7 @@ class HlsKeyPlan:
 
         The DRM of the first EXT-X-KEY tag replaces the track's DRM and keeps its content keys; under --all-drm the
         tag of the other system joins it. Without an EXT-X-KEY tag it licenses the track's own DRM, a bridge stub once
-        per Key ID.
+        per Key ID. Like `license_later`, a licence-only run fetches no AES-128 or SAMPLE-AES key.
         """
         span = next((span for span in self.spans if self.keys.get(span.start)), None)
         if span is None:
@@ -131,6 +147,10 @@ class HlsKeyPlan:
             return
         key = self.keys[span.start]
         assert key is not None
+        if DOWNLOAD_LICENCE_ONLY.is_set() and uri_key(key):
+            self.drm = None
+            self.track.drm = []
+            return
         kid = self.kid(key, span.init_section)
         drm, _ = self.key_drm(key, kid)
         if isinstance(drm, (Widevine, PlayReady)):
@@ -148,11 +168,11 @@ class HlsKeyPlan:
     def license_later(self, ctx: DownloadContext) -> None:
         """License each later pair of EXT-X-KEY tag and init Key ID once.
 
-        It fetches no AES-128 key: a licence-only run needs none.
+        It fetches no AES-128 or SAMPLE-AES key: a licence-only run needs none.
         """
         for span in self.spans:
             key = self.keys.get(span.start)
-            if key is None or key.method == "AES-128":
+            if key is None or uri_key(key):
                 continue
             kid = self.kid(key, span.init_section)
             drm, new = self.key_drm(key, kid)
@@ -203,3 +223,19 @@ class HlsKeyPlan:
             return False
         span = self.spans[0]
         return own_cipher(self.drm) or (bool(span.init_section) and (not span.keys or self.first is not None))
+
+    def probe_eligible(self, wanted_segments: list[Any]) -> bool:
+        """Whether the pre-download key probe can judge the track's keys on its first segments.
+
+        It needs what `single_init` needs, or one init segment over every wanted segment, with no discontinuity and
+        exactly one span under an EXT-X-KEY tag: a clear lead or tail under the same init segment is fine, as the
+        probe skips a fragment with no encrypted sample. Per-segment decryption and the rolling merge still need
+        `single_init`.
+        """
+        if self.single_init(wanted_segments):
+            return True
+        if any(segment.discontinuity for segment in wanted_segments[1:]):
+            return False
+        init = self.spans[0].init_section if self.spans else None
+        encrypted = [span for span in self.spans if self.keys.get(span.start)]
+        return bool(init) and len(encrypted) == 1 and all(span.init_section == init for span in self.spans)

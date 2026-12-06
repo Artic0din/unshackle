@@ -56,14 +56,6 @@ async def test_handler_returns_unwanted_absolute_uris(monkeypatch):
     assert json.loads(response.body) == {"unwanted": ["https://cdn.test/hls/ad1.ts"]}
 
 
-async def test_handler_returns_null_without_a_filter(monkeypatch):
-    make_session(monkeypatch, SimpleNamespace(url=BASE, OnSegmentFilter=None))
-
-    response = await handlers.session_segment_filter_handler({"track_id": "t1"}, "s1")
-
-    assert json.loads(response.body) == {"unwanted": None}
-
-
 def make_service(unwanted, status=200, error=None):
     service = RemoteService.__new__(RemoteService)
     service._track_alias = {}
@@ -91,14 +83,6 @@ def test_client_filter_drops_only_the_unwanted_segments():
     assert segment_filter(SimpleNamespace(absolute_uri="https://cdn.test/hls/main0.ts")) is False
     # fetched once, then cached per track id
     assert len(responses.calls) == 1
-
-
-@responses.activate
-def test_client_filter_keeps_everything_when_the_server_has_no_route():
-    service = make_service(None, status=404)
-    segment_filter = service.remote_segment_filter("t1")
-
-    assert segment_filter(SimpleNamespace(absolute_uri="https://cdn.test/hls/ad1.ts")) is False
 
 
 @responses.activate

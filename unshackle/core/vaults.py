@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import inspect
 import logging
 import time
@@ -5,14 +7,19 @@ from collections.abc import Collection, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from functools import partial
 from threading import Lock
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import UUID
 
 from unshackle.core.config import config
 from unshackle.core.utilities import get_debug_logger, import_module_by_path
-from unshackle.core.vault import UNREACHABLE, RateLimited, Refused, Vault, brief, is_null_key
+from unshackle.core.vault import GENERIC, UNREACHABLE, RateLimited, Refused, Vault, brief, is_null_key
+
+if TYPE_CHECKING:
+    from unshackle.core.constants import AnyTrack
+    from unshackle.core.remote_service import ServerVault
 
 log = logging.getLogger(__name__)
+download_log = logging.getLogger("download")
 
 VAULTS = sorted(
     (path for path in config.directories.vaults.glob("*.py") if path.stem.lower() != "__init__"), key=lambda x: x.stem
@@ -32,12 +39,15 @@ class KeySource(Protocol):
 
 
 class Vaults:
-    """The key vaults of a run, and the ledger of where each content key in use came from.
+    """The key vaults of a run, and its key ledger: where each content key in use came from, and what follows.
 
-    A source offers a content key (``get_key``, ``offer``, ``supplied``). A decode then proves it
-    (``proven``) or proves it wrong (``flag_bad_key``), or a CDM licenses it (``licensed``). From these
-    events the ledger decides which vault hears of a bad pair, and when.
+    A source gives a content key (``get_key``, ``supplied``, ``offer``). A decode proves it (``proven``) or
+    proves it wrong (``flag_bad_key``), a licence returns keys (``licensed``) or a key for a dropped pair
+    (``relicensed``). The ledger decides which vault hears of each, and writes in order on one class-level vault
+    writer thread; ``wait_writes`` waits for them.
     """
+
+    WRITER = ThreadPoolExecutor(1, thread_name_prefix="vault-writer")
 
     def __init__(self, service: str | None = None) -> None:
         self.service = service or ""
@@ -49,6 +59,7 @@ class Vaults:
         self.failed: set[tuple[str, str]] = set()
         self.unreachable: set[Vault] = set()
         self.unreported: dict[tuple[UUID | str, str], KeySource] = {}
+        self.tally: tuple[set[UUID], int] | None = None
         self.lock = Lock()
 
     def __iter__(self) -> Iterator[Vault]:
@@ -67,18 +78,36 @@ class Vaults:
             kwargs["timeout"] = config.vault_timeout
         self.vaults.append(module(**kwargs))
 
+    @property
+    def tags(self) -> tuple[str, ...]:
+        """The tables a lookup reads, in order: the service's own, then the generic one."""
+        return (self.service,) if self.service.lower() == GENERIC else (self.service, GENERIC)
+
     def get_key(self, kid: UUID | str) -> tuple[str | None, KeySource | None]:
         """Get Key from the first Vault it can by KID (Key ID) and Service.
+
+        A miss in the service table of every vault repeats the lookup in the generic table, so a
+        service's own content key always wins over a generic one.
+        """
+        for service in self.tags:
+            key, source = self._get_key(kid, service)
+            if key:
+                return key, source
+        return None, None
+
+    def _get_key(self, kid: UUID | str, service: str) -> tuple[str | None, KeySource | None]:
+        """Get Key from the first Vault it can by KID (Key ID) in the table of ``service``.
 
         Local vaults go first, one at a time: a hit there costs nothing and skips the network.
         A remote answer kept from an earlier call comes next, so a retry after a flagged pair
         reuses it instead of querying again. The remaining vaults then run at the same time,
-        and the first one with the content key wins.
+        and the first one with the content key wins. Only service-table answers are kept, so a
+        generic one cannot hide a service key that a licence stores later in the run.
         """
         local = [v for v in self.vaults if v.local]
         remote = [v for v in self._live() if not v.local]
         for vault in local:
-            key = self._query_vault(vault, kid)
+            key = self._query_vault(vault, kid, service)
             if key:
                 return self.supplied(kid, key, vault)
         with self.lock:
@@ -90,9 +119,10 @@ class Vaults:
             return None, None
         pool = ThreadPoolExecutor(len(remote))
         try:
-            futures = {pool.submit(self._query_vault, vault, kid): vault for vault in remote}
+            futures = {pool.submit(self._query_vault, vault, kid, service): vault for vault in remote}
             for future, vault in futures.items():
-                future.add_done_callback(partial(self.remember_candidate, kid, vault))
+                if service == self.service:
+                    future.add_done_callback(partial(self.remember_candidate, kid, vault))
             for future in as_completed(futures):
                 key = future.result()
                 if key:
@@ -136,18 +166,18 @@ class Vaults:
             return (kid, key) in self.flagged
 
     def is_flagged(self, kid: UUID | str, key: str) -> bool:
-        """True when a local vault has flagged the KID:KEY as wrong."""
-        return any(v.is_bad_key(kid, key) for v in self.vaults if v.local)
+        """True when a decode in this run or a local vault has flagged the KID:KEY as wrong."""
+        return self.proved_wrong(kid, key) or any(v.is_bad_key(kid, key) for v in self.vaults if v.local)
 
-    def _query_vault(self, vault: Vault, kid: UUID | str) -> str | None:
-        """Ask one vault for a content key. A failure logs a warning and returns None.
+    def _query_vault(self, vault: Vault, kid: UUID | str, service: str) -> str | None:
+        """Ask one vault for a content key in the table of ``service``. A failure logs a warning and returns None.
 
         A flagged pair counts as no content key, so no vault can serve one again.
         """
         dl = get_debug_logger()
         start = time.monotonic()
         try:
-            key = vault.get_key(kid, self.service)
+            key = vault.get_key(kid, service)
         except (PermissionError, NotImplementedError):
             return None
         except Exception as e:
@@ -158,6 +188,7 @@ class Vaults:
                     vault.name,
                     "get_key",
                     kid=str(kid),
+                    service=service,
                     reachable=False,
                     error=e,
                     duration_ms=round((time.monotonic() - start) * 1000, 1),
@@ -173,15 +204,24 @@ class Vaults:
                 vault.name,
                 "get_key",
                 kid=str(kid),
+                service=service,
                 key_found=found,
                 reachable=True,
                 duration_ms=round((time.monotonic() - start) * 1000, 1),
             )
         return key if found else None
 
-    def flag_bad_key(self, kid: UUID | str, key: str) -> None:
+    def flag_bad_key(self, kid: UUID | str, key: str, licence: bool = False) -> None:
         """Flag a KID:KEY in every local vault. A failed decode is no proof, so the remote vault that
-        served it hears of it from ``proven``, once another key replaced the pair, or at once when it sets ``report_now``."""
+        served it hears of it from ``proven``, once another key replaced the pair, or at once when it sets ``report_now``.
+
+        The flag of a ``licence`` content key goes through the vault writer, after the licence's own write of the pair.
+        """
+        if licence:
+            with self.lock:
+                self.flagged.add((kid, key))
+            self._write(partial(self.flag_bad_key, kid, key))
+            return
         with self.lock:
             self.flagged.add((kid, key))
             source = self.sources.pop(kid, None)
@@ -195,13 +235,31 @@ class Vaults:
         if remote and remote.report_now:
             self._tell(remote, kid, key, name)
 
-    def proven(self, content_keys: dict[UUID | str, str], checked: dict[UUID, KeySource]) -> None:
-        """A track decrypted with ``content_keys``, and a decode check passed the content key of each KID in ``checked``.
+    def proven(
+        self,
+        content_keys: dict[UUID, str],
+        checked: dict[UUID, KeySource | None],
+        track: AnyTrack | None = None,
+        server_vault: ServerVault | None = None,
+    ) -> None:
+        """``track`` decrypted with ``content_keys`` and proved the content key of each KID in ``checked``, with its vault or None for a licence.
 
-        Each checked pair goes to the vaults other than the source ``checked`` names, unless a decode
-        proved it wrong since. Each remote vault whose flagged pair ``content_keys`` replaced with
-        another key now hears of it.
+        Each proven vault key goes to the other vaults, unless a decode proved it wrong since, and each remote
+        vault whose flagged pair ``content_keys`` replaced with another key hears of it. With a ``track``, the
+        ``server_vault`` gets every proven key that is not null and that it did not supply.
         """
+        vault_keys = {kid: source for kid, source in checked.items() if source is not None}
+        self._write(partial(self._proven, cast(dict[UUID | str, str], dict(content_keys)), vault_keys))
+        if track is not None and server_vault is not None:
+            sent = {
+                kid: key
+                for kid, key in content_keys.items()
+                if kid in checked and checked[kid] is not server_vault and not is_null_key(key)
+            }
+            if sent:
+                self._send(sent, track, server_vault)
+
+    def _proven(self, content_keys: dict[UUID | str, str], checked: dict[UUID, KeySource]) -> None:
         for proven_kid, source in checked.items():
             if not self.proved_wrong(proven_kid, content_keys[proven_kid]):
                 self.add_key(proven_kid, content_keys[proven_kid], excluding=source)
@@ -227,15 +285,85 @@ class Vaults:
 
     def clear_licensed_flags(self, content_keys: dict[UUID, str]) -> list[UUID]:
         """Unflag each pair a licence returned, since the decode check was wrong. Returns their KIDs."""
-        cleared = [kid for kid, key in content_keys.items() if self.proved_wrong(kid, key) or self.is_flagged(kid, key)]
+        cleared = [kid for kid, key in content_keys.items() if self.is_flagged(kid, key)]
         for kid in cleared:
             self.unflag_bad_key(kid, content_keys[kid])
         return cleared
 
-    def licensed(self, content_keys: dict[UUID, str]) -> int:
-        """A CDM licensed ``content_keys``: unflag each flagged pair, then store them all. Returns the number of vaults that stored them."""
-        self.clear_licensed_flags(content_keys)
-        return self.add_keys(cast(dict[UUID | str, str], content_keys))
+    def licensed(
+        self, content_keys: dict[UUID, str], track: AnyTrack | None = None, server_vault: ServerVault | None = None
+    ) -> None:
+        """A licence returned ``content_keys``: unflag each flagged pair, then store them all; with a ``track``, the ``server_vault`` gets them too."""
+        content_keys = dict(content_keys)
+        self._write(partial(self._store, content_keys))
+        self._send(content_keys, track, server_vault)
+
+    def _send(self, content_keys: dict[UUID, str], track: AnyTrack | None, server_vault: ServerVault | None) -> None:
+        """Queue the push of the content keys of ``track`` to the server's vaults over --remote."""
+        if track is not None and server_vault is not None:
+            self._write(partial(server_vault.add_keys, self.service, cast(dict[UUID | str, str], content_keys), track))
+
+    def _store(self, content_keys: dict[UUID, str]) -> None:
+        """Clear the flags on the pairs of a licence, store its content keys in every vault and count them for ``wait_writes``."""
+        if not content_keys:
+            return
+        self.clear_licensed_flags(content_keys)  # a run without vaults still holds its own flags
+        if not self.vaults:
+            return
+        stored = self.add_keys(cast(dict[UUID | str, str], content_keys))
+        kids, least = self.tally or (set(), stored)
+        self.tally = (kids | content_keys.keys(), min(least, stored))
+
+    def relicensed(
+        self,
+        dropped: dict[UUID, str],
+        content_keys: dict[UUID, str],
+        sources: dict[UUID, KeySource],
+        store: bool = True,
+    ) -> None:
+        """A licence ran again for the ``dropped`` pairs and gave ``content_keys``; settle each dropped pair against its new key.
+
+        The same key with no vault on record proves the decode check wrong: warn once, unflag and store it again.
+        A new content key that no local vault holds goes to the vaults. The same key again from its vault in ``sources`` raises ValueError.
+        Without ``store``, no content key goes to the vaults and no flag clears: the caller's decode check stores
+        and unflags the ones that pass.
+        """
+        for kid, key in dropped.items():
+            new = content_keys.get(kid)
+            if new is None:
+                continue
+            source = self.source_of(kid, new)
+            if source is None:
+                if new == key:
+                    if self.first(("licence", kid, key), self.warned):
+                        download_log.warning(f"Licence returned the same content key for KID {kid.hex}, keeping it")
+                    if store:
+                        self.unflag_bad_key(kid, key)
+                if store and (new == key or not self.held_locally(kid, new)):
+                    self.licensed({kid: new})
+            elif new == key and source is sources.get(kid):
+                raise ValueError(f"{key} from {sources[kid].name} was bad and no other source has the key")
+
+    def _write(self, write: Any) -> None:
+        """Queue a vault write on the one writer thread, so a track does not wait on it and writes keep their order."""
+        self.WRITER.submit(write).add_done_callback(self._report_write)
+
+    @staticmethod
+    def _report_write(future: Future) -> None:
+        if exc := future.exception():
+            download_log.error(f"Vault write failed: {exc!r}")
+
+    def _take_tally(self) -> tuple[set[UUID], int] | None:
+        tally, self.tally = self.tally, None
+        return tally
+
+    def wait_writes(self) -> None:
+        """Block until every queued vault write has run, then log the stored tally once."""
+        tally = self.WRITER.submit(self._take_tally).result()
+        if tally and tally[0]:
+            kids, stored = tally
+            count = len(kids)
+            download_log.info(f"Cached {count} Key{'' if count == 1 else 's'} to {stored}/{len(self.vaults)} Vaults")
 
     def unflag_bad_key(self, kid: UUID | str, key: str) -> None:
         """Remove a flag from every Vault."""
@@ -313,16 +441,17 @@ class Vaults:
 
     def held_locally(self, kid: UUID | str, key: str) -> bool:
         """True when a local vault already holds this KID:KEY."""
-        return any(self._query_vault(vault, kid) == key for vault in self.vaults if vault.local)
+        return any(self._query_vault(vault, kid, self.service) == key for vault in self.vaults if vault.local)
 
     def holds(self, kid: UUID | str) -> bool:
         """True when a local vault holds a content key for ``kid`` or cannot answer; a vault with no read access holds none.
 
-        A client may add a missing content key but never replace one, so a vault that cannot answer is not taken as empty.
+        A client may add a missing content key but never replace one, so a vault that cannot answer is not taken as empty,
+        and a generic content key, which a lookup serves when the service table misses, counts too.
         """
-        for vault in (v for v in self.vaults if v.local):
+        for vault, service in ((v, s) for v in self.vaults if v.local for s in self.tags):
             try:
-                if vault.get_key(kid, self.service):
+                if vault.get_key(kid, service):
                     return True
             except (PermissionError, NotImplementedError):
                 continue

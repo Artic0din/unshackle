@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from aiohttp import web
 
 from unshackle.commands import serve as serve_cmd
 from unshackle.core import config as config_module
+from unshackle.core.api.download_manager import DownloadQueueManager
 from unshackle.core.api.events import bus
 from unshackle.core.api.handlers import dashboard_authentication
 from unshackle.core.api.routes import setup_routes
@@ -20,6 +22,7 @@ from unshackle.core.config import config
 pytestmark = pytest.mark.unit
 
 LOG = logging.getLogger("serve")
+requests_downloader = importlib.import_module("unshackle.core.downloaders.requests")
 
 
 @pytest.fixture
@@ -121,13 +124,10 @@ async def test_reload_that_drops_the_dashboard_key_closes_its_routes(
     assert b"after" not in await asyncio.wait_for(stream.content.read(), 2)
 
 
-def test_reload_that_adds_a_dashboard_key_needs_a_restart(
-    running: tuple[web.Application, Path], caplog: pytest.LogCaptureFixture
-) -> None:
+def test_reload_with_a_limit_changes_the_job_share_only(running: tuple[web.Application, Path]) -> None:
     app, path = running
-    _write(path, users={"new": {"devices": ["dev"]}}, dashboard={"key": "dash"})
+    _write(path, users={"old": {"devices": ["dev"]}}, global_speed_limit="6M")
 
-    with caplog.at_level(logging.WARNING, logger=LOG.name):
-        assert _reload(app) is False
-    assert "restart" in caplog.text and "dashboard.key" in caplog.text
-    assert "dashboard" not in config.serve
+    assert _reload(app) is True
+    assert DownloadQueueManager(max_concurrent_downloads=2).worker_speed_limit() == 3_000_000
+    assert requests_downloader.speed_limiter is None

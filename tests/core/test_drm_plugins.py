@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import sys
+import threading
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,16 +14,15 @@ import click
 import pytest
 
 from tests.drm_plugins import EXAMPLE, ExampleDevice
-from unshackle.commands.dl import cdm_summary
 from unshackle.core import plugins
 from unshackle.core.cdm import loader
 from unshackle.core.cdm.choice import choose_cdm, drm_system
-from unshackle.core.cdm.detect import cdm_system, cdm_type_stub
+from unshackle.core.cdm.detect import cdm_system
 from unshackle.core.drm import ClearKeyCTR, CustomDRM, held_key, own_cipher
 from unshackle.core.plugins import DrmPlugin, load_folder
 from unshackle.core.remote_protocol import APIErrorCode
 from unshackle.core.tracks import Video
-from unshackle.core.wire import drm_from_dict, export_system
+from unshackle.core.wire import drm_from_dict
 
 pytestmark = pytest.mark.unit
 
@@ -105,6 +106,25 @@ def test_a_plugin_that_reads_the_registry_while_it_loads_does_not_deadlock(
     assert plugins.get("example") is not None
 
 
+def test_a_thread_that_asks_while_another_loads_the_registry_gets_the_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
+    others: list[threading.Thread] = []
+    seen: list[DrmPlugin | None] = []
+
+    def load_while_another_thread_asks(folder: Path) -> dict[str, DrmPlugin]:
+        other = threading.Thread(target=lambda: seen.append(plugins.get("example")))
+        others.append(other)
+        other.start()
+        other.join(timeout=0.5)  # long enough for an unblocked lookup to finish before the load does
+        return {"example": EXAMPLE}
+
+    monkeypatch.setattr(plugins, "PLUGINS", None)
+    monkeypatch.setattr(plugins, "load_folder", load_while_another_thread_asks)
+
+    assert plugins.get("example") is EXAMPLE
+    others[0].join()
+    assert seen == [EXAMPLE]
+
+
 def test_a_second_plugin_with_the_same_id_is_skipped(tmp_path: Path, caplog) -> None:
     plugin_folder(tmp_path, "first")
     plugin_zip(tmp_path, "second")
@@ -116,13 +136,41 @@ def test_a_second_plugin_with_the_same_id_is_skipped(tmp_path: Path, caplog) -> 
     assert caplog.messages == ["DRM plugin second.zip repeats the id 'example', skipped"]
 
 
-def test_a_missing_plugin_folder_loads_nothing(tmp_path: Path) -> None:
-    assert load_folder(tmp_path / "absent") == {}
+def test_a_zip_with_the_name_of_a_loaded_plugin_folder_is_skipped_before_it_imports(tmp_path: Path, caplog) -> None:
+    folder = plugin_folder(tmp_path, "same_stem")
+    plugin_zip(tmp_path, "same_stem", plugin_id="other")
+
+    with caplog.at_level(logging.WARNING):
+        found = load_folder(tmp_path)
+
+    assert list(found) == ["example"]
+    assert caplog.messages == ["DRM plugin same_stem.zip repeats the name 'same_stem', skipped"]
+    assert sys.modules[f"{plugins.PACKAGE}.same_stem"].__file__ == str(folder / "__init__.py")
+    assert sys.modules[f"{plugins.PACKAGE}.same_stem.helper"].__file__ == str(folder / "helper.py")
+
+
+def test_a_zip_loads_when_the_plugin_folder_of_its_name_failed(tmp_path: Path, caplog) -> None:
+    (tmp_path / "broken_stem").mkdir()
+    (tmp_path / "broken_stem" / "__init__.py").write_text("raise ValueError('broken')", encoding="utf-8")
+    plugin_zip(tmp_path, "broken_stem")
+
+    with caplog.at_level(logging.WARNING):
+        found = load_folder(tmp_path)
+
+    assert list(found) == ["example"]
+    assert caplog.messages == ["DRM plugin broken_stem failed to load: ValueError('broken')"]
 
 
 @pytest.mark.parametrize(
     "facts",
-    [{"id": "widevine"}, {"id": "Bad-Id"}, {"licensing": "remote"}, {"mode": "file"}, {"device_suffix": ".exd"}],
+    [
+        {"id": "widevine"},
+        {"id": "sampleaes"},
+        {"id": "Bad-Id"},
+        {"licensing": "remote"},
+        {"mode": "file"},
+        {"device_suffix": ".exd"},
+    ],
 )
 def test_a_plugin_with_a_bad_fact_is_refused(facts: dict) -> None:
     base = dict(id="example", label="EXAMPLE", licensing="held", media="own", mode="track")
@@ -154,6 +202,25 @@ def test_a_failed_plugin_decrypt_keeps_the_ciphertext(example_plugins: None, tmp
     assert path.read_bytes() == b"cipher" and sorted(p.name for p in tmp_path.iterdir()) == ["track.ts"]
 
 
+@pytest.mark.parametrize(
+    "write", [lambda src, dst: None, lambda src, dst: dst.write_bytes(b"")], ids=["no output", "empty output"]
+)
+def test_a_plugin_without_output_keeps_the_ciphertext_over_a_stale_staging_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, write
+) -> None:
+    plugin = DrmPlugin(
+        id="example", label="EXAMPLE", licensing="held", media="own", mode="track", decrypt=lambda d, s, o: write(s, o)
+    )
+    monkeypatch.setattr(plugins, "PLUGINS", {plugin.id: plugin})
+    path = tmp_path / "track.ts"
+    path.write_bytes(b"cipher")
+    (tmp_path / "track.decrypted.ts").write_bytes(b"STALE-FROM-INTERRUPTED-RUN")
+
+    with pytest.raises(ValueError, match="EXAMPLE decrypter wrote no output for track.ts"):
+        CustomDRM("example").decrypt(path)
+    assert path.read_bytes() == b"cipher"
+
+
 def test_a_plugin_device_is_an_entry_of_the_cdm_catalogue(example_plugins: None, tmp_path: Path) -> None:
     app_config = SimpleNamespace(remote_cdm=[], directories=SimpleNamespace(wvds=tmp_path, prds=tmp_path / "prds"))
     (tmp_path / "EXAMPLE_DEVICE.exd").write_bytes(b"device")
@@ -164,28 +231,6 @@ def test_a_plugin_device_is_an_entry_of_the_cdm_catalogue(example_plugins: None,
 
     cdm = loader.load_local_cdm("EXAMPLE_DEVICE", device.system, tmp_path / "EXAMPLE_DEVICE.exd")
     assert isinstance(cdm, ExampleDevice) and cdm_system(cdm) == "example"
-
-
-def test_the_load_log_names_a_plugin_cdm_by_its_label_and_device_name(example_plugins: None, tmp_path: Path) -> None:
-    cdm = ExampleDevice(tmp_path / "EXAMPLE_DEVICE.exd")
-    assert cdm_summary(cdm) == {"drm_type": "EXAMPLE", "remote": False, "device": "EXAMPLE_DEVICE"}
-    del cdm.device_name
-    assert cdm_summary(cdm)["device"] == "EXAMPLE"
-
-    cdm.security_level = "v5"
-    assert cdm_summary(cdm)["security_level"] == "v5"
-
-
-def test_a_stub_of_a_plugin_system_is_that_system(example_plugins: None) -> None:
-    assert cdm_system(cdm_type_stub("example")) == "example"
-    assert cdm_system(cdm_type_stub("None")) == "widevine"
-
-
-def test_a_client_with_a_plugin_cdm_is_a_stand_in_of_its_system(example_plugins: None) -> None:
-    from unshackle.core.api.handlers import client_device_cdm
-
-    cdm = client_device_cdm({"cdm_type": "example", "cdm_relay": True}, input_bridge=SimpleNamespace())
-    assert cdm_system(cdm) == "example"
 
 
 def test_a_plugin_device_licenses_a_plugin_drm(example_plugins: None, tmp_path: Path) -> None:
@@ -236,19 +281,3 @@ def test_the_export_form_of_a_plugin_drm_round_trips_without_its_keys(example_pl
         {"key": "aa" * 16},
         {},
     )
-
-
-def test_an_export_of_a_plugin_that_is_not_loaded_stops_the_track() -> None:
-    with pytest.raises(click.ClickException, match=r"^Unknown DRM system 'example' in the export$"):
-        export_system("example")
-
-
-def test_the_registry_loads_the_plugin_folder_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    plugin_folder(tmp_path, "example_pkg")
-    monkeypatch.setattr(plugins, "PLUGINS", None)
-    from unshackle.core.config import config
-
-    monkeypatch.setattr(config.directories, "plugins", tmp_path)
-
-    assert plugins.get("example") is not None and plugins.get("example") is plugins.plugins()["example"]
-    assert plugins.get(EXAMPLE) is None

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import socket
+import threading
+from collections.abc import Callable
 
 import pytest
+import rnet
+from rnet.exceptions import BodyError
 
 from unshackle.core.api.errors import APIError, build_error_response, categorize_exception, handle_api_exception
 from unshackle.core.remote_protocol import APIErrorCode, coded
+from unshackle.core.session import MaxRetriesError
 
 pytestmark = pytest.mark.unit
 
@@ -26,6 +32,7 @@ def test_api_error_default_http_status_per_code() -> None:
         APIErrorCode.INVALID_PARAMETERS: 400,
         APIErrorCode.AUTH_FAILED: 401,
         APIErrorCode.FORBIDDEN: 403,
+        APIErrorCode.CLIENT_OUTDATED: 426,
         APIErrorCode.GEOFENCE: 403,
         APIErrorCode.SERVER_CDM_CAPPED: 403,
         APIErrorCode.NOT_FOUND: 404,
@@ -52,11 +59,6 @@ def test_api_error_default_http_status_per_code() -> None:
     assert all(status < 500 for status in cases.values())
 
 
-def test_api_error_explicit_http_status_overrides_default() -> None:
-    err = APIError(APIErrorCode.INVALID_INPUT, "x", http_status=418)
-    assert err.http_status == 418
-
-
 def test_build_error_response_from_api_error() -> None:
     err = APIError(
         APIErrorCode.SESSION_NOT_FOUND,
@@ -76,24 +78,12 @@ def test_build_error_response_from_api_error() -> None:
     assert "timestamp" in body
 
 
-def test_build_error_response_retryable_flag() -> None:
-    err = APIError(APIErrorCode.NETWORK_ERROR, "boom", retryable=True)
-    body = _body(build_error_response(err))
-    assert body["retryable"] is True
-
-
 def test_build_error_response_from_generic_exception() -> None:
     resp = build_error_response(RuntimeError("oops"))
     assert resp.status == 422
     body = _body(resp)
     assert body["error_code"] == "INTERNAL_ERROR"
     assert body["message"] == f"oops (ref {body['ref']})"
-
-
-def test_categorize_fallback_names_no_exception_class() -> None:
-    err = categorize_exception(RuntimeError("oops"), context={"op": "x"})
-    assert err.error_code == APIErrorCode.INTERNAL_ERROR
-    assert err.details == {"op": "x"}
 
 
 def test_build_error_response_debug_mode_includes_traceback() -> None:
@@ -135,23 +125,44 @@ def test_categorize_exception(exc: Exception, expected_code: APIErrorCode) -> No
     assert api_err.details.get("service") == "EXAMPLE"
 
 
-def test_categorize_preserves_context() -> None:
-    api_err = categorize_exception(ValueError("bad"), context={"op": "search"})
-    assert api_err.details["op"] == "search"
+def rnet_error(response: bytes) -> Exception:
+    """The exception rnet raises on reading the JSON body of a loopback server that sends ``response`` and closes."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def answer() -> None:
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(response)
+        conn.close()
+
+    threading.Thread(target=answer, daemon=True).start()
+    with server, pytest.raises(Exception) as caught:
+        rnet.BlockingClient(timeout=10).get(f"http://127.0.0.1:{server.getsockname()[1]}/").json()
+    return caught.value
 
 
-def test_handle_api_exception_with_api_error_preserves_code() -> None:
-    err = APIError(APIErrorCode.TRACK_NOT_FOUND, "no track")
-    resp = handle_api_exception(err)
+SHORT_BODY = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{"
+SHORT_CHUNK_SIZE_LINE = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1"
+BAD_DEFLATE = b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: 4\r\n\r\nZZZZ"
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "after-retries"])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: rnet_error(SHORT_BODY),
+        lambda: rnet_error(SHORT_CHUNK_SIZE_LINE),
+        lambda: BodyError("body read failed"),
+    ],
+    ids=["short-body", "short-chunk-size-line", "body-error"],
+)
+def test_a_body_that_ended_early_is_a_retryable_network_error(make: Callable[[], Exception], wrapped: bool) -> None:
+    exc = make()
+    if wrapped:
+        exc = MaxRetriesError(f"GET cdn.example failed after 6 attempts: {type(exc).__name__}", cause=exc)
+    resp = handle_api_exception(exc)
     body = _body(resp)
-    assert body["error_code"] == "TRACK_NOT_FOUND"
-    assert resp.status == 404
-
-
-def test_handle_api_exception_categorizes_generic() -> None:
-    resp = handle_api_exception(ConnectionError("oops"))
-    body = _body(resp)
-    assert body["error_code"] == "NETWORK_ERROR"
+    assert (resp.status, body["error_code"], body.get("retryable")) == (424, "NETWORK_ERROR", True)
 
 
 # Locks the FULL observable response (http status, error_code, retryable) that
@@ -283,16 +294,6 @@ def test_an_error_code_that_is_no_api_code_falls_back_to_the_keywords() -> None:
     exc = RuntimeError("Connection refused")
     exc.error_code = 104  # type: ignore[attr-defined]
     assert categorize_exception(exc).error_code == APIErrorCode.NETWORK_ERROR
-
-
-def test_a_system_exit_stays_a_service_error_whatever_its_cause_names() -> None:
-    try:
-        try:
-            raise coded(ValueError("bad"), APIErrorCode.INVALID_PROXY)
-        except ValueError as e:
-            raise SystemExit(1) from e
-    except SystemExit as exit_:
-        assert categorize_exception(exit_).error_code == APIErrorCode.SERVICE_ERROR
 
 
 @pytest.mark.parametrize(

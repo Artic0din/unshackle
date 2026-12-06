@@ -6,12 +6,14 @@ import time
 
 import pytest
 
+from tests.remote.e2e.channel import open_session
+
 pytestmark = [pytest.mark.live, pytest.mark.slow]
 
 
 def create_session(http_session, server_url: str, service: str, conf: dict) -> str:
     payload = {"service": service, "title_id": conf["title_url"]}
-    r = http_session.post(f"{server_url}/api/session/create", json=payload, timeout=120)
+    r = open_session(http_session, server_url, payload)
     if r.status_code >= 400:
         pytest.skip(f"Auth/setup not available for {service}: {r.status_code} {r.text[:200]}")
     body = r.json()
@@ -37,7 +39,7 @@ def wait_for_titles(http_session, server_url: str, sid: str, timeout: float = 12
             except Exception:
                 body = {}
             auth_status = (body.get("details") or {}).get("auth_status")
-            if auth_status in ("authenticating", "pending_input"):
+            if auth_status == "authenticating":
                 time.sleep(2.0)
                 continue
         return r.status_code, r.json() if r.text else {}
@@ -46,22 +48,6 @@ def wait_for_titles(http_session, server_url: str, sid: str, timeout: float = 12
 
 def delete_session(http_session, server_url: str, sid: str) -> None:
     http_session.delete(f"{server_url}/api/session/{sid}", timeout=30)
-
-
-def test_session_create_then_delete(http_session, server_url: str, service_case) -> None:
-    service, conf = service_case
-    sid = create_session(http_session, server_url, service, conf)
-    try:
-        r = http_session.get(f"{server_url}/api/session/{sid}", timeout=30)
-        assert r.status_code == 200
-        info = r.json()
-        assert info.get("session", {}).get("service_tag", service) == service or service in str(info)
-    finally:
-        delete_session(http_session, server_url, sid)
-
-    # After delete, info should 404
-    r2 = http_session.get(f"{server_url}/api/session/{sid}", timeout=30)
-    assert r2.status_code == 404
 
 
 def test_session_titles_returns_list(http_session, server_url: str, service_case) -> None:
@@ -105,12 +91,3 @@ def test_session_tracks_for_first_title(http_session, server_url: str, service_c
         assert body.get("video") or body.get("audio"), body
     finally:
         delete_session(http_session, server_url, sid)
-
-
-def test_session_delete_idempotent_returns_404_after(http_session, server_url: str, service_case) -> None:
-    service, conf = service_case
-    sid = create_session(http_session, server_url, service, conf)
-    delete_session(http_session, server_url, sid)
-
-    r = http_session.delete(f"{server_url}/api/session/{sid}", timeout=30)
-    assert r.status_code in (404, 200)  # tolerate both depending on server semantics

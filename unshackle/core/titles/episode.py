@@ -227,6 +227,10 @@ class Episode(Title):
             name=self.name or "",
         ).strip()
 
+    def folder_kind(self) -> str:
+        """The folder template kind of this episode: ``sports`` for a sport when that template is set, else ``series``."""
+        return "sports" if self.sport and config.folder_templates.get("sports") else "series"
+
     def get_filename(
         self,
         media_info: MediaInfo,
@@ -236,8 +240,8 @@ class Episode(Title):
         template_override: str | None = None,
     ) -> str:
         if folder:
-            sports = self.sport and bool(config.folder_templates.get("sports"))
-            template: str | None = config.get_folder_template("sports" if sports else "series")
+            sports = self.folder_kind() == "sports"
+            template: str | None = config.get_folder_template(self.folder_kind())
             if template:
                 # all parts of an episode land in the same season folder
                 context = self.build_template_context(media_info, show_service, include_part=False)

@@ -3,19 +3,21 @@
 Service threads (prompts, CDM calls, device approvals and login states in the input bridge, the session log
 mirror), the drain and the session store hand each message to the remote session's :class:`SessionChannel`. While
 the client holds the channel's WebSocket open, the channel sends the message at once. Otherwise the message waits
-where the polling routes read it (the input bridge, the log buffer of the remote session, the drain flag), as for a
-client without the channel.
+(in the input bridge, the log buffer of the remote session, the drain flag) until the client attaches the channel
+again; a prompt route of a sign-in client without the channel serves the input bridge's asks.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from unshackle.core.api.sanitize import sanitize_log
+from unshackle.core.api.session_log import MAX_RECORDS
 from unshackle.core.remote_protocol import (
     CHANNEL_SESSION_GONE,
     ChannelAnswer,
@@ -41,6 +43,10 @@ Message = (
     ChannelPrompt | ChannelCdmCall | ChannelLog | ChannelStatus | ChannelDrain | ChannelApproval | ChannelAuthentication
 )
 GONE = object()
+BEHIND = object()
+# Log messages a channel queues for a client that reads slower than the service logs; past it the server closes the
+# socket, and the client replays the rest from the session log buffer. It leaves room for that whole buffer on attach.
+LOG_QUEUE_LIMIT = 2 * MAX_RECORDS
 
 
 def drain_message(draining: bool) -> ChannelDrain:
@@ -67,6 +73,7 @@ class SessionChannel:
         self.queue: asyncio.Queue[Any] | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.ended = False
+        self.behind = False  # the socket's queue took its last log message, and closes the socket after it
         # the last approval and login state change of each kind, and the last one a socket wrote: while the two
         # differ, the client missed a change, and the next attach sends the current state, a clear too
         self.queued: dict[ChannelMessage, ChannelApproval | ChannelAuthentication] = {}
@@ -88,13 +95,29 @@ class SessionChannel:
         return True
 
     def offer(self, ask: Ask) -> bool:
-        """Send a prompt or CDM call that service code waits on; False when the polling routes must serve it."""
+        """Send a prompt or CDM call that service code waits on; False when the prompt routes must serve it."""
         return self.send(ask_message(ask))
 
     def log(self, record: LogRecord) -> None:
-        """Send one record of the service log mirror; the buffer keeps it for the logs route too."""
-        if self.queue is not None:
-            self.send(log_message(record))
+        """Send one record of the service log mirror; the buffer keeps it for the next attach too."""
+        loop, queue = self.loop, self.queue
+        if loop is None or queue is None:
+            return
+        with suppress(RuntimeError):  # the loop closed at server shutdown
+            loop.call_soon_threadsafe(self.queue_log, queue, log_message(record))
+
+    def queue_log(self, queue: asyncio.Queue[Any], message: ChannelLog) -> None:
+        """Queue a log message on the event loop; past LOG_QUEUE_LIMIT, close the socket after what waits instead.
+
+        The client reconnects with ``since`` and gets the rest from the session log buffer.
+        """
+        if queue is not self.queue or self.behind:
+            return
+        if queue.qsize() >= LOG_QUEUE_LIMIT:
+            self.behind = True
+            queue.put_nowait(BEHIND)
+            return
+        queue.put_nowait(message)
 
     def approval(self, approval: ApprovalNotice | None) -> None:
         """Send the device approval the remote session shows now, or None once it ends; the bridge keeps it too."""
@@ -115,7 +138,7 @@ class SessionChannel:
         """Attach *ws* until the client or the server closes it.
 
         The client first gets what it missed: the log records after *since*, a drain notice, the prompts and CDM
-        calls the polling routes did not serve, the device approval it shows and where the login stands (a clear of
+        calls the prompt routes did not serve, the device approval it shows and where the login stands (a clear of
         either that it missed too), then the login state. A log record can come twice; its ``seq`` tells the client.
         A close frame comes to the read loop only when the client starts the close; the loop of a socket that the
         server closes, or that the network loses, ends with another message.
@@ -125,7 +148,7 @@ class SessionChannel:
             return
         previous, left = self.ws, False
         queue: asyncio.Queue[Any] = asyncio.Queue()
-        self.loop, self.ws, self.queue = asyncio.get_running_loop(), ws, queue
+        self.loop, self.ws, self.queue, self.behind = asyncio.get_running_loop(), ws, queue, False
         session.presence.attached()
         backlog: list[Any] = []
         if session.log_buffer is not None:
@@ -174,6 +197,9 @@ class SessionChannel:
                     continue
                 if message is GONE:
                     await ws.close(code=CHANNEL_SESSION_GONE, message=b"session closed")
+                    return
+                if message is BEHIND:
+                    await ws.close(code=WSCloseCode.OK, message=b"too far behind, reconnect with since")
                     return
                 await ws.send_json(message)
                 if message["type"] in (ChannelMessage.APPROVAL, ChannelMessage.AUTHENTICATION):

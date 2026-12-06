@@ -24,6 +24,7 @@ from unshackle.core.console import console, prompt_user, publish_authentication,
 from unshackle.core.constants import DownloadCancelled
 from unshackle.core.credential import Credential
 from unshackle.core.launch import launch_keys
+from unshackle.core.notifications import notify_needs_auth
 from unshackle.core.proxies.resolve import pick_proxy
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.search_result import SearchResult
@@ -34,6 +35,7 @@ from unshackle.core.session import (
     POOL_MAX_SIZE,
     RETRY_METHODS,
     STATUS_FORCELIST,
+    ServerExpiryJar,
     TimeoutHTTPAdapter,
     network_timeout,
     record_requests,
@@ -68,6 +70,10 @@ class TimeoutSession(requests.Session):
     so there is no unbounded read, as with RnetSession where the client-level
     timeouts always apply. Pass a large timeout instead.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cookies = ServerExpiryJar()
 
     def request(self, *args: Any, **kwargs: Any) -> requests.Response:
         kwargs.setdefault("timeout", network_timeout())
@@ -105,6 +111,9 @@ class TrackRequest:
     Attributes:
         codecs: Requested codecs from CLI. Empty list means no filter (accept any).
         ranges: Requested ranges from CLI. Defaults to [SDR].
+        best_available: `--best-available`: take the best variant when a requested one is missing.
+        generate_dv: `--generate-dv`: make Dolby Vision when a title has no DV track, or for an HDR10 or HDR10P
+            base alone.
         range_fallback: The ranges come from a range priority list, so one the title lacks is skipped.
         qualities: Requested heights from CLI. Empty means the best there is.
     """
@@ -154,29 +163,60 @@ class Service(TitleSource):
     implementation when a Service does not define them. The main flow operates the HTTP session and
     authentication methods first, then titles, then tracks and chapters. The license callbacks operate later
     still, during track download.
+
+    Attributes:
+        ALIASES: Other tags of the service, matched without case.
+        GEOFENCE: Region codes the service needs; empty means any region. With no `--proxy` and this machine
+            outside them, the service fetches a proxy to the first one that `GEOBLOCK` allows.
+        GEOBLOCK: Region codes where the service refuses to work; it works in every other region.
+        ANONYMOUS_SEARCH: `search()` needs no login, so a search skips the cookies and `authenticate()`.
+        VAULT_TAG: The key vault namespace, when it is not the tag of the service, such as to share one vault.
+        AUTH_METHODS: The accepted logins (`"cookies"`, `"credentials"`, `"pairing"`); when None, the REST
+            `/services` endpoint reads cookies or credentials from `authenticate()`. Pairing is never inferred:
+            declare it.
+        CLIENT_CONFIG: Config keys of a device identity that a remote client gives when its own device licenses;
+            the server does not give its own values of these keys to that remote session.
+        SERVER_DEVICE_OPTIONS: Service options that make the service call `cdm.lend_server_device()`. With one
+            set, a remote session keeps the server CDM and the first device of the server's `cdm` entry.
+        IDENTITY_CACHE: Cache key prefixes of state built from the device identity, never login state. When the
+            server's device licenses, a remote session keeps them on the server, per API key.
+        NO_SUBTITLES: The service has no subtitles; dl drops its subtitle tracks and skips the caption extraction.
+            `get_tracks()` can set it for one title.
+        ANIME: The catalogue is anime, so metadata lookups try AniList before the configured order.
+            `Title.anime` overrides it.
+        METADATA_PROVIDER: The metadata provider that lookups try first, such as `"tmdb"`. It never adds a
+            provider that `metadata_providers` leaves out. `Title.metadata_provider` overrides it.
+        DAILY: The catalogue is date-based, so dl names episodes by air date. `Title.daily` overrides it.
+        LICENSE_FIRST: Every run of the service licenses each track of a title before any track downloads, as with
+            `dl --license-first`, locally and over `--remote`. The user cannot turn it off; `--skip-dl` skips it.
+        config (dict): The `config.yaml` of the service with the `services.<TAG>` block of `unshackle.yaml`
+            merged over it.
+        log (logging.Logger): A logger named after the service class.
+        session (requests.Session): The HTTP session from `get_session()`, with the proxy of the run.
+            Send every request through it.
+        cache (Cacher): A key/value `Cacher` for the service, such as for login tokens.
+        title_cache: The `TitleCacher` that `get_titles_cached` uses, per region and account.
+        cache_dir (Path): `config.directories.cache / <class name>`.
+        ctx (click.Context): The Click context of the run.
+        credential: The `Credential` that `authenticate()` gets, else None.
+        default_language (str | None): The run's `--language`, else `services.<TAG>.default_language`; set in
+            `__init__`.
+        default_country (str | None): The run's `--country`, else `services.<TAG>.default_country`; set in
+            `__init__`.
+        current_region (str | None): The two-letter region of the proxy exit or of this machine, else None.
+        track_request (TrackRequest): The `TrackRequest` from the CLI. A service can change it in its `__init__`.
     """
 
-    ALIASES: tuple[str, ...] = ()  # alternative tags for the service, matched without case.
-    GEOFENCE: tuple[str, ...] = ()  # list of ip regions required to use the service. empty list == no specific region.
-    GEOBLOCK: tuple[str, ...] = ()  # ip regions where the service refuses to work; everything else is allowed.
-    ANONYMOUS_SEARCH: bool = False  # search() needs no login; a search then skips cookies and authenticate().
-    # The run's --language/--country, else services.<TAG>.default_language/default_country; set in __init__.
+    ALIASES: tuple[str, ...] = ()
+    GEOFENCE: tuple[str, ...] = ()
+    GEOBLOCK: tuple[str, ...] = ()
+    ANONYMOUS_SEARCH: bool = False
     default_language: str | None = None
     default_country: str | None = None
-    # vault namespace override; when set, key vault read/write uses this tag instead of the service's own.
     VAULT_TAG: str | None = None
-    # Auth methods the service accepts ("cookies", "credentials", "pairing"); when None the REST /services
-    # endpoint infers cookies or credentials from authenticate(). Pairing is never inferred: declare it.
     AUTH_METHODS: tuple[AuthMethod, ...] | None = None
-    # Config keys a remote client may supply for a session its own device licenses (a device identity
-    # such as an ESN); the server's own values for these keys are withheld from that session.
     CLIENT_CONFIG: tuple[str, ...] = ()
-    # Every service option that makes the service call ``cdm.lend_server_device()``. A remote session with
-    # one of them set keeps the server CDM even when the remote client picked its own device, and the server
-    # loads the first-listed device of its cdm entry, whatever system the client's device is.
     SERVER_DEVICE_OPTIONS: tuple[str, ...] = ()
-    # Cache key prefixes that hold state built from the device identity (a device ID, device session keys), never
-    # login state. A remote session on the server's device keeps them on the server, per API key.
     IDENTITY_CACHE: tuple[str, ...] = ()
 
     def __init__(self, ctx: click.Context) -> None:
@@ -201,11 +241,10 @@ class Service(TitleSource):
         self.cache_dir = config.directories.cache / self.__class__.__name__
 
         self.ctx = ctx
-        self.credential: Credential | None = None  # Will be set in authenticate()
-        self.current_region = None  # Will be set based on proxy/geolocation
+        self.credential: Credential | None = None
+        self.current_region = None
         self._input_bridge: InputBridge | None = None
 
-        # Set track request from CLI params - services can read/override in their __init__
         vcodec = ctx.parent.params.get("vcodec") if ctx.parent else None
         range_ = ctx.parent.params.get("range_") if ctx.parent else None
         best_available = ctx.parent.params.get("best_available", False) if ctx.parent else False
@@ -500,10 +539,11 @@ class Service(TitleSource):
         """Request interactive input from the user.
 
         Locally, prompts through the shared rich console so the prompt renders alongside
-        Live progress. A remote-dl session relays it through its :class:`InputBridge`, and a
+        Live progress. A remote session relays it through its :class:`InputBridge`, and a
         REST download job relays it through ``prompt_user`` to the job's ``input_prompt``.
         *qr* is the text of a QR code for the user to scan; the terminal that asks the user draws it.
         """
+        notify_needs_auth(self.__class__.__name__, "login input")
         if self._input_bridge is not None:
             return self._input_bridge.request_input(prompt, qr=qr)
         return prompt_user(prompt, qr)
@@ -540,6 +580,7 @@ class Service(TitleSource):
         """
         approval = ApprovalNotice(message, url, code, format_approval_expiry(expires_at), qr)
         self.log.info("Waiting for device approval")
+        notify_needs_auth(self.__class__.__name__, "a login approval")
         if self._input_bridge is not None:
             self._input_bridge.set_approval(approval)
         else:
@@ -691,6 +732,17 @@ class Service(TitleSource):
         :param title: The current `Title` from get_titles that unshackle processes now.
         :return: Tracks object containing Video, Audio, Subtitles, and Chapters, if available.
         """
+
+    def renew_tracks(self, title: Title_T) -> Tracks | None:
+        """Fresh tracks of `title` for a download whose signed segment URLs expired part-way, or None.
+
+        dl calls it only when a segment answers 401, 403 or 410 after the track already holds a segment, at most
+        ``vod_renewal.MAX_RENEWALS`` times per track, and possibly from several track threads at once. The one
+        renewed track with the shape of the downloaded track gives it its URLs; no such track, or more than one,
+        ends the download. Override it only when a new playback request costs nothing the download needs, such
+        as a one-time token or a stream lease; ``return self.get_tracks(title)`` is often enough. None declines.
+        """
+        return None
 
     @abstractmethod
     def get_chapters(self, title: Title_T) -> Chapters:

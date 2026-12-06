@@ -173,9 +173,11 @@ class TitleMetadata:
                     tmdb_title = result.title
                     if not self.tmdb_id:
                         self.tmdb_id = result.external_ids.tmdb_id
-                elif providers.result_matches(result, title.title):
+                elif providers.result_matches(result, title.title, title.year):
                     self.tmdb_id = result.external_ids.tmdb_id
-                    self.anilist_id = result.external_ids.anilist_id
+                    # the ID map gives another source's match a seasonless AniList ID; each tag maps it by season
+                    if result.source == "anilist":
+                        self.anilist_id = result.external_ids.anilist_id
                     tmdb_title = result.title
                     self.search_source = result.source
             if listing:

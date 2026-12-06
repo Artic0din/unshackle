@@ -79,6 +79,18 @@ def check_filename_replacements(value: Any) -> dict[str, str]:
     return {unicodedata.normalize("NFC", k): v for k, v in value.items()}
 
 
+def renders_a_name(template: str) -> bool:
+    """Whether the file-name template gives a name: a required field does, else what is left with every field empty.
+
+    The renderer names the file "untitled" when nothing is left after its cleanup.
+    """
+    # imported here: the formatter imports utilities, which imports this module's config
+    from unshackle.core.utils.template_formatter import TemplateFormatter
+
+    formatter = TemplateFormatter(template)
+    return any(not name.endswith("?") for name in formatter.variables) or bool(formatter.render({}))
+
+
 def check_positive(key: str, value: Any) -> None:
     """Exit naming ``key`` unless ``value`` is a positive whole number that fits a C int."""
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 2_147_483_647:
@@ -139,6 +151,22 @@ def cdm_entry_names_device(entry: Any, profile: str | None = None) -> bool:
         return bool(entry)
     systems = {"widevine", "playready"} & {str(key).lower() for key in entry}
     return bool(systems or entry.get(profile) or entry.get("default"))
+
+
+NFO_KEYS = ("enabled", "tvshow_nfo", "artwork")
+
+
+def nfo_settings(raw: Any) -> dict[str, bool]:
+    """The ``nfo`` config section with every key present, each off unless set; exits naming a bad key or value."""
+    raw = {} if raw is None else raw
+    if not isinstance(raw, dict):
+        raise SystemExit(f"ERROR: nfo must be a mapping, not {raw!r}")
+    for key, value in raw.items():
+        if key not in NFO_KEYS:
+            raise SystemExit(f"ERROR: nfo.{key} is not an option, use {', '.join(NFO_KEYS)}")
+        if not isinstance(value, bool):
+            raise SystemExit(f"ERROR: nfo.{key} must be true or false, not {value!r}")
+    return {key: raw.get(key, False) for key in NFO_KEYS}
 
 
 class Config:
@@ -248,6 +276,7 @@ class Config:
             self.decryption = decryption_cfg or "shaka"
         self.decrypt_segments: bool = bool(kwargs.get("decrypt_segments", False))
         self.merge_segments: bool = bool(kwargs.get("merge_segments", False))
+        self.verify_keys_before_download: bool = bool(kwargs.get("verify_keys_before_download", False))
 
         self.theme: str = kwargs.get("theme") or "default"
         self.wide_output: bool = kwargs.get("wide_output", False)
@@ -274,6 +303,8 @@ class Config:
         self.continue_downloads: bool = kwargs.get("continue_downloads", False)
         self.sample: tuple[int, int] | None = None
         self.post_scripts: list = kwargs.get("post_scripts") or []
+        # remote alerts (see core/notifications.py); empty sends none
+        self.notifications: dict = kwargs.get("notifications") or {}
 
         self.language_tags: dict = kwargs.get("language_tags") or {}
         self.tag_rules: list = kwargs.get("tag_rules") or []
@@ -292,6 +323,7 @@ class Config:
                 f"ERROR: existing_file_policy must be one of {', '.join(EXISTING_FILE_POLICIES)}, "
                 f"not {self.existing_file_policy!r}"
             )
+        self.nfo: dict[str, bool] = nfo_settings(kwargs.get("nfo"))
         self.output_template: dict = kwargs.get("output_template") or {}
         folder_cfg = self.output_template.pop("folder", "")
         self.folder_template: str = ""
@@ -346,7 +378,8 @@ class Config:
             all_templates[f"folder.{kind}"] = tmpl
 
         for template_type, template_str in all_templates.items():
-            for problem in self.output_template_problems(template_str, template_type):
+            # YAML can make a kind null, which would read as a job's template and render mid-load
+            for problem in self.output_template_problems(template_str, str(template_type)):
                 warnings.warn(problem, stacklevel=1)
 
     @staticmethod
@@ -440,7 +473,7 @@ class Config:
             problems.append(f"Template '{label}' may contain filesystem-unsafe characters")
         if template_type is None and re.search(r"[{}\x00-\x1f\x7f]", text):
             problems.append("Filename template contains unmatched braces or control characters")
-        if not template_str.strip() or (template_type is None and not re.search(r"[^.\s-]", text)):
+        if not template_str.strip() or (template_type is None and not renders_a_name(template_str)):
             problems.append(f"Template '{label}' is empty")
         return problems
 

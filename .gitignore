@@ -261,3 +261,6 @@ tests/remote/e2e/fixtures/fixtures.yaml
 
 # Maintainer-side scripts, kept local
 tools/
+
+# macOS Finder metadata
+.DS_Store

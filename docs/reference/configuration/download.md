@@ -1,12 +1,12 @@
-# Download & processing { #download-processing }
+# Download & Processing { #download-processing }
 
 ## `dl`
 
 - **Type:** `dict` &nbsp;·&nbsp; **Default:** `{}`
 
 Persistent defaults for the `dl` command. unshackle uses the block as Click's `default_map`,
-so you can give any `dl` flag a default here. See [Downloading](../../guide/downloading.md) and the
-[CLI Reference](../../guide/cli-reference.md) for what each flag does.
+so you can give any `dl` flag a default here. See the
+[CLI Reference](../../guide/cli-reference.md#dl) for what each flag does.
 
 **Config key naming.** A config key is the flag's long name with dashes replaced by
 underscores (`--best-available` → `best_available`, `--sub-format` → `sub_format`). A few
@@ -18,11 +18,13 @@ config keys:
 | `-r` / `--range` | `range` |
 | `--list` | `list` |
 | `--tmdb` | `tmdb_id` |
+| `--tvdb` | `tvdb_id` |
 | `--imdb` | `imdb_id` |
 | `--anilist` | `anilist_id` |
 | `-naa` / `--noatmos` | `no_atmos` |
 | `-o` / `--output` | `output_dir` |
-| `--cdm-only` / `--vaults-only` | `cdm_only` |
+| `--cdm-only` / `--vaults-only` | `cdm_only` (`true` for `--cdm-only`, `false` for `--vaults-only`) |
+| `--cdm` | `cdm_name` |
 
 **Precedence** (highest first): an explicit CLI flag → a per-service
 [`services.<TAG>.dl`](services.md) override → this global `dl:` block → the built-in
@@ -54,6 +56,7 @@ Common config keys. This is a useful subset, and every `dl` flag works:
 | `slow` | str | *(unset)* | Inter-title delay, e.g. `"20-40"`. |
 | `best_available` | bool | `false` | Warn instead of failing when a requested resolution, range, video language, or audio language is missing, or when one DRM system does not license under `--all-drm`. The CLI flag is `--best-available`, also spelled `--warn-only`. |
 | `skip_missing` | bool | `false` | Skip a title that misses a required language (`require_audio`, `require_video`, `require_subs`) or a track that a filter asks for, and continue with the next title. A run with one title, or a run that skips every title, still fails. The CLI flag is `--skip-missing`. For REST API jobs, set it in the [`serve`](services.md#serve) block. |
+| `license_first` | bool | `false` | Get the content keys of every track of a title before any track of that title downloads. A failed licence stops the run before that title downloads data. The CLI flag is `--license-first`. A `false` value does not turn off the [`LICENSE_FIRST`](../api/service.md) of a service. For REST API jobs, set it in the [`serve`](services.md#serve) block or send `license_first` in the request. |
 | `generate_dv` | bool | `false` | With `-r HYBRID`, make Dolby Vision from the HDR10+ metadata or the decoded video when a title has no DV track. With `-r HDR10` or `-r HDR10P`, make it for that base and ignore a DV track. See [Dolby Vision without a DV track](../../guide/downloading.md#dolby-vision-without-a-dv-track). |
 | `proxy` | str | *(unset)* | Default proxy URI or 2-letter country. |
 | `no_folder` | bool | `false` | Do not create a per-title folder. |
@@ -276,15 +279,15 @@ in or writes them as sidecar files. See [Subtitles](../../guide/subtitles.md) fo
 |---------|------|---------|-------------|
 | `sdh_mode` | str | `"in_addition"` | Which SDH and CC tracks to keep: `off` drops them, `instead` keeps them in place of the plain track of their language, `in_addition` keeps both. `--sdh-mode` overrides it. A value outside these three stops `dl` and refuses API jobs. |
 | `strip_sdh` | bool | `true` | Strip SDH/CC cues (hearing-impaired annotations) into a clean track. `sdh_mode: off` makes none. |
-| `sdh_method` | str | `"auto"` | SDH-stripping backend to use. |
+| `sdh_method` | str | `"auto"` | The engine that strips SDH cues: `auto`, `subby`, `subtitleedit` or `filter-subs`. See [SDH engines](#sdh-engines). |
 | `track_name_template` | str | *(unset)* | Name for muxed subtitle tracks, such as `{name} [{variant}]`. Unset keeps the default names. See [name templates](../../guide/subtitles.md#name-templates). |
 | `file_name_template` | str | *(unset)* | Name for sidecar and `--no-mux` subtitle files without the extension, such as `{base}.{tag}{flag}`. Unset keeps `{base}.{language}[.forced][.sdh]`. |
 | `preserve_formatting` | bool | `true` | Pass WebVTT cue text through as written. `false` re-encodes it through pycaption, which merges identical cues but flattens styling. unshackle removes WebVTT-only cue markup either way. |
-| `convert_before_strip` | bool | `true` | Convert to the working format before stripping SDH. |
-| `conversion_method` | str | `"auto"` | Subtitle conversion backend. |
+| `convert_before_strip` | bool | `true` | Convert a subtitle that is not SRT to SRT before `filter-subs` strips SDH cues, also when `filter-subs` runs as the fallback of another engine. With `false`, `filter-subs` leaves a subtitle that is not SRT as it is. |
+| `conversion_method` | str | `"auto"` | The first conversion backend to try: `auto`, `subtitleedit`, `subby`, `pysubs2` or `pycaption`. `auto` ranks the backends for each conversion. A named backend goes first, and unshackle uses the others only when it cannot convert the pair. See [Conversion backends](#conversion-backends). |
 | `output_mode` | str | `"mux"` | `mux` embeds subtitles in the MKV; `sidecar` writes separate files; `both` writes sidecars and still muxes. |
 | `sidecar_format` | str | `"srt"` | Format for sidecar files when `output_mode` is `sidecar` or `both`. |
-| `type_priority` | list | *(unset)* | Ordered ranking of subtitle types (`forced`, `normal`, `sdh`; CC counts as SDH). Types you leave out fall to the end. |
+| `type_priority` | list | *(unset)* | Ordered ranking of subtitle types (`forced`, `normal`, `sdh`; CC counts as SDH). Types you leave out fall to the end. Unset keeps the order forced, normal, SDH. |
 | `group_by` | str | `"type"` | Which key groups the subtitle tracks. `type` puts all forced tracks together, then all normal, then all SDH. `language` keeps each language next to its own variants. |
 | `language_priority` | list | *(unset)* | Languages to sort to the top, in the order you give. The rest keep the default order: original language first, then alphabetical. Nothing is removed. |
 | `ass_style` | dict | *(unset)* | Style for subtitles converted to ASS, as pysubs2 or ASS style fields (`fontname`, `fontsize`, `primarycolor` or `PrimaryColour`, ...) for a 1080-line picture. Makes ASS the output format when `sub_format` is unset. See [Custom font and style](../../guide/subtitles.md#custom-font-and-style). |
@@ -296,6 +299,32 @@ subtitle:
   output_mode: sidecar
   sidecar_format: srt
 ```
+
+### SDH engines { #sdh-engines }
+
+Every engine removes bracketed sound effects (`[MUSIC PLAYING]`, `(door creaks)`), speaker
+labels (`MAN:`) and font tags, and keeps plain dialogue and inline `<i>` styling. They differ
+on music and lyric lines. unshackle compares the value case-sensitively, and an unknown value
+gives `filter-subs`.
+
+| `sdh_method` | Engine that runs | Lyric lines (`♪ ... ♪`) |
+| --- | --- | --- |
+| `auto` | `subby` for an SRT track. For any other format, SubtitleEdit when you install it and `conversion_method` is `auto` or `subtitleedit`, otherwise `filter-subs`. | Kept, unless the fallback reaches `filter-subs`. |
+| `subby` | `subby`, but only for a track that is already SRT. Any other format falls through to `filter-subs`. | Kept for SRT, removed otherwise. |
+| `subtitleedit` | SubtitleEdit when you install it, otherwise `filter-subs`. | Kept with SubtitleEdit, removed without it. |
+| `filter-subs` | `filter-subs` always. | Removed. |
+
+### Conversion backends { #conversion-backends }
+
+| `conversion_method` | Best at | Requires |
+| --- | --- | --- |
+| `subtitleedit` | Highest fidelity; keeps positioning and italics | SubtitleEdit installed |
+| `subby` | SRT output with clean-up | - |
+| `pysubs2` | Best fidelity for styled SSA/ASS | - (pure Python, always available) |
+| `pycaption` | Last-resort fallback; flattens styling | - |
+
+What each backend keeps of the styling is in
+[What each backend preserves](../../guide/subtitles.md#what-each-backend-preserves).
 
 !!! note "`group_by` track order"
     | `group_by` | Result |
@@ -430,7 +459,7 @@ Matroska (MKV) muxing options.
 | Sub-key | Type | Default | Description |
 |---------|------|---------|-------------|
 | `set_title` | bool | `true` | Write a human-readable title into the MKV container. |
-| `default_language` | dict | `{}` | Force which language is flagged *default* per track type, e.g. `{audio: en, subtitle: en}`. A tag with a region, such as `en-US`, matches only that variant. |
+| `default_language` | dict | `{}` | Force which language is flagged *default* per track type (`video`, `audio`, `subtitle`), e.g. `{audio: en, subtitle: en}`. A tag with a region, such as `en-US`, matches only that variant. |
 | `default_subtitle_type` | str or list | unset | The subtitle types that can take the *default* flag, in order: `forced`, `normal`, `sdh` (CC counts as SDH, and `cc` is the same as `sdh`). The first subtitle track of the first type that the title has gets the flag. With `default_language.subtitle`, only the tracks in that language count. unshackle ignores a different word with a warning. `normal` is the value for players that read the forced flag. Read [Muxing](../../guide/output-and-naming.md#muxing-options). |
 | `merge_audio` | bool | `true` | Merge all audio into one file. `--split-audio` on the CLI flips this off. |
 | `merge_video` | bool | `false` | Merge video tracks that share height, range, and codec into one file, so only language varies inside a file. `--merge-video` on the CLI flips this on. |
@@ -455,7 +484,8 @@ muxing:
 
 Language-tag remapping and the rule engine behind the `{lang_tag}` filename variable. When a
 `rules` list is present, unshackle evaluates each rule in order and uses the first match's
-`tag`. A rule can examine:
+`tag`. Every condition of a rule must match. When no rule matches, `{lang_tag}` is empty. A
+rule can examine:
 
 | Condition | Meaning |
 |-----------|---------|
@@ -476,7 +506,7 @@ boolean condition. It logs a warning in each of these cases and tries the next r
 `dual`, `multi` and `dubbed` carry the same meaning as the
 [filename variables of those names](#dual_multi_mode). Pair one with a language to name a
 release yourself, in place of the fixed `DUAL`, `MULTi` and `DUBBED` text. A rule that names
-`dubbed: true` and a language tags a localized dub without tagging a native release the same way.
+`dubbed: true` and a language tags a localised dub without tagging a native release the same way.
 
 ```yaml
 language_tags:
@@ -568,6 +598,34 @@ A directory at the destination stops the run instead of being replaced.
 existing_file_policy: keep_both
 ```
 
+## `nfo`
+
+- **Type:** `dict` &nbsp;·&nbsp; **Default:** every key `false`
+
+Write Kodi, Jellyfin, Emby and Plex `.nfo` metadata files, and optionally artwork, beside each muxed movie and episode.
+Samples, `--no-mux` track files and songs get none.
+`--nfo` or `--no-nfo` overrides `enabled` for one run.
+
+| Key | Writes |
+|-----|--------|
+| `enabled` | `<video name>.nfo`: a `<movie>` with the title, year, plot and the run's TMDB, IMDb and TVDB IDs, or an `<episodedetails>` with the episode title, show title, season, episode, air date and plot. |
+| `tvshow_nfo` | `tvshow.nfo` with the show title, year and IDs, in the show folder: the folder the series folder template names with `{title}`, or the title folder when no folder template is set. A template with no such folder, or one below a folder that holds a variable, writes none. |
+| `artwork` | The image a service gives as `cover_url`: `<video name>-poster` for a movie, `<video name>-thumb` for an episode. A `series_cover_url` becomes `poster` in the show folder. |
+
+The `.nfo` and the poster or thumb follow [`existing_file_policy`](#existing_file_policy), also beside a video that `skip` left.
+Each file gets the read permissions of its video.
+`tvshow.nfo` and the show `poster` are only written when the show folder has none.
+Artwork comes from a new HTTPS request that carries no service cookies, headers, `.netrc` login or proxy.
+Only a JPEG, PNG or WebP image of at most 12 MiB, fetched within 60 seconds, is saved.
+A sidecar that cannot be fetched or written logs a warning, and the download still succeeds.
+
+```yaml
+nfo:
+  enabled: true
+  tvshow_nfo: true
+  artwork: true
+```
+
 ## `hdr10plus_probe`
 
 - **Type:** `bool` &nbsp;·&nbsp; **Default:** `true`
@@ -613,7 +671,7 @@ hdr10plus_probe: true
 ```
 
 A remote server probes its tracks before it sends them, so the setting on the server applies to
-remote downloads and to the REST API.
+remote sessions and to the REST API.
 
 ## `generate_dv_mode`
 
@@ -636,5 +694,5 @@ generate_dv_mode: v29
 Dolby Vision that unshackle measures from the decoded video uses its measured average in all modes.
 `v40` raises the lowest average to about 10 nits, and `legacy` is the same as `v29`.
 
-The setting applies on the machine that runs the hybrid step: the client for a remote download, the
+The setting applies on the machine that runs the hybrid step: the client for a remote session, the
 server for a REST API job.

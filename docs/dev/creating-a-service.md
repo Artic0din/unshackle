@@ -61,12 +61,19 @@ unshackle dl EX 20914          # via an ALIAS
 !!! warning "`config.yaml` is shared: keep secrets out of it"
     Treat `config.yaml` as a checked-in file of **defaults**: it belongs in the
     service repo, and everyone who runs the service shares it. Per-user secrets
-    (API keys, device IDs, account tokens) must **not** live here. Those go in the
+    (API keys, device identifiers, account tokens) must **not** live here. Those go in the
     user's own `unshackle.yaml` under `services.<TAG>`, which is **merged into
     `self.config` at runtime**. That checked-in-defaults / per-user-overrides
     split is exactly why every URL lives in `config.yaml` with `{}`/`{name}`
     placeholders while the secrets that fill them stay out of it. Both halves
     read back through the same `self.config[...]`.
+
+!!! tip "User choices go under `preferences`"
+    Put each choice a user makes (a metadata language, a subtitle format) under
+    `preferences` in `config.yaml`, and read it from `self.config["preferences"]`.
+    Over `--remote`, the client's own `services.<TAG>.preferences` values reach
+    that block on the server with no extra code. See
+    [Your preferences](../guide/remote-sessions.md#your-preferences).
 
 !!! warning "Split across files? Use relative imports"
     If your service grows beyond a single `__init__.py`, import your own
@@ -91,29 +98,10 @@ Click `cli` entry point plus three abstract methods.
 
 ### Class variables
 
-Declared at class level to configure framework behaviour:
-
-| Variable | Type | Purpose |
-|---|---|---|
-| `ALIASES` | `tuple[str, ...]` | Extra tags that resolve to this service (e.g. `("EX", "DOMAIN")`). Case does not matter. Default `()`. |
-| `GEOFENCE` | `tuple[str, ...]` | IP region codes the service requires. Empty = no geofence. unshackle treats the **first** entry as the main region for auto-proxy. |
-| `GEOBLOCK` | `tuple[str, ...]` | IP region codes where the service refuses to work. Every other region is allowed. Default `()`. |
-| `VAULT_TAG` | `Optional[str]` | Overrides the key-vault namespace so sibling services can share one vault. Default `None` (use the service's own tag). |
-| `AUTH_METHODS` | `Optional[tuple[AuthMethod, ...]]` | Auth methods accepted (`"cookies"`, `"credentials"`, or `"pairing"`). When `None`, the REST `/services` endpoint infers cookies or credentials from `authenticate()`. Pairing must be declared explicitly. |
-| `ANONYMOUS_SEARCH` | `bool` | Set `True` when `search()` needs no login and no state from `authenticate()`. A search then skips the cookie load, `authenticate()` and the cookie save. Default `False`. |
-| `NO_SUBTITLES` | `bool` | Set `True` on a service with no subtitle tracks to skip subtitle handling entirely. Default `False`. |
-| `ANIME` | `bool` | Set `True` when the catalogue is anime, so metadata lookups prefer AniList. A title's own `anime` flag overrides it. |
-| `METADATA_PROVIDER` | `Optional[str]` | Set it, such as to `"tmdb"`, when an index keeps your catalogue's titles only in a form your service does not use (romanized, for one), and another provider finds them by the name your service gives. Lookups try that provider first. It only reorders `metadata_providers` and never adds a provider the user left out. A title's own `metadata_provider` overrides it. |
-| `DAILY` | `bool` | Set `True` when the catalogue is daily/date-based (talk shows, news, sports), so unshackle names episodes by air date. A title's own `daily` flag overrides it. |
-
-`GEOFENCE` drives an automatic proxy: on startup, if you did not pass an
-explicit `--proxy`, the base class does a live IP check and, if your region is
-blocked, fetches a proxy to `GEOFENCE[0]` from your configured proxy providers. A
-proxy exit outside `GEOFENCE` logs a warning and the run continues.
-
-`GEOBLOCK` is the negative form: the service works everywhere except the listed
-regions. With no `GEOFENCE` to name a main region, a `GEOBLOCK` hit stops the run
-with a "not available in your region" error; pass `--proxy` yourself.
+Class variables at the top of your class configure framework behaviour. The attributes table of
+[`Service`][unshackle.core.service.Service] lists each one.
+[Service Architecture](service-architecture.md#what-__init__-wires-up-for-you) explains the region check
+that `GEOFENCE` and `GEOBLOCK` drive.
 
 ```python
 class EXAMPLE(Service):
@@ -129,39 +117,12 @@ class WORLDWIDE(Service):
 ### What `Service.__init__` wires up
 
 When you call `super().__init__(ctx)`, the base class sets up the attributes you
-will use throughout the service:
+will use throughout the service, such as `self.config`, `self.session`, `self.cache` and
+`self.track_request`. The attributes table of [`Service`][unshackle.core.service.Service] lists each one.
 
-| Attribute | What it is |
-|---|---|
-| `self.config` | A dict: this service's `config.yaml`, with the user's `services.<TAG>` block from `unshackle.yaml` merged over it. Without a `config.yaml`, it holds only the user's block. See [Services & authentication](../reference/configuration/services.md) for the override keys. |
-| `self.log` | A `logging.Logger` named after your class. |
-| `self.session` | A prepared `requests.Session` with config headers and a retry adapter (5 retries, backoff 0.2, retries on 429/500/502/503/504). Send every request through it: with a proxy active, a request from service code that does not go through the proxy logs a warning. A separate HTTP session that goes direct on purpose sets `proxy_exempt = True`. |
-| `self.cache` | A `Cacher` for arbitrary key/value data, for example authentication tokens. |
-| `self.title_cache` | A region/account-aware `TitleCacher` used by `get_titles_cached`. |
-| `self.cache_dir` | `config.directories.cache / <ClassName>`. |
-| `self.track_request` | A `TrackRequest` built from the CLI `--vcodec` / `--range` / `--best-available` flags. |
-| `self.credential` | `None` until `authenticate()` runs. |
-| `self.current_region` | The two-letter region resolved from proxy/IP. |
-
-`self.track_request` is a small dataclass you can read *and rewrite* before
-fetching tracks:
-
-```python
-@dataclass
-class TrackRequest:
-    codecs: list[Video.Codec] = []            # empty == accept any codec
-    ranges: list[Video.Range] = [Video.Range.SDR]
-    best_available: bool = False
-    generate_dv: bool = False                 # --generate-dv: make Dolby Vision when a title has no DV track
-    range_fallback: bool = False              # ranges come from range_priority: skip a missing one
-    qualities: list[int] = []                 # -q heights, empty == the best there is
-```
-
-!!! note "`generate_dv` and a hand-made HYBRID"
-    A service that fetches the HYBRID variants itself (HDR10 or HDR Vivid, and DV) must also fetch
-    HDR10P when `track_request.generate_dv` is set and the title has no DV track.
-    unshackle prefers an HEVC HDR10+ track as the base, and measures an HDR10 base from the decoded video.
-    `get_tracks_for_variants` does this for you.
+`self.track_request` is a [`TrackRequest`][unshackle.core.service.TrackRequest] built from the CLI.
+You can read it *and rewrite* it before you fetch tracks. A service that fetches the HYBRID variants itself reads the
+[`TrackRequest` note](service-architecture.md#what-__init__-wires-up-for-you) first.
 
 !!! note "Read the request, don't second-guess the user"
     Services may narrow `track_request` for hard technical constraints (e.g.
@@ -182,6 +143,11 @@ class TrackRequest:
     pings and closes the socket. If instead you need
     specific SSL *cipher* behaviour, mount
     `unshackle.core.utils.sslciphers.SSLCiphers` onto a plain `requests.Session`.
+
+!!! note "Keep requests on the proxy"
+    unshackle warns about a request from service code that does not use the proxy of the run.
+    Send requests through `self.session`. An HTTP session that goes direct on purpose sets
+    `session.proxy_exempt = True`.
 
 ---
 
@@ -265,7 +231,7 @@ Cookies come from files under `directories.cookies`. Credentials come from the
 use `self.request_input(prompt)`, never a bare `input()`. Under `serve` mode
 there is no local terminal, so a bare `input()` would hang the server waiting on
 stdin that never arrives. `request_input` instead relays the prompt to the
-client: a remote-dl session gets it through the attached `InputBridge`, and a
+client: a remote session gets it through the attached `InputBridge`, and a
 REST download job shows it as `input_prompt`. Locally it routes through the
 shared Rich console (`prompt_user`) so the prompt renders correctly alongside
 progress and log output.
@@ -392,7 +358,7 @@ A service may set `title.data["availability"]` to a dict with two optional field
 
 Only these allowlisted fields reach the REST API as `availability`, including
 through remote title reconstruction. The CLI's `--list-titles` does not display
-them, and nothing in core reads them to select or authorize downloads.
+them, and nothing in core reads them to select or authorise downloads.
 
 ### Optional artwork metadata
 
@@ -486,7 +452,7 @@ Episode(..., season=1, number=1, part=2, name="The Reckoning")
 Once `part` is set, the filename gains a part token (`S01E01.Part.2`, see
 [Output & naming](../guide/output-and-naming.md#split-episodes)), `-w S01E01.2` selects a
 single part while a bare `-w S01E01` selects them all, and the `--list-titles` tree labels
-the episode `01.2`. The REST API reports it as an extra `part` field on the serialized
+the episode `01.2`. The REST API reports it as an extra `part` field on the serialised
 title, described in [Endpoints](rest-api/endpoints.md#post-apilist-titles).
 
 !!! note "Opt-in and additive"
@@ -576,7 +542,7 @@ def get_tracks(self, title: Title_T) -> Tracks:
       per title that the next fetch overwrites.
 
 After parsing, you may **correct** track metadata the manifest gets wrong:
-stamp the real `video.range`, fix odd audio channel counts, mark descriptive
+stamp the real `video.range`, fix odd audio channel layouts, mark descriptive
 audio, add hand-built subtitles or an `Attachment` (e.g. cover art). Do *not*
 filter for resolution/bitrate. See `fetch_dash_manifest` in the EXAMPLE service
 for a thorough demonstration.
@@ -593,11 +559,11 @@ for a thorough demonstration.
     and let the probe relabel the tracks.
 
 !!! warning "`get_tracks` is your only chance to capture license inputs"
-    The license callbacks (`get_widevine_license` and the others) fire **much later**, in
+    The licence callbacks (`get_widevine_license` and the others) fire **much later**, in
     the download/decrypt step, long after `get_tracks` has returned, and they
     receive **only** `challenge`, `title`, and `track`. Nothing else from the
-    manifest response reaches them. So you must stash anything a license call needs
-    (the license URL, `dt-custom-data`, a session token) **now**, during
+    manifest response reaches them. So you must stash anything a licence call needs
+    (the licence URL, `dt-custom-data`, a session token) **now**, during
     `get_tracks`, onto `self.license_data` or `title.data`. This is a
     lifecycle-timing consequence you cannot infer from the callback signatures.
 
@@ -641,20 +607,12 @@ def get_chapters(self, title: Title_T) -> Chapters:
 
 ## Handling DRM
 
-The core drives licensing. Your job is to answer the license challenges the CDM
+The core drives licensing. Your job is to answer the licence challenges the CDM
 produces. Mark encrypted tracks with the right DRM in `get_tracks` (the manifest
 parsers do this automatically for PSSH/`EXT-X-KEY` found in the manifest), then
-write the license callbacks you need. Each receives the challenge plus the
-current `title` and `track`:
-
-| Method | For | Returns |
-|---|---|---|
-| `get_widevine_service_certificate` | Widevine privacy mode | The service certificate (bytes or base64 str), or `None`. |
-| `get_widevine_license` | Widevine | The raw license response (bytes or base64 str), **unmodified**. |
-| `get_playready_license` | PlayReady | The license response. Defaults to delegating to `get_widevine_license`. |
-| `get_clearkey_license` | DASH `org.w3.clearkey` | The JWK Set (dict/JSON/bytes), or `None` to let the framework POST the challenge to the manifest's Laurl. |
-
-A license callback can also declare optional keyword arguments. `get_widevine_license` can ask for `pssh` and `session_id`. `get_playready_license` can ask for `pssh_b64` and `session_id`. `session_id` is the open CDM session. A callback gets only the arguments that its signature declares. When a `--remote` client licenses with its own CDM, the callback on the server gets `pssh` or `pssh_b64` for the header the client licenses, but no `session_id`.
+write the licence callbacks you need. Each receives the challenge plus the
+current `title` and `track`. [The service-side hooks](service-architecture.md#the-service-side-hooks)
+names each callback, the optional arguments that it can declare, and what it returns:
 
 ```python
 def get_widevine_license(self, *, challenge: bytes, title, track):
@@ -670,9 +628,9 @@ def get_widevine_license(self, *, challenge: bytes, title, track):
         return response.content               # others return raw bytes
 ```
 
-!!! warning "Return the license untouched"
+!!! warning "Return the licence untouched"
     Do **not** base64-encode or decode the challenge or response. Pass them
-    through verbatim. A malformed license request can get your CDM/device
+    through verbatim. A malformed challenge can get your CDM/device
     flagged, banned, or downgraded.
 
 !!! tip "`ClearKeyCENC` (`org.w3.clearkey`) has three escalating integration levels"
@@ -686,15 +644,15 @@ def get_widevine_license(self, *, challenge: bytes, title, track):
        the content key in `get_tracks` and pre-populate
        `drm.signatures[kid] = key_hex` on the track's `ClearKeyCENC`. The
        non-obvious payoff: when every KID is already keyed, the framework skips
-       the license round-trip entirely.
+       the licence round-trip entirely.
 
 Things the service does not do:
 
-- **HLS AES-128 (`ClearKey`)** tracks and **DRM-free** tracks have no license
+- **HLS AES-128 (`ClearKey`)** tracks and **DRM-free** tracks have no licence
   callback. The content key comes from the manifest, and unshackle applies it
   directly.
 - **Key vaults** cache `KID:KEY` pairs across runs, so repeat downloads skip the
-  license round-trip entirely.
+  licence round-trip entirely.
 - **Decryption tooling** (shaka-packager or mp4decrypt) and the choice of local
   vs remote CDM are user configuration, not service concerns.
 
@@ -711,6 +669,12 @@ unshackle decrypted the track and after `on_track_decrypted`. A `--remote` clien
 of these hooks and no `track.downloader` of the service, so put what the client needs in
 `track.data`, or leave it to core. Also override `search()` to yield
 `SearchResult` objects for `unshackle search`.
+
+Override `release_playback(title, outcome)` to let go of what a playback holds, such as a
+stream lease or a heartbeat thread. unshackle calls it once for each title it starts (from
+before `get_tracks`), before the next title starts and before `close()`, with `outcome` set to `"completed"`,
+`"cancelled"` (Ctrl+C or a cancelled download) or `"failed"`. It runs on the server for a
+`--remote` client too. unshackle logs an exception it raises, so release once and do not raise.
 
 !!! warning "Set `ANONYMOUS_SEARCH` only for a search that needs no account"
     With `ANONYMOUS_SEARCH = True`, `search()` operates on an HTTP session with no cookies, and
@@ -836,7 +800,7 @@ unshackle dl MYSVC https://myservice.com/watch/abc123
 - [ ] `cli` is a `@staticmethod` that returns an instance. `__init__` calls `super().__init__(ctx)`.
 - [ ] `get_titles`, `get_tracks` and `get_chapters` written. Titles carry the original `language`.
 - [ ] Tracks come from a manifest parser with `to_tracks(language=title.language)`. No filtering by quality or language.
-- [ ] Encrypted tracks carry their DRM. The license callbacks you need return responses **unmodified**.
+- [ ] Encrypted tracks carry their DRM. The licence callbacks you need return responses **unmodified**.
 - [ ] URLs, user agents, and certificates live in `config.yaml`, read through `self.config[...]`.
 - [ ] Multi-file services import their own modules relatively (`from .helpers import x`), so they work when loaded from a repo.
 

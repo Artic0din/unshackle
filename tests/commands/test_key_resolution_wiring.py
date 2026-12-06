@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import create_autospec
 
 import pytest
 
 from unshackle.commands.dl import dl
-from unshackle.core.drm import verify
+from unshackle.core.drm import key_probe, verify
 from unshackle.core.export_writer import ExportWriter
 
 pytestmark = pytest.mark.unit
@@ -41,6 +42,8 @@ def test_the_resolver_takes_the_run_flags_and_becomes_the_decrypt_hook(
 
     keys = cmd.keys
     assert verify.DECRYPT_HOOK == cmd.keys.decrypt_verified
+    assert isinstance(key_probe.PROBE_HOOK, partial)
+    assert key_probe.PROBE_HOOK.func is key_probe.settle and key_probe.PROBE_HOOK.args == (cmd.keys,)
     assert (keys.cdm_only, keys.vaults_only, keys.best_available) == (cdm_only, vaults_only, best_available)
     assert keys.source is cmd._remote_service and keys.service is service and keys.cdms is cmd
     assert keys.vaults is cmd.vaults and keys.tag == "EXAMPLE"

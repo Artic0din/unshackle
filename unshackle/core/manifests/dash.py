@@ -28,8 +28,8 @@ from requests import Session
 from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY, AnyTrack
-from unshackle.core.downloaders.requests import parse_content_range, range_answers, request_range
-from unshackle.core.drm import DRM_T, ClearKeyCENC, PlayReady, Widevine
+from unshackle.core.downloaders.ranges import Mode, range_answer
+from unshackle.core.drm import DRM_T, ClearKeyCENC, PlayReady, Widevine, key_probe
 from unshackle.core.drm.cenc import COMMON_ID, PLACEHOLDER_KIDS, PLAYREADY_ID, common_pssh_kids
 from unshackle.core.drm.segment_decrypt import SegmentPool, can_use, make_decrypter
 from unshackle.core.drm.verify import has_encrypted_entry, has_encrypted_sample_entry, walk
@@ -85,6 +85,10 @@ CICP_CHANNEL_LAYOUTS: dict[int, float | str] = {
     19: "7.1.4",
     20: "9.1.4",
 }
+
+
+CEA608_SCHEME = "urn:scte:dash:cc:cea-608:2015"
+CEA708_SCHEME = "urn:scte:dash:cc:cea-708:2015"
 
 
 class MissingLanguageError(ValueError):
@@ -408,6 +412,7 @@ class DASH:
                             track_codec, codecs, get("supplementalCodecs")
                         )
                         video_args["stereo"] = Video.is_stereo(codecs, get("supplementalCodecs"))
+                        video_args["closed_captions"] = self.get_closed_captions(adaptation_set, rep)
                     elif content_type == "audio":
                         track_type = Audio
                         track_args = dict(
@@ -579,10 +584,12 @@ class DASH:
         segment_durations: list[int] = []
         segment_timescale: float = 0
         init_data: bytes | None = None
+        first_period_end = 0
         track_kid: UUID | None = None
         check_later_encryption = False
         first_period_encrypted = False
         later_period_encrypted = False
+        encrypted_later_protections: list[Element] | None = None
         period_starts: dict[int, tuple[float, float, float]] = {}
         timed = True
 
@@ -635,18 +642,22 @@ class DASH:
                 track_kid = p_kid
                 segment_timescale = p_timescale
                 first_period_encrypted = init_is_encrypted(p_init)
-                # a clear first period with a PSSH: fetch later inits to prove they stay clear
-                check_later_encryption = bool(
-                    not track.drm and not first_period_encrypted and p_init and next(get_boxes(p_init, b"pssh"), None)
-                )
+                # a clear first period with no DRM: fetch later inits to prove they stay clear
+                check_later_encryption = not track.drm and not first_period_encrypted
             elif p_init:
                 later_period_encrypted |= init_is_encrypted(p_init)
+                if encrypted_later_protections is None and has_encrypted_entry(p_init):
+                    encrypted_later_protections = matched_rep.findall("ContentProtection") + matched_as.findall(
+                        "ContentProtection"
+                    )
 
             first_segment = len(segments)
             for seg in p_segments:
                 if seg not in seen_segments:
                     seen_segments.add(seg)
                     segments.append(seg)
+            if period_idx == 0:
+                first_period_end = len(segments)  # the probe pairs only these with the first period's init_data
             if len(segments) > first_segment:
                 out_start, duration = content_timing[period_idx]
                 if out_start is None or duration is None:
@@ -689,11 +700,18 @@ class DASH:
         unlicensable = not drm and not ctx.sample_decrypter
         if unlicensable and init_data and has_encrypted_entry(init_data):
             raise DASH.unsupported_systems(protections)
+        if unlicensable and encrypted_later_protections is not None:
+            raise DASH.unsupported_systems(encrypted_later_protections)
         license_drm(track, drm, ctx, track_kid, probe=lambda: track.get_key_id(url=segments[0][0], session=session))
 
         if DOWNLOAD_LICENCE_ONLY.is_set():
             progress(downloaded="[yellow]SKIPPED")
             return
+
+        probe_urls = [
+            {"url": url, "headers": {"Range": f"bytes={r}"} if r else {}} for url, r in segments[:first_period_end]
+        ]
+        key_probe.preflight(drm, ctx.license_widevine, track_kid, lambda: init_data, probe_urls, session, len(segments))
 
         progress(total=len(segments))
 
@@ -1224,20 +1242,20 @@ class DASH:
             init_url = urljoin(rep_base_url, init_attrs.get("sourceURL") or "")
             same_file = init_url == rep_base_url
             init_range_header = {"Range": f"bytes={init_range}"} if init_range else None
-            slice_range = request_range(init_range_header) if init_range_header else None
             if (same_file and init_range) or (not same_file and (probe_kid or probe_init)):
-                res = unrecorded(session, "get", init_url, headers=init_range_header, stream=True)
-                res.raise_for_status()
-                content_range = parse_content_range(res.headers.get("Content-Range"))
-                if init_range_header and not (
-                    res.status_code == 206 and slice_range and range_answers(content_range, slice_range)
-                ):
-                    res.close()
-                    raise click.ClickException(
-                        f"Init range {init_range} of {safe_display_url(init_url)} got {res.status_code} "
-                        f"with Content-Range {res.headers.get('Content-Range')!r}"
-                    )
-                init_data = res.content
+                with unrecorded(session, "get", init_url, headers=init_range_header, stream=True) as res:
+                    res.raise_for_status()
+                    content_range = None
+                    if init_range_header:
+                        content_range = range_answer(
+                            Mode.ITEM, init_range_header, res.status_code, res.headers.get("Content-Range")
+                        ).content_range
+                        if content_range is None:
+                            raise click.ClickException(
+                                f"Init range {init_range} of {safe_display_url(init_url)} got {res.status_code} "
+                                f"with Content-Range {res.headers.get('Content-Range')!r}"
+                            )
+                    init_data = res.content
                 if probe_kid:
                     track_kid = track.get_key_id(init_data)
                 if content_range and same_file:
@@ -1480,6 +1498,72 @@ class DASH:
         )
 
     @staticmethod
+    def get_closed_captions(adaptation_set: Element, representation: Element | None = None) -> list[dict[str, Any]]:
+        """The CEA-608/708 captions the Accessibility descriptors declare, in the shape HLS gives Video.closed_captions.
+
+        A value lists ``channel=language`` entries split by ``;`` (SCTE 214-1, DASH-IF IOP): ``CC1=eng`` or ``1=eng``
+        for CEA-608 channels 1 to 4, ``1=lang:eng,war:1,er:1`` or ``SERVICE1=eng`` for CEA-708 services 1 to 63, or a
+        bare language that takes the channel of its position. Unknown sub-parameters are ignored, a malformed entry
+        is skipped, and the first entry for a channel wins, Representation before AdaptationSet.
+        """
+        prefixes = {CEA608_SCHEME: ("CC", 4), CEA708_SCHEME: ("SERVICE", 63)}
+        captions: dict[str, dict[str, Any]] = {}
+        bare_schemes: list[str] = []
+        for descriptor in DASH.find_elements("Accessibility", adaptation_set, representation, both=True):
+            scheme = prefixes.get((descriptor.get("schemeIdUri") or "").strip().lower())
+            if not scheme:
+                continue
+            prefix, last = scheme
+            raw_value = descriptor.get("value")
+            if raw_value is None:
+                if prefix not in bare_schemes:
+                    bare_schemes.append(prefix)
+                continue
+            for position, raw in enumerate(raw_value.split(";"), start=1):
+                item = raw.strip()
+                if not item:
+                    continue
+                channel, sep, params = (part.strip() for part in item.partition("="))
+                if not sep:
+                    channel, params = str(position), item
+                    if not tag_is_valid(params):
+                        continue
+                elif not params:
+                    continue
+                digits = channel.upper().removeprefix(prefix)
+                if not (digits.isascii() and digits.isdigit() and len(digits) <= 2) or not 1 <= int(digits) <= last:
+                    continue
+                language = None
+                invalid_lang = False
+                for param in params.split(","):
+                    key, _, val = (x.strip() for x in param.rpartition(":"))
+                    if key.lower() in ("", "lang"):
+                        if not tag_is_valid(val):
+                            invalid_lang = True
+                            continue
+                        if not val.lower().startswith("und"):
+                            language = str(Language.get(val))
+                        invalid_lang = False
+                        break
+                if invalid_lang and language is None:
+                    continue
+                instream_id = f"{prefix}{int(digits)}"
+                captions.setdefault(
+                    instream_id,
+                    {"language": language, "name": None, "instream_id": instream_id, "characteristics": None},
+                )
+        if not captions:
+            for prefix in bare_schemes:
+                instream_id = f"{prefix}1"
+                captions[instream_id] = {
+                    "language": None,
+                    "name": None,
+                    "instream_id": instream_id,
+                    "characteristics": None,
+                }
+        return list(captions.values())
+
+    @staticmethod
     def get_sample_rate(value: str | None) -> int | None:
         """The audioSamplingRate in Hz; of a "min max" pair (ISO/IEC 23009-1) the max."""
         rate = (value or "").split()
@@ -1629,13 +1713,14 @@ class DASH:
     def get_clearkey(protection: Element, protections: list[Element]) -> ClearKeyCENC | None:
         """The ClearKeyCENC of a ClearKey or W3C common PSSH ContentProtection, or None when it names no real KID.
 
-        The KID is the default_KID of the element, else of a sibling (DASH-IF puts it on mp4protection), else each KID
-        of its common PSSH box.
+        The KID is the first real default_KID of the element, else of a sibling (DASH-IF puts it on mp4protection), else
+        each KID of its common PSSH box.
         """
-        kid = next(filter(None, map(DASH.default_kid, [protection, *protections])), None)
+        default_kids = map(DASH.default_kid, [protection, *protections])
+        kid = next((k for k in default_kids if k and k not in PLACEHOLDER_KIDS), None)
         kids = (
             [kid]
-            if kid and kid not in PLACEHOLDER_KIDS
+            if kid
             else common_pssh_kids(protection.findtext("{urn:mpeg:cenc:2013}pssh") or protection.findtext("pssh"))
         )
         if not kids:

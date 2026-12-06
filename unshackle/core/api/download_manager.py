@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import importlib
 import json
 import logging
 import threading
@@ -16,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from unshackle.core.api.events import bus, publish_service_event, put_latest
 from unshackle.core.api.job_channel import (
     PROGRESS_FIELDS,
+    WORKER_STDERR_LIMIT,
     JobPayload,
     JobProgress,
     ProgressSink,
@@ -26,6 +26,7 @@ from unshackle.core.api.job_channel import (
 from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState, failure_after
 from unshackle.core.credential import Credential
+from unshackle.core.notifications import notify_outcome
 from unshackle.core.utils.redact import REDACTED, URL_USERINFO_RE, redact_all, redact_path, redact_text
 
 if TYPE_CHECKING:
@@ -120,7 +121,6 @@ class JobStatus(Enum):
     CANCELLED = "cancelled"
 
 
-WORKER_STDERR_LIMIT = 64 * 1024
 # Job fields for the job's owner alone: never in a dashboard event or the dashboard job list. Of these, the job
 # history keeps only a terminal authentication state.
 OWNER_ONLY_FIELDS = frozenset({"approval", "authentication"})
@@ -158,6 +158,11 @@ class DownloadJob(JobProgress):
     # X-Secret-Key that created the job; scopes per-caller access, never serialized into to_dict().
     owner_key: str | None = None
 
+    # The bytes/sec cap the job's worker runs with, None for no cap; own_speed_limit when an admin set it for this
+    # job alone, so a change of the global limit leaves it be.
+    speed_limit: float | None = None
+    own_speed_limit: bool = False
+
     def to_dict(self, include_full_details: bool = False) -> dict[str, Any]:
         """Convert job to dictionary for JSON response."""
         result: dict[str, Any] = {
@@ -167,6 +172,7 @@ class DownloadJob(JobProgress):
             "service": self.service,
             "title_id": self.title_id,
             **{name: getattr(self, name) for name in PROGRESS_FIELDS if name != "output_files"},
+            "speed_limit": self.speed_limit,
         }
 
         if include_full_details:
@@ -391,12 +397,13 @@ def perform_download(
     progress_callback: ProgressSink | None = None,
     *,
     archive_scope: str = "api-unowned",
+    speed_limit: float | None = None,
 ) -> list[str]:
     """Do the synchronous download work for a job.
 
     ``params`` holds the API's form of the ``dl`` options; ``api_plan`` checks and casts them into the dl context,
     which feeds dl() and dl.result() as on the CLI. The service is built through its click cli like every other
-    server path.
+    server path. ``speed_limit`` is the job's share of serve's global_speed_limit.
     """
 
     from contextlib import redirect_stderr, redirect_stdout
@@ -436,6 +443,7 @@ def perform_download(
     from unshackle.core.run_plan import RunStopped, api_plan
 
     ctx = api_plan(params, client_sent_keys(params)).context(dl.cli, service)
+    ctx.params["speed_limit"] = speed_limit
     launch(ctx, {"client_argv": f"{relay_label(params)} download job {job_id}"})
     dl_instance = dl(ctx=ctx, proxy_providers=job_providers(params), **ctx.params)
     dl_instance.archive_scope = archive_scope
@@ -781,6 +789,8 @@ class DownloadQueueManager:
                 # Start processing the job
                 job.status = JobStatus.DOWNLOADING
                 job.started_time = datetime.now()
+                if not job.own_speed_limit:  # the downloading event shows the limit its worker starts with
+                    job.speed_limit = self.worker_speed_limit()
                 self.publish(job, "status")
 
                 log.info(f"Worker {worker_name} starting job {job.job_id}")
@@ -807,6 +817,11 @@ class DownloadQueueManager:
                     finalize_job_authentication(job)
                     record_job_history(job)
                     self.publish_terminal(job)
+                    if job.status is JobStatus.COMPLETED:
+                        notify_outcome(job.service, job.output_files, subject=job.title_id)
+                    elif job.status is JobStatus.FAILED:
+                        error = _redact_text(job.error_message, job.parameters, job.service) or "unknown error"
+                        notify_outcome(job.service, error=error, subject=job.title_id)
                     if job.job_id in self._active_downloads:
                         del self._active_downloads[job.job_id]
 
@@ -848,28 +863,59 @@ class DownloadQueueManager:
             raise
 
     def worker_speed_limit(self) -> float | None:
-        """Return one job worker's share of the locked global speed limit, or None when unset."""
-        requests_downloader = importlib.import_module("unshackle.core.downloaders.requests")
+        """Return one job worker's share of serve's global_speed_limit, or None when unset."""
+        from unshackle.core.config import config
+        from unshackle.core.downloaders import parse_speed_limit
 
-        limiter = requests_downloader.speed_limiter
-        if not (requests_downloader.speed_limit_locked and limiter):
-            return None
-        return limiter.rate / max(1, self.max_concurrent_downloads)
+        rate = parse_speed_limit(config.serve.get("global_speed_limit"))
+        return rate / max(1, self.max_concurrent_downloads) if rate else None
+
+    def set_global_speed_limit(self, rate: float | None) -> None:
+        """Set serve's global_speed_limit until the next config reload, and send each running job its new share.
+
+        A job with its own limit keeps it.
+        """
+        from unshackle.core.config import config
+
+        config.serve["global_speed_limit"] = rate
+        share = self.worker_speed_limit()
+        for job_id in list(self._workers):
+            job = self._jobs.get(job_id)
+            if job is not None and not job.own_speed_limit:
+                self.send_speed_limit(job, share)
+
+    def set_job_speed_limit(self, job: DownloadJob, rate: float | None) -> None:
+        """Give one job its own speed limit, ``None`` for no cap; a running job's worker takes it at once."""
+        job.own_speed_limit = True
+        self.send_speed_limit(job, rate)
+
+    def send_speed_limit(self, job: DownloadJob, rate: float | None) -> None:
+        job.speed_limit = rate
+        worker = self._workers.get(job.job_id)
+        if worker is not None:
+            worker.set_speed_limit(rate)
+        self.publish(job, "progress")
 
     async def run_download_async(self, job: DownloadJob) -> list[str]:
         """Invoke a job worker subprocess to do the download."""
         owner = getattr(job, "owner_key", None)
+        if not job.own_speed_limit:
+            job.speed_limit = self.worker_speed_limit()
+        sent = job.speed_limit
         worker = await WorkerProcess.spawn(
             JobPayload(
                 job.job_id,
                 job.service,
                 job.title_id,
                 job.parameters,
-                self.worker_speed_limit(),
+                job.speed_limit,
                 archive_scope=f"api-{hashlib.sha256(owner.encode()).hexdigest()}" if owner else "api-unowned",
             )
         )
         self._workers[job.job_id] = worker
+        wanted = job.speed_limit if job.own_speed_limit else self.worker_speed_limit()
+        if wanted != sent:  # a limit changed while the worker spawned, before it was in _workers
+            self.send_speed_limit(job, wanted)
 
         try:
             while True:

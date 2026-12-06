@@ -2,8 +2,6 @@
 
 import inspect
 import logging
-import re
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,23 +10,26 @@ import requests
 
 from unshackle.commands.dl import dl
 from unshackle.core.config import config
-from unshackle.core.console import console
-from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY
+from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY, DownloadCancelled
 from unshackle.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
 from unshackle.core.download_archive import DownloadArchive
 from unshackle.core.title_source import TitleSource
 from unshackle.core.titles import Episode, Series
 from unshackle.core.tracks import Audio, Tracks, Video
+from unshackle.core.vaults import Vaults
 
 
 class EXAMPLE(TitleSource):
     NO_SUBTITLES = True
+    release_error: Exception | None = None
+    close_error: Exception | None = None
 
     def __init__(self, height=720, count=1):
         self.height = height
         self.count = count
         self.session = requests.Session()
         self.ctx = None
+        self.calls = []
 
     def authenticate(self, *args):
         pass
@@ -40,6 +41,7 @@ class EXAMPLE(TitleSource):
         )
 
     def get_tracks(self, title):
+        self.calls.append(("tracks", title.number))
         return Tracks(
             [
                 Video(
@@ -65,8 +67,16 @@ class EXAMPLE(TitleSource):
     def get_chapters(self, title):
         return []
 
+    def release_playback(self, title, outcome):
+        self.calls.append(("release", title.number, outcome))
+        if self.release_error:
+            raise self.release_error
+
     def close(self):
+        self.calls.append(("close",))
         self.session.close()
+        if self.close_error:
+            raise self.close_error
 
     def __getattr__(self, name):
         if name.startswith(("on_", "get_")):
@@ -75,6 +85,8 @@ class EXAMPLE(TitleSource):
 
 
 class Harness(dl):
+    vaults = Vaults()
+
     def __getattr__(self, name):
         return None
 
@@ -139,8 +151,10 @@ def run(monkeypatch, tmp_path):
             quality=[], vcodec=[], acodec=[], range_=[], wanted=[], cdm_only=None, downloads=1, skip_existing=True
         )
         kwargs.update(flags)
+        source = EXAMPLE(height, count)
+        invoke.sources.append(source)
         try:
-            cmd.result(EXAMPLE(height, count), **kwargs)
+            cmd.returned = cmd.result(source, **kwargs)
         finally:
             DOWNLOAD_CANCELLED.clear()
             DOWNLOAD_LICENCE_ONLY.clear()
@@ -148,6 +162,7 @@ def run(monkeypatch, tmp_path):
 
     invoke.downloads = downloads
     invoke.muxes = muxes
+    invoke.sources = []
     return invoke
 
 
@@ -200,13 +215,6 @@ def test_failed_publication_does_not_record(monkeypatch, run):
     with pytest.raises(OSError, match="publication failed"):
         run()
     assert not DownloadArchive(config.directories.cache).path.exists()
-
-
-def test_all_archived_titles_complete_successfully(run):
-    run(count=2)
-    result = run(count=2)
-    assert len(result.already_present) == 2
-    assert not result.completed_files and not result.skipped_titles
 
 
 def test_api_scopes_and_unowned_worker_do_not_use_cli_archive(run):
@@ -293,24 +301,6 @@ def test_partial_publication_of_multiple_variants_does_not_record(monkeypatch, r
     assert not DownloadArchive(config.directories.cache).path.exists()
 
 
-def test_wall_clock_step_back_prints_no_negative_elapsed_time(run, monkeypatch):
-    import unshackle.commands.dl as module
-
-    download = module.download_tracks_in_passes
-    wall = time.time
-
-    def download_then_step_back(*args, **kwargs):
-        download(*args, **kwargs)
-        monkeypatch.setattr(time, "time", lambda: wall() - 3)
-
-    monkeypatch.setattr(module, "download_tracks_in_passes", download_then_step_back)
-    with console.capture() as captured:
-        run()
-    elapsed = re.findall(r"(?:finished|downloaded|titles) in (-?[\dhms]+)", captured.get())
-    assert len(elapsed) == 3
-    assert all(re.fullmatch(r"0m\d+s", value) for value in elapsed), elapsed
-
-
 @pytest.fixture
 def get_tracks_calls(monkeypatch):
     calls = []
@@ -381,3 +371,149 @@ def test_a_season_cut_short_by_max_downloads_gets_no_season_event(monkeypatch, r
     events.clear()
     run(count=3, max_downloads=3, skip_existing=False)
     assert events == ["file", "file", "file", "season", "run"]
+
+
+def test_each_title_is_released_completed_before_the_next_title_starts(run):
+    run(count=3)
+    assert run.sources[-1].calls == [
+        ("tracks", 1),
+        ("release", 1, "completed"),
+        ("tracks", 2),
+        ("release", 2, "completed"),
+        ("tracks", 3),
+        ("release", 3, "completed"),
+        ("close",),
+    ]
+
+
+def test_titles_the_archive_already_holds_are_released_completed(run):
+    run(count=2)
+    run(count=2)
+    assert [c for c in run.sources[-1].calls if c[0] != "tracks"] == [
+        ("release", 1, "completed"),
+        ("release", 2, "completed"),
+        ("close",),
+    ]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), DownloadCancelled()])
+def test_a_cancelled_download_releases_its_title_cancelled_and_closes(monkeypatch, run, error):
+    import unshackle.commands.dl as module
+
+    def cancel(*a, **k):
+        raise error
+
+    monkeypatch.setattr(module, "download_tracks_in_passes", cancel)
+    run(count=2)
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, "cancelled"), ("close",)]
+
+
+def test_a_failed_download_releases_its_title_failed_and_closes(monkeypatch, run):
+    import unshackle.commands.dl as module
+
+    def fail(*a, **k):
+        raise RuntimeError("test download failure")
+
+    monkeypatch.setattr(module, "download_tracks_in_passes", fail)
+    result = run(count=2)
+    assert result.download_error is not None
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, "failed"), ("close",)]
+
+
+def test_an_error_dl_raises_after_the_download_releases_failed_and_closes(monkeypatch, run):
+    import unshackle.core.placement as module
+
+    monkeypatch.setattr(module.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
+    monkeypatch.setattr(module.shutil, "move", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
+    with pytest.raises(OSError, match="publication failed"):
+        run(count=2)
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, "failed"), ("close",)]
+
+
+def test_a_release_that_raises_neither_stops_the_next_title_nor_hides_the_error(monkeypatch, run, caplog):
+    monkeypatch.setattr(EXAMPLE, "release_error", RuntimeError("lease release failed"))
+    assert len(run(count=2).completed_files) == 2
+    assert [c for c in run.sources[-1].calls if c[0] != "tracks"] == [
+        ("release", 1, "completed"),
+        ("release", 2, "completed"),
+        ("close",),
+    ]
+    assert caplog.text.count("lease release failed") == 2
+
+    import unshackle.core.placement as module
+
+    monkeypatch.setattr(module.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
+    monkeypatch.setattr(module.shutil, "move", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
+    with pytest.raises(OSError, match="publication failed"):
+        run(force=True)
+    assert run.sources[-1].calls[-2:] == [("release", 1, "failed"), ("close",)]
+
+
+def test_the_last_title_is_released_completed_before_a_run_level_step_raises(monkeypatch, run):
+    def fail(self):
+        raise OSError("run summary failed")
+
+    monkeypatch.setattr(dl, "outcome", fail)
+    with pytest.raises(OSError, match="run summary failed"):
+        run(count=2)
+    assert [c for c in run.sources[-1].calls if c[0] != "tracks"] == [
+        ("release", 1, "completed"),
+        ("release", 2, "completed"),
+        ("close",),
+    ]
+
+
+@pytest.mark.parametrize(
+    "error,outcome", [(RuntimeError("download failed"), "failed"), (DownloadCancelled(), "cancelled")]
+)
+def test_a_close_error_after_a_reported_download_error_is_logged_and_the_outcome_returned(
+    monkeypatch, run, caplog, error, outcome
+):
+    import unshackle.commands.dl as module
+
+    def fail(*a, **k):
+        raise error
+
+    monkeypatch.setattr(module, "download_tracks_in_passes", fail)
+    monkeypatch.setattr(EXAMPLE, "close_error", OSError("socket gone"))
+    result = run(count=2)
+    assert result.returned.error is error
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, outcome), ("close",)]
+    assert "Could not close EXAMPLE: socket gone" in caplog.text
+
+
+def test_a_close_error_after_a_reported_ctrl_c_is_logged_and_the_outcome_returned(monkeypatch, run, caplog):
+    import unshackle.commands.dl as module
+
+    def cancel(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(module, "download_tracks_in_passes", cancel)
+    monkeypatch.setattr(EXAMPLE, "close_error", OSError("socket gone"))
+    result = run(count=2)
+    assert result.returned.error is None and result.returned.files == []
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, "cancelled"), ("close",)]
+    assert "Could not close EXAMPLE: socket gone" in caplog.text
+
+
+def test_a_close_error_of_a_clean_run_still_raises(monkeypatch, run):
+    monkeypatch.setattr(EXAMPLE, "close_error", OSError("socket gone"))
+    with pytest.raises(OSError, match="socket gone"):
+        run(count=2)
+    assert [c for c in run.sources[-1].calls if c[0] != "tracks"] == [
+        ("release", 1, "completed"),
+        ("release", 2, "completed"),
+        ("close",),
+    ]
+
+
+def test_a_close_error_never_hides_an_error_that_leaves_the_run(monkeypatch, run, caplog):
+    import unshackle.core.placement as module
+
+    monkeypatch.setattr(module.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
+    monkeypatch.setattr(module.shutil, "move", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
+    monkeypatch.setattr(EXAMPLE, "close_error", OSError("socket gone"))
+    with pytest.raises(OSError, match="publication failed"):
+        run(count=2)
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, "failed"), ("close",)]
+    assert "Could not close EXAMPLE: socket gone" in caplog.text

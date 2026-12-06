@@ -10,7 +10,7 @@ from enum import Enum
 from functools import partial
 from http.cookiejar import CookieJar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 from uuid import UUID
 
 import click
@@ -28,6 +28,9 @@ from unshackle.core.utilities import declared_kwargs
 if TYPE_CHECKING:
     from unshackle.core.drm.cbcs import SampleDecrypter
     from unshackle.core.remote_service import ServerVault
+
+PlaybackOutcome = Literal["completed", "cancelled", "failed"]
+"""How the playback of one title ended, as ``release_playback`` gets it."""
 
 
 class KeyArrival(Enum):
@@ -108,8 +111,9 @@ class ServerKeySource(Protocol):
         """The content keys the server licenses for ``drm`` of ``track``, or None when it hands ``track`` to this machine's CDM.
 
         Call it only for a track ``licenses_locally`` does not name; after None, it names the track. ``kid`` is
-        the KID the answer must hold. A failed request returns no keys. A refusal this machine cannot take over
-        raises ClickException.
+        the KID the answer must hold. A failed request or an answer without that content key hands the track to
+        this machine only when the service's own ``cdm`` entry named its device. Otherwise it, a track with no
+        header and a refusal this machine cannot take over raise a DRM_ERROR ClickException.
         """
 
     def license_file(self, track: AnyTrack) -> str:
@@ -127,10 +131,11 @@ class TitleSource(metaclass=ABCMeta):
     dl asks the source what it can do (``key_arrival``, ``key_source``, ``cache_identity``, ``login_cookies``).
     """
 
-    NO_SUBTITLES: bool = False  # the source has no subtitles; dl skips the subtitle and caption extraction.
-    ANIME: bool = False  # service catalogue is anime; metadata lookups prefer AniList. Title.anime overrides per title.
-    METADATA_PROVIDER: str | None = None  # metadata lookups try this provider first. Title.metadata_provider overrides.
-    DAILY: bool = False  # catalog is daily/date-based. episodes are named by air date. Title.daily overrides per title.
+    NO_SUBTITLES: bool = False
+    ANIME: bool = False
+    METADATA_PROVIDER: str | None = None
+    DAILY: bool = False
+    LICENSE_FIRST: bool = False
 
     ctx: click.Context
     log: logging.Logger
@@ -274,6 +279,14 @@ class TitleSource(metaclass=ABCMeta):
     def get_chapters(self, title: Title_T) -> Chapters:
         """The chapters of ``title``."""
 
+    def release_playback(self, title: Title_T, outcome: PlaybackOutcome) -> None:
+        """Release what the source holds for the playback of ``title``, such as a stream lease or a heartbeat.
+
+        dl calls it once per title it starts, from before ``get_tracks``, ahead of the next title and of ``close``:
+        ``completed`` when the title ended without error (a listing, a skip or ``--skip-dl`` too), ``cancelled``
+        on Ctrl+C or a cancelled download, ``failed`` on any other error. dl logs an exception it raises.
+        """
+
     def close(self) -> None:
         """Release what the source holds open once dl has finished every title."""
 
@@ -359,4 +372,4 @@ def service_licence(source: TitleSource, drm_system: str, **kwargs: Any) -> Any:
     return fn(**declared_kwargs(fn, {**kwargs, "drm_system": drm_system} if hook else kwargs))
 
 
-__all__ = ("CacheIdentity", "KeyArrival", "ServerKeySource", "TitleSource", "service_licence")
+__all__ = ("CacheIdentity", "KeyArrival", "PlaybackOutcome", "ServerKeySource", "TitleSource", "service_licence")

@@ -8,6 +8,7 @@ from unshackle.core.drm.clearkey_ctr import ClearKeyCTR, whole_file_cipher
 from unshackle.core.drm.custom import CustomDRM, custom_drm
 from unshackle.core.drm.paged_aac import PAGED_AAC
 from unshackle.core.drm.playready import PlayReady
+from unshackle.core.drm.sample_aes import SampleAES
 from unshackle.core.drm.widevine import Widevine
 from unshackle.core.vault import is_null_key
 
@@ -22,6 +23,19 @@ def own_cipher(drm: Any) -> bool:
 def device_licensed(drm: Any) -> TypeGuard[CustomDRM]:
     """True for a plugin DRM that a plugin device licenses, which the server may license and the decode check judges."""
     return isinstance(drm, CustomDRM) and drm.plugin.licensing == "local"
+
+
+def needs_decode_check(drm: Any) -> bool:
+    """True for a bridged DRM or a device-licensed plugin DRM: no vault gets its licence keys until a decode check passes."""
+    return bool(getattr(drm, "bridged", False)) or device_licensed(drm)
+
+
+def track_needs_decode_check(track: Any) -> bool:
+    """True for a track with a ``needs_decode_check`` DRM: the server caches none of its licence keys.
+
+    Only the client's decode check proves them.
+    """
+    return any(needs_decode_check(drm) for drm in getattr(track, "drm", None) or [])
 
 
 def held_key(drm: Any) -> bool:
@@ -55,6 +69,7 @@ __all__ = (
     "ClearKeyCTR",
     "Widevine",
     "PlayReady",
+    "SampleAES",
     "CustomDRM",
     "custom_drm",
     "PAGED_AAC",
@@ -62,6 +77,8 @@ __all__ = (
     "own_cipher",
     "held_key",
     "device_licensed",
+    "needs_decode_check",
+    "track_needs_decode_check",
     "whole_file_cipher",
     "drop_null_keys",
     "is_null_key",

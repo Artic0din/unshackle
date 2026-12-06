@@ -1,9 +1,8 @@
 """The messages a remote server starts for a remote session, on the client.
 
 The server starts some messages itself: a login prompt, a call on this machine's CDM, a service log record, a
-device approval, a login lifecycle state, a login state change and a drain notice. :func:`open_channel` gives :class:`RemoteService` one of two adapters with
-the same methods. :class:`WebSocketChannel` gets the messages on the remote session channel. :class:`PollingChannel` asks
-the server for them, when the channel upgrade is refused or fails, and while the channel is down.
+device approval, a login lifecycle state, a login state change and a drain notice. :func:`open_channel` gives
+:class:`RemoteService` the remote session channel, a WebSocket that :class:`WebSocketChannel` holds open.
 """
 
 from __future__ import annotations
@@ -12,15 +11,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import random
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager
 from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
-import requests
 from aiohttp import WSMsgType
 
 from unshackle.core.approval import ApprovalNotice
@@ -31,25 +28,20 @@ from unshackle.core.authentication import (
     failure_after,
 )
 from unshackle.core.console import prompt_user, show_approval, show_notice, show_qr
+from unshackle.core.notifications import notify_needs_auth
 from unshackle.core.remote_protocol import (
     CHANNEL_ROUTE,
     CHANNEL_SESSION_GONE,
-    LOGS_ROUTE,
-    PROMPT_ROUTE,
-    SAMPLES_ROUTE,
-    SESSION_ROUTE,
+    APIErrorCode,
     AuthStatus,
     ChannelAnswer,
     ChannelMessage,
     ClientErrorKind,
     LogRecord,
-    LogsReply,
-    PromptAnswer,
-    PromptReply,
-    SessionInfo,
 )
 from unshackle.core.remote_service import RemoteError, cancelled, pause, quiet, require_run, ws_headers
-from unshackle.core.tunnel import HEARTBEAT, retry_after, run_loop
+from unshackle.core.tunnel import HEARTBEAT, env_proxy_hop, netrc_auth_for, refusal, retry_after, run_loop, ws_tls
+from unshackle.core.utils.redact import safe_display_url
 
 if TYPE_CHECKING:
     from unshackle.core.remote_service import RemoteService
@@ -58,14 +50,10 @@ log = logging.getLogger("remote_channel")
 
 AUTH_TIMEOUT = 600.0
 AUTH_POLL_INTERVAL = 2.0
-# Seconds between prompt polls while a request runs; each poll counts against the client's API rate limit. A client
-# that relays CDM calls polls fast, as the server drops a call no poll fetches within 10 seconds. One without a local
-# CDM polls only for a device approval a service asks for after login, which stays up for minutes.
-CDM_POLL_INTERVAL = 0.5
-APPROVAL_POLL_INTERVAL = 15.0
-KEEPALIVE_MIN_INTERVAL = 5.0
 CONNECT_TIMEOUT = 10.0
 RECONNECT_DELAY = 1.0
+RECONNECT_MAX = 5.0  # below CDM_PICKUP_TIMEOUT, so a CDM call made while the channel is down still reaches this client
+RETRIED_STATUSES = (429, 502, 503, 504)  # a gateway or a rate limit that can pass: the first open tries once more
 GONE_STATUSES = (401, 403, 404)  # the API key or the remote session is gone, so a reconnect cannot help
 SEND_TIMEOUT = 10.0
 CDM_CLOSE_TIMEOUT = 5.0
@@ -80,7 +68,7 @@ def server_qr(value: object) -> str | None:
 
 
 class ServerMessages:
-    """What this client does with each message the server starts, whichever adapter brought it."""
+    """What this client does with each message the server starts."""
 
     def __init__(self, service: RemoteService) -> None:
         self.service = service
@@ -92,11 +80,8 @@ class ServerMessages:
         self.approval_lock = Lock()  # also orders the lifecycle states this login relays
         self.approval: ApprovalNotice | None = None  # the device approval this login shows now
 
-    def route(self, route: str) -> str:
-        return route.format(session_id=self.service.lifetime.require_session())
-
     def show_logs(self, records: list[LogRecord]) -> None:
-        """Log the service's server-side records here, each once: a record that the other path brought is skipped."""
+        """Log the service's server-side records here, each once: a record that a reconnect brought again is skipped."""
         from unshackle.core.api.sanitize import sanitize_log
 
         with self.log_lock:
@@ -117,7 +102,7 @@ class ServerMessages:
                 self.log_seq = seq
 
     def answer_cdm(self, call: dict[str, Any]) -> dict[str, Any]:
-        """Run one of the server's CDM calls on this machine's device; both adapters share its CDM sessions."""
+        """Run one of the server's CDM calls on this machine's device."""
         from unshackle.core.cdm.client_relay import answer_cdm_call
 
         with self.cdm_lock:
@@ -133,27 +118,29 @@ class ServerMessages:
 
         prompt = sanitize_log(prompt, keep_lines=True)
         code = server_qr(qr)
+        notify_needs_auth(getattr(self.service, "service_tag", ""), "login input")
         bridge = self.service._input_bridge
         try:
             return str(bridge.request_input(prompt, qr=code) if bridge else prompt_user(prompt, code))
         except EOFError:
             raise RemoteError("Remote auth needs interactive input but stdin is closed", ClientErrorKind.AUTH) from None
 
-    def relay_approval(self, raw: object, stop: Event | None = None) -> None:
+    def relay_approval(self, raw: object) -> None:
         """Show the server's device approval, or clear it with None, where this login's user sees it.
 
         That is the bridge of a serve relaying for a REST client, else the terminal or the job's approval handler.
-        Any thread can relay: the terminal display belongs to this login, not to the thread. A poller passes its
-        *stop*: once set, a reply that comes late changes nothing the next poller shows.
+        Any thread can relay: the terminal display belongs to this login, not to the thread.
         """
         try:
             approval = ApprovalNotice.from_dict(cast(dict[str, Any], raw)) if raw is not None else None
         except (TypeError, ValueError):
             raise RemoteError("Remote auth returned an invalid approval payload", ClientErrorKind.AUTH) from None
         with self.approval_lock:
-            if approval == self.approval or (stop is not None and stop.is_set()):
+            if approval == self.approval:
                 return
             previous, self.approval = self.approval, approval
+            if previous is None and approval is not None:  # a refreshed code is the same wait
+                notify_needs_auth(getattr(self.service, "service_tag", ""), "a login approval")
             bridge = self.service._input_bridge
             if bridge is not None:
                 # auth_qr is what /api/remote/logins shows its owner; elsewhere it is a notice's public qr, so
@@ -241,191 +228,16 @@ class ServerMessages:
             show_notice(None)
 
 
-class PollingChannel:
-    """The fallback: the client asks the server for each message.
+class WebSocketChannel:
+    """The remote session channel: the server sends its messages on a WebSocket that a daemon thread holds open.
 
-    The client uses it when a gateway or the server refuses the channel upgrade, when the connection fails, and while
-    the channel is down. It goes together with the polling routes.
+    While the WebSocket is down, the thread reconnects with a backoff. The thread never reopens a session: a close
+    with ``CHANNEL_SESSION_GONE`` ends it, and the next call finds the remote session gone.
     """
 
     def __init__(self, messages: ServerMessages) -> None:
         self.messages = messages
         self.service = messages.service
-        self.keepalive_stop = Event()
-        self.keepalive_stop.set()
-        self.drain_lock = Lock()
-        self.cdm_lock = Lock()
-        self.cdm_requests = 0
-        self.cdm_stop = Event()
-        self.paused: Callable[[], bool] = lambda: False
-
-    def wait_auth(self, timeout: float = AUTH_TIMEOUT, step: Callable[[], bool] | None = None) -> None:
-        """Poll the server until authentication completes, and answer its prompts and CDM calls.
-
-        ``step`` replaces :meth:`auth_step` for an adapter that learns the login state another way.
-        """
-        deadline = time.monotonic() + timeout
-        try:
-            while time.monotonic() < deadline:
-                require_run()
-                if (step or self.auth_step)():
-                    return
-            self.messages.end_login(AuthenticationState.TIMED_OUT)
-            raise RemoteError("Remote authentication timed out", ClientErrorKind.AUTH)
-        except BaseException as e:
-            self.messages.login_raised(e)
-            raise
-        finally:
-            self.messages.login_done()
-
-    def auth_step(self) -> bool:
-        """Poll the login state once: True when authenticated. Answer a prompt or a CDM call, or wait one interval."""
-        resp = cast(PromptReply, self.service.client.get(self.messages.route(PROMPT_ROUTE)))
-        status = resp.get("status")
-        seen = self.messages.log_seq
-        self.drain_logs()
-        self.messages.relay_approval(resp.get("approval"))
-        if "authentication" in resp:  # an older server never sends it
-            self.messages.relay_observation(resp["authentication"])
-        if status == AuthStatus.AUTHENTICATED:
-            return True
-        if status == AuthStatus.AUTHENTICATING:
-            self.messages.note_waiting(seen)
-        if status == AuthStatus.FAILED:
-            self.messages.end_login(AuthenticationState.ERROR)
-            raise RemoteError(
-                f"Remote auth failed: {resp.get('error', 'Authentication failed on server')}", ClientErrorKind.AUTH
-            )
-        if status == AuthStatus.PENDING_INPUT and isinstance(resp.get("cdm_call"), dict):
-            self.answer(json.dumps(self.messages.answer_cdm(resp["cdm_call"])))
-        elif status == AuthStatus.PENDING_INPUT:
-            self.answer(self.messages.ask_user(resp.get("prompt") or "Enter input: ", resp.get("qr")))
-        else:
-            pause(AUTH_POLL_INTERVAL)
-        return False
-
-    def answer(self, response: str) -> None:
-        self.service.client.post(self.messages.route(PROMPT_ROUTE), PromptAnswer(response=response))
-
-    def keep_alive(self) -> None:
-        """Send keep-alive requests so that a long download or mux operation does not outlive the server's idle TTL.
-
-        ``GET /api/session/{session_id}`` refreshes the idle timer and reports the TTL, so the thread sends a request
-        at an interval of one third of it, until :meth:`stop_keepalive`. A client that dies stops sending requests,
-        so the server still expires an abandoned remote session.
-        """
-        if not self.keepalive_stop.is_set():
-            return
-        stop = self.keepalive_stop = Event()
-        endpoint = self.messages.route(SESSION_ROUTE)
-
-        def ping() -> None:
-            info = cast(SessionInfo, self.service.client.probe(endpoint))
-            interval = max(float(info.get("expires_in") or 300) / 3, KEEPALIVE_MIN_INTERVAL)
-            while not stop.wait(interval):
-                self.service.client.probe(endpoint)
-
-        Thread(target=ping, name=f"{self.service.service_tag}-keepalive", daemon=True).start()
-
-    def stop_keepalive(self) -> None:
-        self.keepalive_stop.set()
-
-    def runs_service_code(self, endpoint: str) -> bool:
-        """Whether a request to *endpoint* runs service code on the server, which can make CDM calls."""
-        if self.service._session_id is None:
-            return False
-        own = {self.messages.route(route) for route in (PROMPT_ROUTE, LOGS_ROUTE, SAMPLES_ROUTE)}
-        return endpoint.startswith(self.messages.route(SESSION_ROUTE) + "/") and endpoint.partition("?")[0] not in own
-
-    @contextlib.contextmanager
-    def in_flight(self, endpoint: str) -> Iterator[None]:
-        """Answer the server's CDM calls, and show a device approval, while a remote session request runs service code.
-
-        One poller serves every concurrent request, and the local CDM sessions close when the last one ends. A client
-        without a local CDM polls only for an approval, so it polls rarely.
-        """
-        if not self.runs_service_code(endpoint):
-            yield
-            return
-        with self.cdm_lock:
-            self.cdm_requests += 1
-            if self.cdm_requests == 1:
-                self.cdm_stop = Event()
-                interval = CDM_POLL_INTERVAL if self.service.local_cdm is not None else APPROVAL_POLL_INTERVAL
-                Thread(
-                    target=self.poll_cdm_calls,
-                    args=(self.cdm_stop, interval),
-                    name=f"{self.service.service_tag}-cdm",
-                    daemon=True,
-                ).start()
-        try:
-            yield
-        finally:
-            with self.cdm_lock:
-                self.cdm_requests -= 1
-                last = self.cdm_requests == 0
-                if last:
-                    self.cdm_stop.set()
-            if last:
-                self.messages.close_cdm_sessions()
-
-    def poll_cdm_calls(self, stop: Event, interval: float | None = None) -> None:
-        endpoint = self.messages.route(PROMPT_ROUTE)
-        while not stop.wait(CDM_POLL_INTERVAL if interval is None else interval):
-            if self.paused():
-                continue
-            try:
-                reply = cast(PromptReply, self.service.client.probe(endpoint))
-                call = reply.get("cdm_call")
-                if isinstance(call, dict):
-                    with quiet():
-                        self.answer(json.dumps(self.messages.answer_cdm(call)))
-                with quiet():  # a service can ask for a device approval after login too
-                    self.messages.relay_approval(reply.get("approval"), stop)
-            # RuntimeError: a bridge with no user refuses the approval, and the poller must keep answering CDM calls
-            except (requests.RequestException, ValueError, SystemExit, RuntimeError) as e:
-                self.service.log.debug(f"CDM call poll failed: {e}")
-        with self.cdm_lock:
-            if stop is self.cdm_stop:  # no next request's poller shows the approval now
-                self.messages.relay_approval(None)
-
-    def drain_logs(self) -> None:
-        """Fetch the service's server-side log records for this remote session and log them here.
-
-        A relay failure must never break the operation itself, so this method swallows every error.
-        """
-        if not self.service._session_id or cancelled():
-            return
-        with self.drain_lock:
-            try:
-                with quiet():
-                    endpoint = self.messages.route(LOGS_ROUTE) + f"?since={self.messages.log_seq}"
-                    resp = cast(LogsReply, self.service.client.get_optional(endpoint))
-                if resp:
-                    self.messages.show_logs(resp.get("logs", []))
-            except (Exception, SystemExit):
-                return
-
-    def draining(self) -> bool:
-        """Whether the server announced a restart."""
-        info = cast(SessionInfo, self.service.client.probe(self.messages.route(SESSION_ROUTE)))
-        return bool(info.get("draining"))
-
-    def close(self) -> None:
-        self.stop_keepalive()
-
-
-class WebSocketChannel:
-    """The remote session channel: the server sends its messages on a WebSocket that a daemon thread holds open.
-
-    While the WebSocket is down, :attr:`fallback` polls and the thread reconnects with a backoff. The thread never
-    reopens a session: a close with ``CHANNEL_SESSION_GONE`` ends it, and the next call finds the session gone.
-    """
-
-    def __init__(self, messages: ServerMessages, fallback: PollingChannel) -> None:
-        self.messages = messages
-        self.service = messages.service
-        self.fallback = fallback
         self.headers = ws_headers(self.service.client)
         self.connected = Event()
         self.attempted = Event()
@@ -433,23 +245,30 @@ class WebSocketChannel:
         self.status: str | None = None
         self.error = ""
         self.failure: RemoteError | None = None
+        self.refusal: str | None = None
+        self.cause = "no answer"
         self.draining_now = False
         self.answers: dict[str, ChannelAnswer | None] = {}  # None while this client still works on the ask
-        fallback.paused = self.connected.is_set
         self.ws: aiohttp.ClientWebSocketResponse | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.task: asyncio.Task[None] | None = None
         self.stopped = False
         self.thread = Thread(target=run_loop, args=(self.run,), name=f"{self.service.service_tag}-channel", daemon=True)
 
-    def open(self, timeout: float = CONNECT_TIMEOUT) -> bool:
-        """Connect once; False when the server or a gateway refuses the channel, or the connection fails."""
+    def open(self, timeout: float = CONNECT_TIMEOUT) -> None:
+        """Connect once, or raise when the server or a gateway refuses the channel or the connection fails."""
         self.thread.start()
         pause(timeout, self.attempted)
-        if not self.connected.is_set():
-            self.close()
-            return False
-        return True
+        if self.connected.is_set():
+            return
+        self.close()
+        self.service.lifetime.require_open()
+        host = safe_display_url(self.service.client.server_url)
+        if self.refusal is not None:
+            raise RemoteError(
+                f"The remote server at {host} refused the session channel: {self.refusal}", ClientErrorKind.UNKNOWN
+            )
+        raise RemoteError(f"Could not open the session channel to {host}: {self.cause}", ClientErrorKind.CONNECT)
 
     async def run(self) -> None:
         self.loop, self.task = asyncio.get_running_loop(), asyncio.current_task()
@@ -465,31 +284,39 @@ class WebSocketChannel:
 
     async def connect(self) -> None:
         backoff = RECONNECT_DELAY
-        async with aiohttp.ClientSession(headers=self.headers) as http:
+        retried = False
+        async with aiohttp.ClientSession(
+            headers=self.headers, middlewares=(env_proxy_hop, netrc_auth_for(self.service.client.server_url))
+        ) as http:
             while True:
                 code = None
                 url = (
                     self.service.client.server_url
-                    + self.messages.route(CHANNEL_ROUTE)
+                    + CHANNEL_ROUTE.format(session_id=self.service.lifetime.require_session())
                     + f"?since={self.messages.log_seq}"
                 )
                 try:
-                    async with http.ws_connect(url, heartbeat=HEARTBEAT) as ws:
+                    async with http.ws_connect(url, heartbeat=HEARTBEAT, ssl=ws_tls(url)) as ws:
                         self.ws = ws
                         self.connected.set()
                         self.attempted.set()
-                        self.fallback.stop_keepalive()
                         backoff = RECONNECT_DELAY
                         await self.read(ws)
                         code = ws.close_code
                 except aiohttp.WSServerHandshakeError as e:
                     log.debug(f"The server refused the session channel: HTTP {e.status}")
-                    if not self.attempted.is_set() or e.status in GONE_STATUSES:
+                    if not self.attempted.is_set():
+                        self.refusal = refusal(e)
+                        if retried or e.status not in RETRIED_STATUSES or (retry_after(e) or 0) >= CONNECT_TIMEOUT:
+                            return
+                        retried = True
+                    elif e.status in GONE_STATUSES:
                         return
                     backoff = max(backoff, retry_after(e) or 0)
                 except (TimeoutError, aiohttp.ClientError, OSError) as e:
                     log.debug(f"The session channel could not connect: {e!r}")
                     if not self.attempted.is_set():
+                        self.cause = " ".join(str(e).split()) or type(e).__name__
                         return
                 finally:
                     self.ws = None
@@ -498,10 +325,10 @@ class WebSocketChannel:
                 if code == CHANNEL_SESSION_GONE:
                     log.debug("The server closed the session channel: the remote session is gone")
                     return
-                self.fallback.keep_alive()
                 log.debug(f"The session channel dropped, reconnecting in {backoff:.1f}s")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 30.0)
+                # jittered, so the clients of a restarted server do not all reconnect at the same moment
+                await asyncio.sleep(random.uniform(backoff / 2, backoff))  # nosec B311
+                backoff = min(backoff * 2, RECONNECT_MAX)
 
     async def read(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         async for msg in ws:
@@ -539,8 +366,11 @@ class WebSocketChannel:
             ask_id = data["id"]
             if ask_id not in self.answers:
                 self.answers[ask_id] = None
+                # only an answer goes: a forgotten waiting ask would ask the user again when the server resends it
                 if len(self.answers) > KEPT_ANSWERS:
-                    self.answers.pop(next(iter(self.answers)))
+                    answered = next((key for key, kept in self.answers.items() if kept is not None), None)
+                    if answered is not None:
+                        self.answers.pop(answered)
                 Thread(target=self.answer, args=(data,), name=f"{self.service.service_tag}-ask", daemon=True).start()
             elif kept := self.answers[ask_id]:
                 await ws.send_json(kept)  # the server sends an ask again after a reconnect when its answer was lost
@@ -570,15 +400,25 @@ class WebSocketChannel:
                 asyncio.run_coroutine_threadsafe(ws.send_json(answer), loop).result(SEND_TIMEOUT)
 
     def wait_auth(self, timeout: float = AUTH_TIMEOUT) -> None:
-        """Wait for the login state on the channel, and poll while the channel is down."""
-        self.fallback.wait_auth(timeout, self.auth_step)
+        """Wait for the login state on the channel, while another thread answers the server's prompts and CDM calls."""
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                require_run()
+                if self.auth_step():
+                    return
+            self.messages.end_login(AuthenticationState.TIMED_OUT)
+            raise RemoteError("Remote authentication timed out", ClientErrorKind.AUTH)
+        except BaseException as e:
+            self.messages.login_raised(e)
+            raise
+        finally:
+            self.messages.login_done()
 
     def auth_step(self) -> bool:
         """Wait one interval for the login state: True when authenticated."""
         if self.failure is not None:
             raise self.failure
-        if not self.connected.is_set():
-            return self.fallback.auth_step()
         self.changed.clear()
         if self.status == AuthStatus.AUTHENTICATED:
             return True
@@ -587,26 +427,12 @@ class WebSocketChannel:
             raise RemoteError(
                 f"Remote auth failed: {self.error or 'Authentication failed on server'}", ClientErrorKind.AUTH
             )
+        if not self.thread.is_alive():
+            raise RemoteError("The session channel closed before the login ended", APIErrorCode.SESSION_NOT_FOUND)
         seen = self.messages.log_seq
         if not pause(AUTH_POLL_INTERVAL, self.changed) and self.status == AuthStatus.AUTHENTICATING:
             self.messages.note_waiting(seen)
         return False
-
-    def keep_alive(self) -> None:
-        """An open channel keeps the remote session alive; the fallback pings while the channel is down."""
-        if not self.connected.is_set():
-            self.fallback.keep_alive()
-
-    def in_flight(self, endpoint: str) -> AbstractContextManager[None]:
-        """The fallback's CDM call poller, which polls only while the channel is down."""
-        return self.fallback.in_flight(endpoint)
-
-    def drain_logs(self) -> None:
-        if not self.connected.is_set():
-            self.fallback.drain_logs()
-
-    def draining(self) -> bool:
-        return self.draining_now if self.connected.is_set() else self.fallback.draining()
 
     def close(self) -> None:
         self.stopped = True
@@ -614,22 +440,11 @@ class WebSocketChannel:
             with contextlib.suppress(RuntimeError):  # the loop closes before its thread ends
                 self.loop.call_soon_threadsafe(self.task.cancel)
             self.thread.join(5)
-        self.fallback.close()
         self.messages.close_cdm_sessions()
 
 
-Channel = PollingChannel | WebSocketChannel
-
-
-def open_channel(service: RemoteService) -> Channel:
-    """The remote session channel when the server takes it, else the polling fallback, also for every later session."""
-    messages = ServerMessages(service)
-    fallback = PollingChannel(messages)
-    if service.client.no_channel:
-        return fallback
-    channel = service.lifetime.channel = WebSocketChannel(messages, fallback)
-    if channel.open():
-        return channel
-    service.lifetime.require_open()
-    service.client.no_channel = True
-    return fallback
+def open_channel(service: RemoteService) -> WebSocketChannel:
+    """Open the remote session channel of ``service``; raise when it cannot open."""
+    channel = service.lifetime.channel = WebSocketChannel(ServerMessages(service))
+    channel.open()
+    return channel

@@ -160,7 +160,7 @@ full detail:
 | `track_progress` | list | Per-active-track `{label, progress, speed}` entries. |
 | `segments_done` | number | Segments downloaded for the track in progress. |
 | `segments_total` | number | Total segments for the track in progress. |
-| `speed` | string or `null` | Transfer speed of the track in progress, e.g. `4.20 MB/s`. `null` when no track downloads. |
+| `speed` | string or `null` | Transfer speed of the track in progress, e.g. `4.2 MB/s`. `null` when no track downloads. |
 | `skipped_subtitles` | list | Subtitles that were skipped as non-fatal failures (when `skip_subtitle_errors` is set). |
 | `skipped_titles` | list | Titles that the run skipped because a requested track or language is missing, each `{title, reason}`. |
 | `input_prompt` | string or `null` | The prompt the service waits on. Answer it with `POST /api/download/jobs/{job_id}/input`. |
@@ -422,13 +422,13 @@ Each job carries a cancellation event. When you `DELETE` a live job:
   subprocess (escalating to `kill()` if it does not exit within 5 seconds), and raises
   a cancellation so the task unwinds. The subprocess model is what makes this a clean,
   immediate stop rather than a cooperative one. A job with the `remote` parameter first ends its
-  [remote session](remote-sessions.md#when-the-client-ends-a-remote-session), in at most 4
+  [remote session](../../guide/remote-sessions.md#when-the-client-ends-a-remote-session), in at most 4
   seconds, and runs no post-script after the cancel.
 
-### Secret handling in serialized jobs
+### Secret handling in serialised jobs
 
 Job parameters may carry secrets: a raw `user:pass` credential, or a proxy URL with
-embedded userinfo. Whenever the manager serializes a job (for an API response or the
+embedded userinfo. Whenever the manager serialises a job (for an API response or the
 history file), it masks the sensitive keys (`credential`, `credentials`, `password`,
 `token`, `api_key`) and strips userinfo from proxy URLs. The manager also scrubs
 free-text fields that a service might have leaked a secret into (`error_message`,
@@ -441,4 +441,4 @@ or logs them.
 - [Endpoints](endpoints.md): the full request/response reference for every job endpoint.
 - [Error Responses](errors.md): the error envelope, codes, and HTTP statuses a failed job reports.
 - [Authentication](authentication.md): the `X-Secret-Key` header and per-key service allowlists that gate job creation and retry.
-- [Downloading](../../guide/downloading.md): the equivalent options on the `dl` command line.
+- [CLI reference: `dl`](../../guide/cli-reference.md#dl): the equivalent options on the `dl` command line.

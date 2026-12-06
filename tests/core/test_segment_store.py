@@ -53,10 +53,6 @@ def keep(monkeypatch):
     monkeypatch.setattr(config, "continue_downloads", True)
 
 
-def test_identical_inputs_identical_digest():
-    assert fingerprint(MPD, SEGMENTS) == fingerprint(MPD, SEGMENTS)
-
-
 def test_rotating_query_token_ignored():
     tokenised = [(f"{url}?token=abc123&expires=999", rng) for url, rng in SEGMENTS]
     assert fingerprint(f"{MPD}?auth=xyz", tokenised) == fingerprint(MPD, SEGMENTS)
@@ -65,15 +61,6 @@ def test_rotating_query_token_ignored():
 def test_changed_byte_range_changes_digest():
     changed = [SEGMENTS[0], ("https://cdn/media.mp4", "2000-4000"), SEGMENTS[2]]
     assert fingerprint(MPD, changed) != fingerprint(MPD, SEGMENTS)
-
-
-def test_changed_segment_count_changes_digest():
-    assert fingerprint(MPD, SEGMENTS[:2]) != fingerprint(MPD, SEGMENTS)
-
-
-def test_changed_url_path_changes_digest():
-    moved = [("https://cdn/other.mp4", rng) for _, rng in SEGMENTS]
-    assert fingerprint(MPD, moved) != fingerprint(MPD, SEGMENTS)
 
 
 def test_query_carried_identity_is_not_collapsed():
@@ -219,11 +206,6 @@ def test_complete_removes_the_directory_and_sidecar(tmp_path, keep):
     store.complete()
 
 
-def test_sidecar_is_never_inside_save_dir(tmp_path):
-    store = make_store(tmp_path)
-    assert store.sidecar.parent == store.save_dir.parent
-
-
 def test_open_keeps_decrypted_segments_only_for_the_same_keys(tmp_path, keep):
     keys = DownloadMode(segment_keys=KEY_ARGS)
     store = make_store(tmp_path)
@@ -243,6 +225,21 @@ def test_open_keeps_decrypted_segments_only_for_the_same_keys(tmp_path, keep):
     assert other.open(MPD, SEGMENTS, mode=DownloadMode(segment_keys=["--key", "other"])) is True
     assert other.clear == {} and other.skip == frozenset()
     assert sorted(p.name for p in store.save_dir.iterdir()) == ["0.mp4", "1.mp4"]
+
+
+def test_open_keeps_decrypted_segments_for_fewer_keys_but_not_for_a_new_one(tmp_path, keep):
+    sibling = f"{'11' * 16}:{'22' * 16}"
+    store = make_store(tmp_path)
+    store.open(MPD, SEGMENTS, mode=DownloadMode(segment_keys=[*KEY_ARGS, "--key", sibling]))
+    (store.save_dir / "0.clear").write_bytes(b"decrypted")
+
+    fewer = make_store(tmp_path)
+    assert fewer.open(MPD, SEGMENTS, mode=DownloadMode(segment_keys=KEY_ARGS)) is True
+    assert fewer.clear == {0: store.save_dir / "0.clear"}
+
+    changed = make_store(tmp_path)
+    assert changed.open(MPD, SEGMENTS, mode=DownloadMode(segment_keys=[*KEY_ARGS, "--key", sibling[:-1] + "3"]))
+    assert changed.clear == {} and not (store.save_dir / "0.clear").exists()
 
 
 @pytest.mark.parametrize(

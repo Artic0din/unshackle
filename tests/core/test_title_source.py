@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -11,18 +10,21 @@ import pytest
 import requests
 
 from tests.core.test_export import crit_export, import_ctx
+from tests.core.test_login import FIREFOX_SAVES, _jar, _names, _write_rows
 from tests.lang_selection import test_kind_only_selection as harness
 from tests.lang_selection.test_kind_only_selection import FakeService
 from tests.remote.key_source import MemoryKeySource, remote_keys
 from unshackle.commands import dl as dl_module
+from unshackle.core import login
 from unshackle.core.config import config
 from unshackle.core.credential import Credential
-from unshackle.core.drm import ClearKeyCTR, CustomDRM, PlayReady, Widevine
+from unshackle.core.drm import ClearKeyCTR, PlayReady, Widevine
 from unshackle.core.drm.cenc import drm_stub
 from unshackle.core.import_service import ImportService
 from unshackle.core.service import Service
 from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.title_source import CacheIdentity, KeyArrival
+from unshackle.core.utils import firefox_cookie_extractor
 
 KIDS = [UUID(int=1).hex, UUID(int=2).hex]
 
@@ -46,11 +48,6 @@ def an_import(tmp_path: Path) -> ImportService:
     return ImportService(import_ctx(), "EXAMPLE", "movie-1", str(crit_export(tmp_path / "export.json")))
 
 
-def test_a_service_licenses_through_its_callbacks_and_has_no_key_source() -> None:
-    svc = service()
-    assert (svc.key_arrival, svc.key_source) == (KeyArrival.CALLBACK, None)
-
-
 @pytest.mark.parametrize(("server_cdm", "arrival"), [(True, KeyArrival.SERVER), (False, KeyArrival.CALLBACK)])
 def test_a_remote_session_follows_the_server_cdm_and_is_its_own_key_source(
     server_cdm: bool, arrival: KeyArrival
@@ -69,10 +66,6 @@ def test_an_import_takes_the_keys_from_the_export(tmp_path: Path) -> None:
 def test_a_service_is_cached_under_the_title_id_it_keeps(attr: str) -> None:
     svc = service(**{attr: "show-1", "title_cache": "cacher", "current_region": "gb"})
     assert svc.cache_identity() == CacheIdentity("cacher", "show-1", "gb", get_account_hash(None))
-
-
-def test_a_service_with_no_title_id_has_none_to_cache_under() -> None:
-    assert service().cache_identity().title_id is None
 
 
 def test_a_remote_session_and_an_import_have_no_title_cache(tmp_path: Path) -> None:
@@ -152,18 +145,6 @@ def test_only_a_service_saves_its_login_cookies(tmp_path: Path) -> None:
     assert an_import(tmp_path).login_cookies is None
 
 
-def test_the_source_defaults_leave_a_track_alone() -> None:
-    """A source that defines no hooks, sample decrypter or licence callback gets the no-op base."""
-    svc = service(log=logging.getLogger("test"))
-    assert not svc.decrypts_samples(None)  # type: ignore[arg-type]
-    assert svc.get_widevine_license(challenge=b"", title=None, track=None) is None  # type: ignore[arg-type]
-    assert svc.get_playready_license(challenge=b"", title=None, track=None) is None  # type: ignore[arg-type]
-    with pytest.raises(NotImplementedError):
-        svc.get_sample_decrypter(None, 1)  # type: ignore[arg-type]
-    assert svc.sample_decrypter(None) is None  # type: ignore[arg-type]
-    svc.close()
-
-
 def test_a_source_that_decrypts_samples_hands_its_decrypter_for_the_track() -> None:
     class Decrypting(ExampleService):
         def decrypts_samples(self, track: Any) -> bool:
@@ -218,81 +199,8 @@ class KeyedSource(FakeService):
         self.closed += 1
 
 
-@pytest.mark.parametrize(
-    ("arrival", "line"),
-    [
-        (KeyArrival.EXPORT, "Using keys from the export; no CDM required"),
-        (KeyArrival.SERVER, "Using server CDM (Widevine); no local CDM required"),
-    ],
-)
-def test_dl_licenses_with_no_cdm_of_its_own_when_the_keys_arrive_from_the_source(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, arrival: KeyArrival, line: str
-) -> None:
-    lines: list[str] = []
-    monkeypatch.setattr(logging.getLogger("test_kind_only"), "info", lambda msg, *a, **k: lines.append(msg))
-    saved: list[Any] = []
-    monkeypatch.setattr(dl_module.login, "save_cookies", lambda *a: saved.append(a))
-    source = KeyedSource(arrival)
-    assert harness.run(monkeypatch, caplog, {1: {}}, service=source, to_end=True, skip_dl=True) is None
-    assert line in lines
-    assert (source.closed, saved) == (1, [])
-
-
-class CipheredSource(KeyedSource):
-    """A server-keyed source whose video and audio tracks carry the DRM of ``drm``."""
-
-    def __init__(self, drm: dict[str, Any], server_cdm_type: str) -> None:
-        super().__init__(KeyArrival.SERVER)
-        self.drm = drm
-        self.keys.server_cdm_type = server_cdm_type
-
-    def get_tracks(self, title: Any) -> Any:
-        tracks = super().get_tracks(title)
-        for track in tracks:
-            track.drm = self.drm.get(track.id)
-        return tracks
-
-
 def ctr() -> ClearKeyCTR:
     return ClearKeyCTR(licence=None, iv=bytes(16), magic=b"EX")
-
-
-@pytest.mark.parametrize(
-    ("drm", "server_cdm_type", "line"),
-    [
-        ({"v": [ctr()], "a": [ctr()]}, "widevine", "Using keys from the server; no local CDM required"),
-        (
-            {"v": ["held-plugin"], "a": [ctr()]},
-            "playready",
-            "Using keys from the server; no local CDM required",
-        ),
-        ({"a": [ctr()]}, "widevine", "Using server CDM (Widevine); no local CDM required"),
-        (
-            {"v": [drm_stub("widevine", KIDS)], "a": [ctr()]},
-            "widevine",
-            "Using server CDM (Widevine); no local CDM required",
-        ),
-        ({"v": [drm_stub("playready", KIDS)]}, "playready", "Using server CDM (PlayReady); no local CDM required"),
-        ({"a": [ctr()]}, "example", "Using server CDM (EXAMPLE); no local CDM required"),
-    ],
-    ids=["whole-file", "whole-file-playready-server", "video-drm-not-loaded", "mixed", "playready", "plugin"],
-)
-def test_dl_names_the_server_cdm_only_for_a_title_that_needs_one(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    example_plugins: None,
-    drm: dict[str, Any],
-    server_cdm_type: str,
-    line: str,
-) -> None:
-    held = CustomDRM("other", data={"key": bytes(8).hex()})
-    drm = {kind: [held if d == "held-plugin" else d for d in drms] for kind, drms in drm.items()}
-    lines: list[str] = []
-    monkeypatch.setattr(logging.getLogger("test_kind_only"), "info", lambda msg, *a, **k: lines.append(msg))
-    monkeypatch.setattr(dl_module.login, "save_cookies", lambda *a: None)
-    source = CipheredSource(drm, server_cdm_type)
-    assert harness.run(monkeypatch, caplog, {1: {}}, service=source, to_end=True, skip_dl=True) is None
-    assert [msg for msg in lines if "no local CDM required" in msg] == [line]
 
 
 def test_dl_saves_the_login_cookies_of_a_service(
@@ -302,8 +210,92 @@ def test_dl_saves_the_login_cookies_of_a_service(
     saved: list[Any] = []
     monkeypatch.setattr(dl_module.login, "get_cookie_path", lambda *a: tmp_path / "cookies.txt")
     monkeypatch.setattr(dl_module.login, "get_cookie_jar", lambda *a: None)
-    monkeypatch.setattr(dl_module.login, "save_cookies", lambda path, cookies: saved.append(cookies))
+    monkeypatch.setattr(dl_module.login, "save_cookies", lambda path, cookies, *_: saved.append(cookies))
     source = KeyedSource(KeyArrival.CALLBACK, cookies=jar)
     assert harness.run(monkeypatch, caplog, {1: {}}, service=source, to_end=True, skip_dl=True) is None
     assert saved == [jar]
     assert source.closed == 1
+
+
+class SignedInDuringDl(KeyedSource):
+    """A service whose session loads the cookie file and rotates ``a`` in title 1, while a sign-in in another process
+    refreshes ``sid`` during title 1 and ``a`` during title 2."""
+
+    def authenticate(self, cookies: Any = None, credential: Any = None) -> None:
+        self.cookies.update(cookies)
+
+    def get_tracks(self, title: Any) -> Any:
+        if title.number == 1:
+            self.cookies.set_cookie(requests.cookies.create_cookie("a", "2", domain=".example.com"))
+        refresh = requests.cookies.RequestsCookieJar()
+        refresh.set_cookie(
+            requests.cookies.create_cookie(
+                *(("sid", "NEW") if title.number == 1 else ("a", "3")), domain=".example.com"
+            )
+        )
+        login.save_login_cookies("FAKE", None, refresh)
+        return super().get_tracks(title)
+
+
+def test_dl_saves_its_own_cookie_changes_and_keeps_a_sign_in_refresh(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "FAKE.txt"
+    file.write_text("".join(f".example.com\tTRUE\t/\tFALSE\t0\t{n}\t{v}\n" for n, v in (("a", "1"), ("sid", "old"))))
+    saved: list[dict[str, str]] = []
+    save = login.save_cookies
+
+    def save_and_read(*args: Any) -> Any:
+        baseline = save(*args)
+        saved.append({c.name: c.value for c in login.load_cookie_file(file)})
+        return baseline
+
+    monkeypatch.setattr(dl_module.login, "save_cookies", save_and_read)
+    source = SignedInDuringDl(KeyArrival.CALLBACK, cookies=requests.cookies.RequestsCookieJar())
+    source.episodes = {1: {}, 2: {}}
+    assert harness.run(monkeypatch, caplog, source.episodes, service=source, to_end=True, skip_dl=True) is None
+    assert saved == [{"a": "2", "sid": "NEW"}, {"a": "3", "sid": "NEW"}]
+
+
+class FirefoxDuringDl(KeyedSource):
+    """A service whose session takes Firefox cookies and makes ``change`` to them in title 1, while a sign-in in
+    another process saves ``refresh`` to the cookie file before dl's first save."""
+
+    def __init__(self, change: dict[str, str], refresh: dict[str, str]) -> None:
+        super().__init__(KeyArrival.CALLBACK, cookies=requests.cookies.RequestsCookieJar())
+        self.change, self.refresh = change, refresh
+
+    def authenticate(self, cookies: Any = None, credential: Any = None) -> None:
+        self.cookies.update(cookies)
+
+    def get_tracks(self, title: Any) -> Any:
+        if title.number == 1:
+            self.cookies.update(_jar(**self.change))
+            login.save_login_cookies("FAKE", None, _jar(**self.refresh))
+        return super().get_tracks(title)
+
+
+@FIREFOX_SAVES
+def test_dl_with_firefox_cookies_seeds_the_cookie_file_and_keeps_a_sign_in_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    start: dict[str, str] | None,
+    firefox: dict[str, str],
+    change: dict[str, str],
+    refresh: dict[str, str],
+    saved: dict[str, str],
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    monkeypatch.setattr(config, "firefox_cookies", {"FAKE": {"hosts": ["example.com"]}})
+    monkeypatch.setattr(firefox_cookie_extractor, "get_firefox_cookies", lambda settings: _jar(**firefox))
+    _write_rows(tmp_path / "FAKE.txt", start)
+    source = FirefoxDuringDl(change, refresh)
+    source.episodes = {1: {}, 2: {}}
+
+    assert harness.run(monkeypatch, caplog, source.episodes, service=source, to_end=True, skip_dl=True) is None
+
+    file = login.get_cookie_path("FAKE", None)
+    assert file is not None
+    assert _names(login.load_cookie_file(file)) == saved

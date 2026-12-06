@@ -9,7 +9,7 @@ from uuid import UUID
 import m3u8
 import pytest
 
-from tests.core.test_hls_kid_from_init import keyed_segment, no_kid_pssh, playlist
+from tests.core.test_hls_kid_from_init import KEY_LINE, keyed_segment, no_kid_pssh, playlist
 from tests.core.test_hls_service_drm_keys import KID, OTHER_KID, SKD_KEY, encrypted_init
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.constants import DOWNLOAD_CANCELLED
@@ -168,6 +168,35 @@ def test_one_init_segment_and_one_key_tag_make_a_single_init_track(text: str, si
     manifest = m3u8.loads(text)
 
     assert plan.single_init(manifest.segments) is single
+
+
+MAP_A = '#EXT-X-MAP:URI="a.mp4"\n'
+KEYED = KEY_LINE.format(pssh=no_kid_pssh(b"first")) + "\n#EXTINF:6.0,\nenc.m4s\n#EXTINF:6.0,\nenc2.m4s\n"
+ROTATED = KEY_LINE.format(pssh=no_kid_pssh(b"later")) + "\n#EXTINF:6.0,\nrot.m4s\n"
+UNTAGGED = "#EXTINF:6.0,\nclear.m4s\n"
+
+
+@pytest.mark.parametrize(
+    "text, single, probe",
+    [
+        pytest.param(playlist(MAP_A + KEYED), True, True, id="one-encrypted-span"),
+        pytest.param(playlist(MAP_A + CLEAR + KEYED), False, True, id="clear-lead-method-none"),
+        pytest.param(playlist(MAP_A + UNTAGGED + KEYED), False, True, id="clear-lead-no-tag"),
+        pytest.param(playlist(MAP_A + KEYED + CLEAR), False, True, id="clear-tail"),
+        pytest.param(playlist(MAP_A + CLEAR + KEYED + ROTATED), False, False, id="rotation"),
+        pytest.param(playlist(MAP_A + KEYED + CLEAR + KEYED), False, False, id="two-spans-of-one-key"),
+        pytest.param(playlist(MAP_A + CLEAR + '#EXT-X-MAP:URI="b.mp4"\n' + KEYED), False, False, id="two-inits"),
+        pytest.param(playlist(MAP_A + CLEAR, KEYED), False, False, id="discontinuity"),
+        pytest.param(playlist(CLEAR + KEYED), False, False, id="no-init-segment"),
+        pytest.param(playlist(MAP_A + CLEAR), False, False, id="all-clear"),
+    ],
+)
+def test_one_init_segment_and_one_encrypted_span_make_a_probed_track(text: str, single: bool, probe: bool) -> None:
+    plan, _ = plan_of(text)
+    segments = m3u8.loads(text).segments
+
+    assert plan.single_init(segments) is single
+    assert plan.probe_eligible(segments) is probe
 
 
 @pytest.mark.parametrize(

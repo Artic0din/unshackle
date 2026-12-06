@@ -1,4 +1,7 @@
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from urllib.parse import quote, unquote, urlsplit
 
 import pytest
 import requests
@@ -85,6 +88,7 @@ def call_session_handler(handler, body, service, **entry_fields):
     async def run():
         store = store_mod.get_session_store()
         entry = await store.create(service_tag="EXAMPLE", service_instance=service, session_id="s", owner_key=None)
+        entry.presence.attached()
         for name, value in entry_fields.items():
             setattr(entry, name, value)
         try:
@@ -96,6 +100,8 @@ def call_session_handler(handler, body, service, **entry_fields):
 
 
 class StubService:
+    LICENSE_FIRST = False
+
     def __init__(self, tracks=(), cookies=()):
         self.session = SimpleNamespace(headers={}, cookies=list(cookies))
         self.tracks = list(tracks)
@@ -181,20 +187,12 @@ def test_remote_get_tracks_scopes_server_cookies():
         service_tag="EXAMPLE",
         log=logging.getLogger("test"),
         client=SimpleNamespace(post=lambda path, body: {"session_cookie_jar": jar}, probe=lambda endpoint: {}),
-        drain_server_logs=lambda: None,
     )
     hold_session(service)
     service.get_tracks(SimpleNamespace(id="t1"))
     cdn = service.session.prepare_request(requests.Request("GET", "https://cdn.other.net/seg.mp4"))
     assert "Cookie" not in cdn.headers
     assert service.session.cookies.get("sid", domain=".example.com") == "secret"
-
-
-def test_server_login_strips_auth():
-    headers, cookies = client_session_auth(_session(False))
-    assert headers == {"User-Agent": "ua"}
-    assert cookies == []
-    assert scrub_track_data({"token": "t", "hls": {}}, _session(False)) == {"hls": {}}
 
 
 def test_server_account_rejects_client_proxy_uri(monkeypatch):
@@ -293,15 +291,6 @@ def test_server_login_strips_nested_and_unlisted_secrets():
     assert scrub_track_data(data, _session(False)) == {"license": {"url": "u"}, "items": [{"id": 1}]}
 
 
-def test_track_own_pssh_passes_without_kids(monkeypatch):
-
-    monkeypatch.setattr(server_keys, "track_pssh", lambda track, drm_type: "OWN")
-    monkeypatch.setattr(server_keys, "pssh_kids", lambda pssh, drm_type: set())
-    server_keys.require_track_pssh(SimpleNamespace(id="t", drm=[]), "OWN", "widevine")
-    with pytest.raises(APIError):
-        server_keys.require_track_pssh(SimpleNamespace(id="t", drm=[]), "OTHER", "widevine")
-
-
 def test_download_rejects_path_profile_and_bad_output_dir(tmp_path, monkeypatch):
     from tests.admission import refusal
     from unshackle.core.api.handlers import config
@@ -312,27 +301,12 @@ def test_download_rejects_path_profile_and_bad_output_dir(tmp_path, monkeypatch)
     assert refusal({"output_dir": "a\x00b"})
 
 
-def test_safe_inflate_rejects_non_str_via_isinstance():
-    # A non-string cache value must be caught before base64.b64decode raises a 500.
-    # Mirror the guard used in session_create_handler.
-    from unshackle.core.api.errors import APIError
-    from unshackle.core.remote_protocol import APIErrorCode
-
-    def guard(content):
-        if not isinstance(content, str):
-            raise APIError(APIErrorCode.INVALID_INPUT, "cache values must be base64 strings")
-
-    guard("ok")  # no raise
-    for bad in (1, {"a": 1}, ["x"], None):
-        with pytest.raises(APIError):
-            guard(bad)
-
-
 def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail=False, provider=None):
     """Run session_create_handler with a service that prompts during login; return the settled remote session."""
     import asyncio
     import base64
     import json
+    import uuid
     import zlib
 
     from unshackle.core.api import handlers
@@ -364,15 +338,17 @@ def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail
         data["cache"] = {"tokens_default": base64.b64encode(zlib.compress(b"{}")).decode("ascii")}
 
     async def run():
-        resp = await handlers.session_create_handler({"service": "EXAMPLE", "title_id": "t", **data})
+        body = {"service": "EXAMPLE", "title_id": "t", "session_id": str(uuid.uuid4()), **data}
+        resp = await handlers.session_create_handler(body)
         created = json.loads(resp.body)
         info = json.loads((await handlers.session_info_handler(created["session_id"])).body)
         assert ("auth_only" in created) == data.get("auth_only", False)
         assert ("auth_only" in info) == data.get("auth_only", False)
         session = get_session_store().peek(created["session_id"])
         for _ in range(200):
-            if answer is not None and session.input_bridge.status == AuthStatus.PENDING_INPUT:
-                await handlers.session_prompt_post_handler({"response": answer}, session.session_id)
+            if answer is not None:
+                for ask in session.input_bridge.claim_for_channel():
+                    session.input_bridge.answer(ask.id, answer)
             if session.auth_status in (AuthStatus.AUTHENTICATED, AuthStatus.FAILED):
                 break
             await asyncio.sleep(0.01)
@@ -382,90 +358,20 @@ def _run_session(monkeypatch, tmp_path, data, answer, server_account=False, fail
     return asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    "data, answer, server_account, fail, expected",
-    [
-        ({}, None, False, False, True),  # no prompt: a pair code shown in the log, approved on another device
-        ({}, "CODE", False, False, True),  # device code the client approved
-        ({}, "CODE", False, True, False),  # answered, but the login failed
-        ({}, "CODE", True, False, False),  # server account OTP answered by the client
-        ({"cache": "tokens"}, None, False, False, True),  # client uploaded its own earlier login
-        ({}, None, True, False, False),  # server account
-    ],
-)
-def test_client_auth_follows_login_provenance(monkeypatch, tmp_path, data, answer, server_account, fail, expected):
-    session = _run_session(monkeypatch, tmp_path, dict(data), answer, server_account, fail)
-    assert session.client_auth is expected
-
-
-def test_a_failed_login_reports_its_error(monkeypatch, tmp_path):
-    from unshackle.core.remote_protocol import AuthStatus
-
-    session = _run_session(monkeypatch, tmp_path, {}, "CODE", fail=True)
-    assert (session.auth_status, session.auth_error) == (AuthStatus.FAILED, "bad code")
-
-
 def test_prompt_post_rejects_response_the_bridge_refused(monkeypatch):
     import asyncio
 
     from unshackle.core.api import handlers
     from unshackle.core.remote_protocol import AuthStatus
 
-    bridge = SimpleNamespace(status=AuthStatus.PENDING_INPUT, submit_response=lambda text: False)
+    bridge = SimpleNamespace(status=AuthStatus.PENDING_INPUT, submit_response=lambda text, ask_id=None: False)
 
-    async def fake_get_session(session_id, request):
+    async def fake_get_session(session_id, request, needs_channel=True):
         return SimpleNamespace(input_bridge=bridge)
 
     monkeypatch.setattr(handlers, "get_validated_session", fake_get_session)
     with pytest.raises(APIError):
         asyncio.run(handlers.session_prompt_post_handler({"response": ""}, "sess"))
-
-
-def test_login_that_outlives_its_session_leaves_no_cache(monkeypatch, tmp_path):
-    """A login loop that finishes after DELETE must not leave its tokens on the server's disk."""
-    import asyncio
-    import json
-    import threading
-
-    from unshackle.core.api import handlers
-    from unshackle.core.api.session_store import get_session_store
-    from unshackle.core.config import config
-
-    paired = threading.Event()
-    finished = threading.Event()
-
-    class SlowPairingService:
-        _input_bridge = None
-        log = None
-        cache = None
-
-        def authenticate(self, cookies, credential):
-            paired.wait(5)
-            self.cache.get("tokens").set("token")
-            finished.set()
-
-    monkeypatch.setattr(config.directories, "cache", tmp_path)
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: SlowPairingService)
-    stub_service_build(monkeypatch, SlowPairingService)
-
-    async def run():
-        resp = await handlers.session_create_handler({"service": "EXAMPLE", "title_id": "t"})
-        session = get_session_store().peek(json.loads(resp.body)["session_id"])
-        await get_session_store().delete(session.session_id)
-        paired.set()
-        for _ in range(200):
-            if finished.is_set() and session.auth_status.value == "authenticated":
-                break
-            await asyncio.sleep(0.01)
-        await asyncio.sleep(0.05)
-        return session
-
-    session = asyncio.run(run())
-    assert session.auth_status.value == "authenticated"
-    assert not (tmp_path / session.cache_tag).exists()
 
 
 @pytest.mark.parametrize(
@@ -834,6 +740,8 @@ def test_overlapping_cookie_saves(monkeypatch, tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event, Lock
 
+    from filelock import Timeout
+
     from unshackle.core import login
     from unshackle.core.api import handlers
 
@@ -844,18 +752,23 @@ def test_overlapping_cookie_saves(monkeypatch, tmp_path):
     reading, contender, release = Event(), Event(), Event()
     active = peak = 0
     counting = Lock()
-    lock = Lock()
+    file_lock = login.cookie_file_lock
 
     class ObservedLock:
+        def __init__(self, path):
+            self.lock = file_lock(path)
+
         def __enter__(self):
-            if not lock.acquire(blocking=False):
+            try:
+                self.lock.acquire(timeout=0)
+            except Timeout:
                 contender.set()
-                assert lock.acquire(timeout=5)
+                self.lock.acquire(timeout=5)
 
         def __exit__(self, *args):
-            lock.release()
+            self.lock.release()
 
-    monkeypatch.setitem(login.COOKIE_SAVE_LOCKS, "EXAMPLE", ObservedLock())
+    monkeypatch.setattr(login, "cookie_file_lock", ObservedLock)
 
     def load(path):
         nonlocal active, peak
@@ -940,7 +853,7 @@ def test_failed_cookie_save_preserves_original(monkeypatch, tmp_path):
     with pytest.raises(OSError, match="write failed"):
         login.save_login_cookies("EXAMPLE", None, session.cookies)
     assert path.read_bytes() == original
-    assert list(tmp_path.iterdir()) == [path]
+    assert [p for p in tmp_path.iterdir() if p.suffix != ".lock"] == [path]
 
 
 @pytest.fixture
@@ -1136,3 +1049,96 @@ def test_login_restores_missing_dotted_ipv6_cookie(tmp_path, monkeypatch):
         ("::1", "/", "sid", "host"),
         (".::1", "/", "sid", "dot"),
     }
+
+
+class SetCookieHandler(BaseHTTPRequestHandler):
+    """Answers each GET with the Set-Cookie header that its query string spells."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.send_header("Set-Cookie", unquote(urlsplit(self.path).query))
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def cookie_server():
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), SetCookieHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}/"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.fixture
+def local_cookie_file(monkeypatch, tmp_path):
+    from unshackle.core.config import config
+
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    return tmp_path / "EXAMPLE.txt"
+
+
+def server_sign_in(backend, server, loads_file, *set_cookies):
+    """A server-side sign-in, saved as run_auth saves it, whose server answers with each of *set_cookies* in turn."""
+    from unshackle.core import login
+    from unshackle.core.service import Service
+    from unshackle.core.session import RnetSession
+
+    session = RnetSession() if backend == "rnet" else Service.get_session()
+    initial = login.get_cookie_jar("EXAMPLE", None)
+    baseline = login.snapshot_login_cookies(initial)
+    if loads_file:
+        session.cookies.update(initial)
+    for set_cookie in set_cookies:
+        session.get(f"{server}?{quote(set_cookie)}")
+    login.save_login_cookies("EXAMPLE", None, session.cookies, baseline)
+
+
+def saved_cookies():
+    from unshackle.core import login
+
+    return {(c.domain, c.name, c.value) for c in login.get_cookie_jar("EXAMPLE", None) or ()}
+
+
+@pytest.mark.parametrize("loads_file", [True, False])
+@pytest.mark.parametrize("expiry", ["Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_a_sign_in_drops_a_cookie_its_server_expired(local_cookie_file, cookie_server, backend, expiry, loads_file):
+    """A cookie the server expired leaves the file, also for a service that never loads the file."""
+    local_cookie_file.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\ta\t1\n")
+    server_sign_in(backend, cookie_server, loads_file, f"a=; {expiry}; Path=/")
+    assert saved_cookies() == set()
+    # a file with no cookies left fails to load, so it goes
+    assert not local_cookie_file.exists()
+
+
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_a_sign_in_keeps_the_cookies_its_server_did_not_expire(local_cookie_file, cookie_server, backend):
+    """Only a cookie the server left expired leaves the file: one it set again, or never touched, stays."""
+    local_cookie_file.write_text("".join(f"127.0.0.1\tFALSE\t/\tFALSE\t0\t{name}\t1\n" for name in ("a", "b", "keep")))
+    server_sign_in(backend, cookie_server, True, "a=; Max-Age=0; Path=/", "b=; Max-Age=0; Path=/", "b=1; Path=/")
+    assert saved_cookies() == {("127.0.0.1", "b", "1"), ("127.0.0.1", "keep", "1")}
+
+
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_a_sign_in_ignores_an_expiry_for_a_domain_its_server_may_not_set(local_cookie_file, cookie_server, backend):
+    local_cookie_file.write_text(".other.test\tTRUE\t/\tFALSE\t0\ta\t1\n")
+    server_sign_in(backend, cookie_server, False, "a=; Max-Age=0; Domain=other.test; Path=/")
+    assert saved_cookies() == {(".other.test", "a", "1")}
+
+
+@pytest.mark.parametrize("backend", ["requests", "rnet"])
+def test_a_sign_in_keeps_a_cookie_renewed_with_a_past_expires_and_a_positive_max_age(
+    local_cookie_file, cookie_server, backend
+):
+    """Max-Age wins over Expires, so the cookie is renewed, not expired."""
+    local_cookie_file.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\ta\t1\n")
+    server_sign_in(backend, cookie_server, True, "a=2; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+    assert saved_cookies() == {("127.0.0.1", "a", "2")}

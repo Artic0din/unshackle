@@ -7,7 +7,9 @@ import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -31,7 +33,7 @@ from unshackle.core import binaries
 from unshackle.core.cdm.detect import cdm_type_stub, is_playready_cdm, is_widevine_cdm
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY, AnyTrack
-from unshackle.core.drm import DRM_T, ClearKey, CustomDRM, PlayReady, Widevine
+from unshackle.core.drm import DRM_T, ClearKey, CustomDRM, PlayReady, SampleAES, Widevine, key_probe
 from unshackle.core.drm.cenc import (
     PLACEHOLDER_KIDS,
     PLAYREADY_ID,
@@ -45,10 +47,10 @@ from unshackle.core.drm.cenc import (
     key_system,
 )
 from unshackle.core.drm.segment_decrypt import SegmentPool, can_use, make_decrypter
-from unshackle.core.drm.verify import decrypt_track
+from unshackle.core.drm.verify import children, decrypt_track, read_top_level_box, walk
 from unshackle.core.events import events
 from unshackle.core.manifests.dash import PeriodRebase, mdhd_timescale, missing_language, rebase_webvtt_files
-from unshackle.core.manifests.hls_keys import ReadInit, key_spans, keyformat
+from unshackle.core.manifests.hls_keys import ReadInit, key_spans, keyformat, uri_key
 from unshackle.core.manifests.segment_pipeline import (
     append_segment,
     check_decrypted,
@@ -743,6 +745,16 @@ class HLS:
 
         track.data["hls"]["segment_durations"] = segment_durations
 
+        if plan.probe_eligible(wanted_segments) and (first_init := wanted_segments[0].init_section):
+            key_probe.preflight(
+                session_drm,
+                license_widevine,
+                None,
+                lambda: HLS.fetch_init_section(session, first_init, 0)[0],
+                urls,
+                session,
+            )
+
         segment_save_dir = save_dir / "segments"
 
         map_data: tuple[m3u8.model.InitializationSection, bytes] | None = None
@@ -767,7 +779,7 @@ class HLS:
                 segment_keys=segment_decrypter.track_keys if segment_decrypter else (),
                 rolling_merge=use_rolling_merge,
                 drm=session_drm,
-                aes128=any(key and key.method == "AES-128" for key in (master.keys or [])),
+                aes128=any(key and uri_key(key) for key in (master.keys or [])),
             ),
         )
         segment_save_dir.mkdir(exist_ok=True)
@@ -825,6 +837,7 @@ class HLS:
 
         name_len = len(str(total_segments))
         discon_i = 0
+        part_durations: dict[str, float] = {}
         range_offset = 0
         # First segment's Media Sequence Number - used as the AES-128 IV when EXT-X-KEY has
         # no explicit IV (RFC 8216 §5.2), where each segment's IV is its sequence number.
@@ -874,8 +887,8 @@ class HLS:
             Parameters:
                 include_this_segment: Whether to include the current segment in the
                     list of segments to merge and decrypt. This should be False if
-                    decrypting on EXT-X-KEY changes, or True when decrypting on the
-                    last segment.
+                    decrypting where a new span starts (a new EXT-X-KEY tag or init
+                    segment), or True when decrypting on the last segment.
 
             Returns the decrypted path.
             """
@@ -944,7 +957,29 @@ class HLS:
 
             return decrypted_path
 
-        def merge_discontinuity(include_this_segment: bool, include_map_data: bool = True) -> None:
+        def merge_clear(last_segment_i: int) -> None:
+            """
+            Merge the segments of the clear span that ends at `last_segment_i` into one file.
+
+            The file starts with the init segment in force, unless an earlier span of this
+            discontinuity ends on the same one: a decrypted span starts with the init segment
+            that the decrypter wrote, and the clear fragments after it read that one.
+            """
+            files = sorted(segment_save_dir.iterdir())
+            clear = [file for file in files if file.stem.isdigit() and int(file.stem) <= last_segment_i]
+            if not clear:
+                return
+            first_segment_i = int(clear[0].stem)
+            # a merged file holds earlier segments of this discontinuity, so first_segment_i is above 0
+            same_init = (
+                map_data is not None
+                and any(not file.stem.isdigit() for file in files)
+                and wanted_segments[first_segment_i - 1].init_section == map_data[0]
+            )
+            clear_path = segment_save_dir / f"{clear[0].stem}-{clear[-1].stem}{clear[-1].suffix}"
+            merge(to=clear_path, via=clear, delete=True, include_map_data=not same_init)
+
+        def merge_discontinuity(include_this_segment: bool) -> None:
             """
             Merge all segments of the discontinuity.
 
@@ -954,23 +989,38 @@ class HLS:
             Parameters:
                 include_this_segment: Whether to include the current segment in the
                     list of segments to merge and decrypt. This should be False if
-                    decrypting on EXT-X-KEY changes, or True when decrypting on the
-                    last segment.
-                include_map_data: Whether to prepend the init map data before the
-                    segment files when merging.
+                    decrypting where a new span starts (a new EXT-X-KEY tag or init
+                    segment), or True when decrypting on the last segment.
             """
+            nonlocal discon_i
             last_segment_i = max(0, i - int(not include_this_segment))
+            merge_clear(last_segment_i)
 
             files = [
                 file
                 for file in sorted(segment_save_dir.iterdir())
                 if int(file.stem.replace("_decrypted", "").split("-")[-1]) <= last_segment_i
             ]
-            if files:
-                to_dir = segment_save_dir.parent
-                to_path = to_dir / f"{str(discon_i).zfill(name_len)}{files[-1].suffix}"
-                merge(to=to_path, via=files, delete=True, include_map_data=include_map_data)
+            # FFmpeg reads only the first moov of a file, so a span with another codec configuration gets its own file
+            parts: list[list[Path]] = []
+            codec = None
+            for file in files:
+                this = HLS.codec_config(file) if isinstance(track, (Video, Audio)) else None
+                if not parts or this not in (None, codec):
+                    parts.append([])
+                    codec = this
+                parts[-1].append(file)
+            starts = [int(part[0].stem.split("-")[0]) for part in parts]
+            for part, start, end in zip(parts, starts, [*starts[1:], last_segment_i + 1], strict=True):
+                to_path = segment_save_dir.parent / f"{str(discon_i).zfill(name_len)}{part[-1].suffix}"
+                merge(to=to_path, via=part, delete=True)
+                if len(parts) > 1:
+                    # the next file goes on where the playlist does, not where FFmpeg reads the end of this one
+                    part_durations[to_path.name] = sum(segment.duration or 0 for segment in wanted_segments[start:end])
+                discon_i += 1
 
+        # a span starts at each new key tag and at each new init segment, also on a track with no key tag
+        span_starts = {span.start for span in plan.spans}
         i = -1
         for real_i, segment in enumerate(master.segments):
             is_last_segment = (real_i + 1) == len(master.segments)
@@ -978,22 +1028,21 @@ class HLS:
 
             if segment not in unwanted_segments:
                 i += 1
-                new_span = i in plan.keys
+                new_span = i in span_starts
                 key = plan.keys.get(i)
-                key_changed = bool(new_span and i and encryption_data and encryption_data[0] != key)
 
-                if isinstance(track, Subtitle):
+                # binary fVTT/fTTML segments stay as sent, or as the segment decrypter wrote them
+                if isinstance(track, Subtitle) and track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML):
                     segment_file_ext = get_extension(segment.uri) or ""
                     segment_file_path = segment_save_dir / f"{str(i).zfill(name_len)}{segment_file_ext}"
                     original_data = segment_file_path.read_bytes()
-                    segment_data = try_ensure_utf8(original_data)
-                    if track.codec not in (Subtitle.Codec.fVTT, Subtitle.Codec.fTTML):
-                        segment_data = (
-                            segment_data.decode("utf8")
-                            .replace("&lrm;", html.unescape("&lrm;"))
-                            .replace("&rlm;", html.unescape("&rlm;"))
-                            .encode("utf8")
-                        )
+                    segment_data = (
+                        try_ensure_utf8(original_data)
+                        .decode("utf8")
+                        .replace("&lrm;", html.unescape("&lrm;"))
+                        .replace("&rlm;", html.unescape("&rlm;"))
+                        .encode("utf8")
+                    )
                     if segment_data != original_data:
                         store.rewriting()
                         segment_file_path.write_bytes(segment_data)
@@ -1001,28 +1050,27 @@ class HLS:
                 if segment.discontinuity and i != 0:
                     if encryption_data:
                         decrypt(include_this_segment=False)
-                    merge_discontinuity(
-                        include_this_segment=False, include_map_data=not encryption_data or not encryption_data[1]
-                    )
+                    merge_discontinuity(include_this_segment=False)
 
-                    discon_i += 1
                     range_offset = 0  # TODO: Should this be reset or not?
                     map_data = None
-
-                if key_changed and master.segments[real_i - 1] in unwanted_segments:
+                elif new_span and i and encryption_data:
+                    # the span before decrypts with its own init segment and DRM, before this span replaces them
                     decrypt(include_this_segment=False)
+                elif new_span and i:
+                    # a clear span ends: merge it into a file of its own, so no later decrypt pass takes it in
+                    merge_clear(i - 1)
 
                 if segment.init_section and (not map_data or segment.init_section != map_data[0]):
                     init_content, range_offset = HLS.fetch_init_section(session, segment.init_section, range_offset)
                     map_data = (segment.init_section, init_content)
 
-            if new_span:
-                if key_changed:
-                    decrypt(include_this_segment=False)
-
+            # with no key tag the plan maps no span, and the DRM of the track, or none, stays in force
+            if new_span and i in plan.keys:
                 if key is None:
                     encryption_data = (None, session_drm) if isinstance(session_drm, CustomDRM) else None
-                elif not encryption_data or encryption_data[0] != key:
+                elif i or not encryption_data:
+                    # a later init segment can name another Key ID under the same tag; the plan licenses each pair once
                     previous = encryption_data[1] if encryption_data else None
                     encryption_data = (key, plan.switch(ctx, key, previous, map_data))
 
@@ -1030,9 +1078,7 @@ class HLS:
                 # required as it won't end with EXT-X-DISCONTINUITY nor a new key
                 if encryption_data:
                     decrypt(include_this_segment=True)
-                merge_discontinuity(
-                    include_this_segment=True, include_map_data=not encryption_data or not encryption_data[1]
-                )
+                merge_discontinuity(include_this_segment=True)
 
             progress(advance=1)
 
@@ -1090,7 +1136,12 @@ class HLS:
         else:
             progress(downloaded="Merging", completed=0, total=len(segments_to_merge))
             if isinstance(track, (Video, Audio)):
-                HLS.merge_segments(segments=segments_to_merge, save_path=save_path, progress=progress)
+                HLS.merge_segments(
+                    segments=segments_to_merge,
+                    save_path=save_path,
+                    progress=progress,
+                    durations=[part_durations.get(segment.name) for segment in segments_to_merge],
+                )
             else:
                 append = HLS.discontinuity_append(track, wanted_segments, segments_to_merge)
                 with open(save_path, "wb") as f:
@@ -1134,13 +1185,234 @@ class HLS:
             return PeriodRebase(periods, timescale).append
         return plain
 
+    _VISUAL_SAMPLE_ENTRIES = frozenset(
+        {
+            b"avc1",
+            b"avc2",
+            b"avc3",
+            b"avc4",
+            b"hvc1",
+            b"hev1",
+            b"dvh1",
+            b"dvhe",
+            b"dva1",
+            b"dvav",
+            b"vp08",
+            b"vp09",
+            b"av01",
+            b"mp4v",
+            b"vvc1",
+            b"vvi1",
+            b"encv",
+        }
+    )
+    _AUDIO_SAMPLE_ENTRIES = frozenset(
+        {
+            b"mp4a",
+            b"ac-3",
+            b"ec-3",
+            b"ac-4",
+            b"mlpa",
+            b"Opus",
+            b"fLaC",
+            b"dtsc",
+            b"dtse",
+            b"dtsh",
+            b"dtsl",
+            b"dtsx",
+            b"enca",
+        }
+    )
+    _HEVC_SAMPLE_ENTRIES = frozenset({b"hvc1", b"hev1", b"dvh1", b"dvhe"})
+
+    @classmethod
+    def _normalize_stsd(cls, stsd: bytes) -> bytes:
+        """Strip informational bitrate metadata (``btrt``) from MP4 sample entries so bitrate-only changes match."""
+        if len(stsd) < 8:
+            return stsd
+        out = bytearray(stsd[:8])
+        entry_start = 8
+        for entry_kind, entry_body, entry_end in children(stsd, 8):
+            header_len: int | None = None
+            if entry_kind in cls._VISUAL_SAMPLE_ENTRIES:
+                header_len = 78
+            elif entry_kind in cls._AUDIO_SAMPLE_ENTRIES and entry_body + 10 <= entry_end:
+                version = struct.unpack_from(">H", stsd, entry_body + 8)[0]
+                header_len = {0: 28, 1: 44, 2: 64}.get(version)
+            if header_len is not None and entry_body + header_len <= entry_end:
+                kept = bytearray(stsd[entry_body : entry_body + header_len])
+                pos = entry_body + header_len
+                parsed_any = False
+                for child_kind, _, child_end in children(stsd, pos, entry_end):
+                    if child_kind != b"btrt":
+                        kept.extend(stsd[pos:child_end])
+                    pos = child_end
+                    parsed_any = True
+                if parsed_any and pos == entry_end:
+                    out.extend(struct.pack(">I", 8 + len(kept)) + entry_kind + kept)
+                    entry_start = entry_end
+                    continue
+            out.extend(stsd[entry_start:entry_end])
+            entry_start = entry_end
+        if entry_start < len(stsd):
+            out.extend(stsd[entry_start:])
+        return bytes(out)
+
     @staticmethod
-    def merge_segments(segments: list[Path], save_path: Path, progress: Any | None = None) -> int:
+    def _header_field(data: bytes, body: int, end: int) -> int | None:
+        """The field after the creation and modification times of a tkhd or mdhd: its track ID or timescale."""
+        at = body + (20 if body < end and data[body] == 1 else 12)
+        return int.from_bytes(data[at : at + 4], "big") if at + 4 <= end else None
+
+    @staticmethod
+    def codec_config(path: Path) -> tuple[tuple[int | None, int | None, bytes, bytes | None], ...] | None:
+        """What later fragments read from the moov in `path`, or None when it has no moov.
+
+        Per track (sorted by track ID when IDs are known and unique, since fragments address tracks by ID):
+        the tkhd track ID, the mdhd timescale, the stsd without btrt, and the trex defaults of that track ID.
+        A byte copy keeps only the first moov, so every span must match it.
+        """
+        moov = read_top_level_box(path, b"moov")
+        if moov is None:
+            return None
+        tracks: list[tuple[int | None, int | None, bytes]] = []
+        defaults: dict[int | None, bytes] = {}
+        for kind, body, end in walk(moov):
+            if kind == b"trex":
+                track_id = int.from_bytes(moov[body + 4 : body + 8], "big") if body + 8 <= end else None
+                defaults[track_id] = moov[body + 8 : end]
+            elif kind == b"trak":
+                track_id = timescale = None
+                stsd = b""
+                for inner, start, stop in walk(moov, body, end):
+                    if inner == b"tkhd":
+                        track_id = HLS._header_field(moov, start, stop)
+                    elif inner == b"mdhd":
+                        timescale = HLS._header_field(moov, start, stop)
+                    elif inner == b"stsd":
+                        stsd = HLS._normalize_stsd(moov[start:stop])
+                tracks.append((track_id, timescale, stsd))
+        entries = [(track_id, timescale, stsd, defaults.get(track_id)) for track_id, timescale, stsd in tracks]
+        ids = [entry[0] for entry in entries]
+        if all(tid is not None for tid in ids) and len(set(ids)) == len(ids):
+            entries.sort(key=lambda entry: entry[0] if entry[0] is not None else -1)
+        return tuple(entries)
+
+    @staticmethod
+    def _track_timescales(path: Path) -> tuple[int | None, ...] | None:
+        """Per-track ``mdhd`` timescales in ``moov`` ``trak`` order, matching FFmpeg's concat stream positions."""
+        moov = read_top_level_box(path, b"moov")
+        if moov is None:
+            return None
+        timescales: list[int | None] = []
+        for kind, body, end in walk(moov):
+            if kind != b"trak":
+                continue
+            timescale: int | None = None
+            for inner, start, stop in walk(moov, body, end):
+                if inner == b"mdhd":
+                    timescale = HLS._header_field(moov, start, stop)
+            timescales.append(timescale)
+        return tuple(timescales)
+
+    @classmethod
+    def _video_codecs(cls, path: Path) -> tuple[bytes, ...]:
+        """Visual sample-entry FourCCs in ``moov`` ``trak`` order, matching FFmpeg's ``v:N`` output stream indices."""
+        moov = read_top_level_box(path, b"moov")
+        if moov is None:
+            return ()
+        codecs: list[bytes] = []
+        for kind, body, end in walk(moov):
+            if kind != b"trak":
+                continue
+            handler: bytes | None = None
+            fourcc = b""
+            for inner, start, stop in walk(moov, body, end):
+                if inner == b"hdlr" and start + 12 <= stop:
+                    handler = moov[start + 8 : start + 12]
+                elif inner == b"stsd" and start + 16 <= stop:
+                    fourcc = moov[start + 12 : start + 16]
+            if handler == b"vide" or (handler is None and fourcc in cls._VISUAL_SAMPLE_ENTRIES):
+                codecs.append(fourcc)
+        return tuple(codecs)
+
+    @classmethod
+    def concat_remux(
+        cls,
+        configs: list[tuple[tuple[int | None, int | None, bytes, bytes | None], ...] | None],
+        video_codecs: list[tuple[bytes, ...]] | None = None,
+    ) -> list[list[str] | None] | None:
+        """Per-input FFmpeg arguments to remux before concat, or None when the inputs concat as they are.
+
+        A ``None`` entry in the returned list means that input already matches and can skip remuxing.
+        The concat demuxer times every packet in the first input's time base and keeps its out-of-band HEVC
+        parameter sets. So inputs whose timescales differ get one video timescale, and HEVC streams whose sample
+        entries differ carry their parameter sets in-band as hev1 (scoped to each HEVC ``v:N`` stream in ``moov``
+        ``trak`` order). FFmpeg puts a new H.264 SPS and PPS in-band itself.
+        """
+        known = [config for config in configs if config]
+        hevc = {tuple(stsd for _, _, stsd, _ in config if stsd[12:16] in cls._HEVC_SAMPLE_ENTRIES) for config in known}
+        timescales_differ = len({tuple(timescale for _, timescale, _, _ in config) for config in known}) > 1
+        hevc_differ = len(hevc) > 1
+        if not timescales_differ and not hevc_differ:
+            return None
+
+        video_ts = [
+            t for config in known for _, t, stsd, _ in config if t and stsd[12:16] in cls._VISUAL_SAMPLE_ENTRIES
+        ]
+        target_video_ts = max(video_ts) if video_ts else None
+        non_video_ts_differ = (
+            len(
+                {
+                    tuple(t for _, t, stsd, _ in config if stsd[12:16] not in cls._VISUAL_SAMPLE_ENTRIES)
+                    for config in known
+                }
+            )
+            > 1
+        )
+        timescale_args = ["-video_track_timescale", str(target_video_ts)] if target_video_ts is not None else []
+        if video_codecs is None:
+            video_codecs = [
+                tuple(stsd[12:16] for _, _, stsd, _ in config or () if stsd[12:16] in cls._VISUAL_SAMPLE_ENTRIES)
+                for config in configs
+            ]
+
+        plan: list[list[str] | None] = []
+        for span_config, vcodecs in zip(configs, video_codecs, strict=True):
+            hevc_args: list[str] = []
+            if hevc_differ:
+                for i, fourcc in enumerate(vcodecs):
+                    if fourcc in cls._HEVC_SAMPLE_ENTRIES:
+                        hevc_args.extend([f"-bsf:v:{i}", "hevc_mp4toannexb", f"-tag:v:{i}", "hev1"])
+            needs_video_ts = span_config is None or (
+                target_video_ts is not None
+                and any(
+                    t != target_video_ts for _, t, stsd, _ in span_config if stsd[12:16] in cls._VISUAL_SAMPLE_ENTRIES
+                )
+            )
+            if not hevc_args and not non_video_ts_differ and not needs_video_ts:
+                plan.append(None)
+            else:
+                plan.append([*timescale_args, *hevc_args])
+        return plan if any(item is not None for item in plan) else None
+
+    @staticmethod
+    def merge_segments(
+        segments: list[Path],
+        save_path: Path,
+        progress: Any | None = None,
+        durations: list[float | None] | None = None,
+    ) -> int:
         """
         Concatenate Segments using FFmpeg concat with binary fallback.
 
         FFmpeg concat reports nothing per segment, so progress only advances on the binary
-        fallback, which copies one segment at a time.
+        fallback, which copies one segment at a time. A duration of a segment places the next
+        segment that far after its start, in place of where FFmpeg reads its end.
+
+        Inputs with different codec configurations raise when FFmpeg is missing or fails, as no byte copy plays them.
+        Inputs that differ in a timescale or in HEVC parameter sets are first remuxed in a temporary directory,
+        as `concat_remux` sets out.
 
         Returns the file size of the merged file.
         """
@@ -1165,51 +1437,108 @@ class HLS:
                     except OSError:
                         pass  # Directory cleanup failed, but merge succeeded
 
+        configs = [HLS.codec_config(segment) for segment in segments]
+        ffmpeg_error: Exception | None = None
+        failure = ""
         if binaries.FFMPEG:
             demuxer_file = save_path.parent / f"ffmpeg_concat_demuxer_{save_path.stem}.txt"
+            remux_dir: Path | None = None
             try:
                 concat_timeout = 300 + sum(s.stat().st_size for s in segments) // (5 * 1024 * 1024)
+                concat_start = time.monotonic()
+                deadline = concat_start + concat_timeout
+                ran_any = False
+
+                def run_ffmpeg(args: list[Any]) -> None:
+                    nonlocal ran_any
+                    cmd = [binaries.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", *args]
+                    timeout: float = deadline - time.monotonic() if ran_any else concat_timeout
+                    if timeout <= 0:
+                        raise subprocess.TimeoutExpired(cmd, concat_timeout)
+                    ran_any = True
+                    subprocess.run(
+                        cmd,
+                        check=True,
+                        timeout=timeout,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+
+                remux_runs: list[list[Any]] = []
+                skipped: list[int] = []
+                inputs: list[Path] = []
+                if remux := HLS.concat_remux(configs, [HLS._video_codecs(segment) for segment in segments]):
+                    remux_dir = Path(tempfile.mkdtemp(prefix=f"{save_path.stem}_remux_", dir=save_path.parent))
+                    for i, (segment, args) in enumerate(zip(segments, remux, strict=True)):
+                        if args is None:
+                            inputs.append(segment)
+                            skipped.append(i)
+                        else:
+                            remuxed = remux_dir / f"{i}.mp4"
+                            inputs.append(remuxed)
+                            remux_runs.append(
+                                ["-i", segment, "-map", "0", "-c", "copy", "-copyinkf", *args, "-f", "mp4", remuxed]
+                            )
+                else:
+                    inputs = segments
+
+                for args in remux_runs:
+                    run_ffmpeg(args)
+                if remux_runs:
+                    remuxed_timescales = {ts for path in inputs if (ts := HLS._track_timescales(path))}
+                    if len(remuxed_timescales) > 1 and skipped and remux_dir is not None:
+                        video_ts = [
+                            t
+                            for span_config in configs
+                            if span_config
+                            for _, t, stsd, _ in span_config
+                            if t and stsd[12:16] in HLS._VISUAL_SAMPLE_ENTRIES
+                        ]
+                        fallback_args = ["-video_track_timescale", str(max(video_ts))] if video_ts else []
+                        for i in skipped:
+                            remuxed = remux_dir / f"{i}.mp4"
+                            run_ffmpeg(
+                                [
+                                    "-i",
+                                    segments[i],
+                                    "-map",
+                                    "0",
+                                    "-c",
+                                    "copy",
+                                    "-copyinkf",
+                                    *fallback_args,
+                                    "-f",
+                                    "mp4",
+                                    remuxed,
+                                ]
+                            )
+                            inputs[i] = remuxed
+                        remuxed_timescales = {ts for path in inputs if (ts := HLS._track_timescales(path))}
+                    if len(remuxed_timescales) > 1:
+                        with suppress(OSError):
+                            save_path.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            "FFmpeg cannot stream-copy segments whose timescales still differ after remux: "
+                            + ", ".join(sorted(str(ts) for ts in remuxed_timescales))
+                        )
+
                 demuxer_file.write_text(
-                    "\n".join([f"file '{segment.absolute()}'" for segment in segments]),
+                    "\n".join(
+                        f"file '{segment.absolute()}'" + (f"\nduration {duration}" if duration else "")
+                        for segment, duration in zip(inputs, durations or [None] * len(segments), strict=True)
+                    ),
                     encoding="utf-8",
                     newline="",
                 )
-
-                concat_start = time.monotonic()
-                subprocess.run(
-                    [
-                        binaries.FFMPEG,
-                        "-nostdin",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-f",
-                        "concat",
-                        "-safe",
-                        "0",
-                        "-i",
-                        demuxer_file,
-                        "-map",
-                        "0",
-                        "-c",
-                        "copy",
-                        save_path,
-                    ],
-                    check=True,
-                    timeout=concat_timeout,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
+                run_ffmpeg(["-f", "concat", "-safe", "0", "-i", demuxer_file, "-map", "0", "-c", "copy", save_path])
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
                 stderr = getattr(e, "stderr", None) or ""
                 if isinstance(stderr, bytes):
                     stderr = stderr.decode("utf-8", "replace")
-                logging.getLogger("HLS").debug(
-                    f"FFmpeg concat failed ({e}), falling back to binary concatenation"
-                    + (f": {stderr.strip()}" if stderr.strip() else "")
-                )
+                ffmpeg_error, failure = e, f"{e}" + (f": {stderr.strip()}" if stderr.strip() else "")
+                logging.getLogger("HLS").debug(f"FFmpeg concat failed, falling back to binary concatenation: {failure}")
                 with suppress(OSError):
                     save_path.unlink(missing_ok=True)
             else:
@@ -1228,6 +1557,22 @@ class HLS:
             finally:
                 with suppress(OSError):
                     demuxer_file.unlink(missing_ok=True)
+                if remux_dir:
+                    shutil.rmtree(remux_dir, ignore_errors=True)
+
+        # a byte copy keeps one moov per input and players read the first, so inputs that change codec
+        # (or mix fMP4 with non-fMP4 / unparsed inputs) need FFmpeg
+        if any(codec is not None for codec in configs) and any(codec != configs[0] for codec in configs):
+            with suppress(OSError):
+                save_path.unlink(missing_ok=True)
+            if ffmpeg_error is None:
+                raise OSError(
+                    'FFmpeg executable "ffmpeg" was not found but is required to merge segments '
+                    "with different codec configurations."
+                )
+            raise RuntimeError(
+                f"FFmpeg failed to merge segments with different codec configurations: {failure}"
+            ) from ffmpeg_error
 
         logging.getLogger("HLS").debug(f"Using binary concatenation for {len(segments)} segments")
         with open(save_path, "wb") as output_file:
@@ -1400,7 +1745,7 @@ class HLS:
         return None
 
     @staticmethod
-    def get_supported_key(keys: list[m3u8.model.SessionKey | m3u8.model.Key]) -> m3u8.Key | None:
+    def get_supported_key(keys: list[m3u8.model.SessionKey | m3u8.model.Key], fmp4: bool = False) -> m3u8.Key | None:
         """
         Get the first DRM system unshackle can use from the given `EXT-X-KEY` entries.
 
@@ -1409,6 +1754,9 @@ class HLS:
         Returns None if one of the DRM systems is method=NONE. Then every segment from
         that point on is plain text, until another DRM system that is not method=NONE
         comes in the playlist.
+
+        `fmp4` is true for segments with an init segment (EXT-X-MAP): their SAMPLE-AES is CENC cbcs,
+        which an identity key does not decrypt here, so it counts as unsupported.
 
         Raises NotImplementedError when unshackle can use none of the DRM systems.
         """
@@ -1420,8 +1768,8 @@ class HLS:
             if not key:
                 continue
             # TODO: Add a way to specify which supported key system to use
-            # TODO: Add support for 'SAMPLE-AES', 'AES-CTR', 'AES-CBC', 'ClearKey'
-            elif key.method == "AES-128":
+            # TODO: Add support for 'AES-CTR', 'AES-CBC', 'ClearKey'
+            elif uri_key(key) and not (fmp4 and key.method == "SAMPLE-AES"):
                 return key
             elif cenc_key(key):
                 return key
@@ -1436,8 +1784,8 @@ class HLS:
 
         A real first Key ID adds each other real tenc Key ID once, in playlist order. Empty when `only_unsupported_keys`
         is false of `manifest`, or when the init segment changes with no EXT-X-DISCONTINUITY: the merge splits there
-        only on a changed EXT-X-KEY. The pssh boxes count only in a one-key playlist, as `get_stitched_kids` reads them:
-        an all-zero tenc takes any content key.
+        only where an EXT-X-KEY tag is in force, and a bridged track keeps none. The pssh boxes count only in a one-key
+        playlist, as `get_stitched_kids` reads them: an all-zero tenc takes any content key.
         """
         keyed = [span for span in key_spans(manifest, segments) if span.init_section and HLS.encrypts(span.keys)]
         if not keyed or not HLS.only_unsupported_keys(manifest):
@@ -1561,7 +1909,7 @@ class HLS:
 
         Parameters:
             key: The m3u8 `EXT-X-KEY` object.
-            session: Optional HTTP session used to request AES-128 URIs.
+            session: Optional HTTP session used to request AES-128 and SAMPLE-AES key URIs.
                 Useful to set headers, proxies, cookies, and so forth.
             kid: The Key ID from the init segment. Widevine uses it only when the tag
                 and the PSSH both carry no real Key ID.
@@ -1574,9 +1922,11 @@ class HLS:
             session = run_proxy.fallback_session()
 
         drm: DRM_T
-        # TODO: Add support for 'SAMPLE-AES', 'AES-CTR', 'AES-CBC', 'ClearKey'
+        # TODO: Add support for 'AES-CTR', 'AES-CBC', 'ClearKey'
         if key.method == "AES-128":
             drm = ClearKey.from_m3u_key(key, session)
+        elif uri_key(key):
+            drm = SampleAES.from_m3u_key(key, session)
         elif key.method == "ISO-23001-7":
             drm = Widevine(pssh=WV_PSSH.new(key_ids=[key_data(key)], system_id=WV_PSSH.SystemId.Widevine))
         elif cenc_drm := hls_key_drm(key, kid):
@@ -1615,9 +1965,12 @@ class HLS:
         """
         Convert HLS EXT-X-KEY data to initialized DRM objects.
 
+        An AES-128 or identity SAMPLE-AES key gets no DRM object here: its URI can need the service cookies, so the
+        key plan of the media playlist fetches it with the download session.
+
         Parameters:
             keys: The m3u8 `EXT-X-KEY` objects.
-            proxy: Optional proxy string used for requesting AES-128 URIs.
+            proxy: Optional proxy string for the session that `get_drm` gets.
 
         Raises a NotImplementedError when unshackle can use none of the DRM systems.
         """
@@ -1633,6 +1986,8 @@ class HLS:
             run_proxy.pin(session)
 
         for key in keys:
+            if uri_key(key):
+                continue  # the key plan of the media playlist fetches it with the download session and its cookies
             try:
                 drm = HLS.get_drm(key, session)
                 drm_objects.append(drm)

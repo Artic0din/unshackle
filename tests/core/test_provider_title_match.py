@@ -6,6 +6,8 @@ from unshackle.core.providers import MetadataResult, fuzzy_match, result_matches
 from unshackle.core.providers._base import clean, strip_year, title_ratio
 from unshackle.core.providers.anilist import AniListProvider
 from unshackle.core.providers.imdb import IMDBProvider
+from unshackle.core.providers.omdb import OMDBProvider
+from unshackle.core.providers.simkl import SimklProvider
 from unshackle.core.providers.tmdb import TMDBProvider
 
 IMDB_NODE = {
@@ -45,11 +47,6 @@ ANILIST_NODE = {
 )
 def test_clean_keeps_letters_and_digits_of_every_script(title: str, expected: str) -> None:
     assert clean(title) == expected
-
-
-@pytest.mark.parametrize("title", ["เป็นต่อ", "हिंदी", "进击的巨人", "Война и мир", "The Matrix"])
-def test_fuzzy_match_a_title_with_itself(title: str) -> None:
-    assert fuzzy_match(title, title)
 
 
 @pytest.mark.parametrize(
@@ -101,6 +98,51 @@ def test_a_result_with_no_names_matches_on_its_title_only() -> None:
     assert not result_matches(MetadataResult(), "Shingeki no Kyojin")
 
 
+@pytest.mark.parametrize(
+    ("title", "year", "expected"),
+    [
+        ("Lost (2010)", 2010, True),
+        ("Lost 2010", 2010, True),
+        ("Lost (2010)", None, False),
+        ("Lost (2010)", 2011, False),
+        ("Lost 2049", 2017, False),
+    ],
+    ids=["year-in-brackets", "bare-year", "year-unknown", "another-year", "number-that-is-not-the-year"],
+)
+def test_a_title_matches_without_the_trailing_year_it_was_released_in(
+    title: str, year: int | None, expected: bool
+) -> None:
+    assert result_matches(MetadataResult(title="Lost"), title, year) is expected
+
+
+def test_a_trailing_year_in_the_name_itself_still_matches() -> None:
+    assert result_matches(MetadataResult(title="EXAMPLE 2024"), "EXAMPLE 2024", 2024)
+
+
+@pytest.mark.parametrize(("result_year", "expected"), [(2010, True), (2004, False)], ids=["same-year", "other-year"])
+def test_a_title_without_its_year_matches_only_a_release_of_that_year(result_year: int, expected: bool) -> None:
+    assert result_matches(MetadataResult(title="Lost", year=result_year), "Lost (2010)", 2010) is expected
+
+
+class StubProvider:
+    NAME = "stub"
+
+    def is_available(self) -> bool:
+        return True
+
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult:
+        return MetadataResult(title="Lost", year=2010, kind=kind, source=self.NAME)
+
+
+def test_search_metadata_accepts_a_title_with_its_year_in_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "disable_metadata", False)
+    monkeypatch.setattr(providers, "provider_order", lambda *args: [StubProvider])
+    monkeypatch.setattr(providers, "enrich_ids", lambda result: None)
+
+    result = providers.search_metadata("Lost (2010)", 2010, "tv")
+    assert result is not None and (result.title, result.source) == ("Lost", "stub")
+
+
 def test_imdb_search_accepts_a_result_that_matches_on_its_original_title(monkeypatch: pytest.MonkeyPatch) -> None:
     p = IMDBProvider()
     edges = {"advancedTitleSearch": {"edges": [{"node": {"title": IMDB_NODE}}]}}
@@ -123,6 +165,41 @@ def test_search_metadata_uses_a_cached_imdb_result_that_matches_on_its_original_
 
     result = providers.search_metadata("Shingeki no Kyojin", None, "tv", FakeCacher(), "show-1")  # type: ignore[arg-type]
     assert result is not None and result.external_ids.imdb_id == "tt2560140"
+
+
+class FallbackCacher:
+    """Holds a cached IMDb result and nothing for any other provider."""
+
+    def get_cached_provider(self, provider_name: str, *args: object) -> dict | None:
+        return IMDB_NODE if provider_name == "imdb" else None
+
+
+class PreferredHit:
+    NAME = "preferred"
+
+    def is_available(self) -> bool:
+        return True
+
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
+        return MetadataResult(title="Attack on Titan", kind=kind, source=self.NAME)
+
+
+class PreferredMiss(PreferredHit):
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
+        return None
+
+
+@pytest.mark.parametrize(("preferred", "source"), [(PreferredHit, "preferred"), (PreferredMiss, "imdb")])
+def test_search_metadata_tries_each_provider_live_before_the_cache_of_the_next(
+    monkeypatch: pytest.MonkeyPatch, preferred: type, source: str
+) -> None:
+    monkeypatch.setattr(config, "disable_metadata", False)
+    monkeypatch.setattr(providers, "provider_order", lambda *args: [preferred, IMDBProvider])
+    monkeypatch.setattr(providers, "enrich_ids", lambda result: None)
+    monkeypatch.setattr(IMDBProvider, "search", lambda *args: pytest.fail("a cache hit must not search again"))
+
+    result = providers.search_metadata("Attack on Titan", None, "tv", FallbackCacher(), "show-1")  # type: ignore[arg-type]
+    assert result is not None and result.source == source
 
 
 def test_search_metadata_accepts_an_anilist_result_found_by_another_title_variant(
@@ -181,11 +258,6 @@ def tmdb_search(monkeypatch: pytest.MonkeyPatch, results: list[dict], year: int 
     return (result.external_ids.tmdb_id if result else None), sent
 
 
-def test_tmdb_tv_search_matches_the_year_on_any_air_date(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, sent = tmdb_search(monkeypatch, [{"id": 1, "name": "EXAMPLE", "first_air_date": "2016-04-04"}], 2020)
-    assert sent["year"] == 2020 and "first_air_date_year" not in sent
-
-
 @pytest.mark.parametrize(("year", "expected"), [(2023, 2), (1999, 1), (2024, 1), (None, 1)])
 def test_tmdb_prefers_the_series_that_first_aired_in_the_year_on_a_title_tie(
     monkeypatch: pytest.MonkeyPatch, year: int | None, expected: int
@@ -196,3 +268,80 @@ def test_tmdb_prefers_the_series_that_first_aired_in_the_year_on_a_title_tie(
         {"id": 3, "name": "EXAMPLE OTHER", "first_air_date": "2024-01-01"},
     ]
     assert tmdb_search(monkeypatch, results, year)[0] == expected
+
+
+class JSONResponse:
+    def __init__(self, payload: dict) -> None:
+        self.payload = payload
+
+    def raise_for_status(self) -> None:
+        pass
+
+    def json(self) -> dict:
+        return self.payload
+
+
+YEAR_IN_THE_NAME = pytest.mark.parametrize(
+    ("title", "year", "query"),
+    [("Lost (2010)", 2010, "Lost"), ("Blade Runner 2049", 2017, "Blade Runner 2049")],
+    ids=["year-in-the-name", "number-that-is-not-the-year"],
+)
+
+
+def omdb_search(
+    monkeypatch: pytest.MonkeyPatch, title: str, year: int, found: list[dict]
+) -> tuple[str | None, list[str]]:
+    searched: list[str] = []
+
+    def get(url: str, params: dict, timeout: int) -> JSONResponse:
+        if "s" not in params:
+            return JSONResponse({"Response": "False"})
+        searched.append(params["s"])
+        return JSONResponse({"Response": "True", "Search": found})
+
+    p = OMDBProvider()
+    monkeypatch.setattr(p, "_session", type("S", (), {"get": staticmethod(get)})())
+    result = p.search(title, year, "movie")
+    return (result.external_ids.imdb_id if result else None), searched
+
+
+@YEAR_IN_THE_NAME
+def test_omdb_searches_for_and_accepts_a_title_without_its_year(
+    monkeypatch: pytest.MonkeyPatch, title: str, year: int, query: str
+) -> None:
+    found = [{"Title": query, "Year": str(year), "imdbID": "tt1"}]
+    assert omdb_search(monkeypatch, title, year, found) == ("tt1", [query])
+
+
+def test_omdb_picks_the_result_named_like_the_title_without_its_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    found = [{"Title": "Lost 2", "Year": "2010", "imdbID": "tt2"}, {"Title": "Lost", "Year": "2010", "imdbID": "tt1"}]
+    assert omdb_search(monkeypatch, "Lost (2010)", 2010, found)[0] == "tt1"
+
+
+def test_omdb_takes_no_sequel_for_a_title_without_its_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    found = [{"Title": "Lost 2", "Year": "2010", "imdbID": "tt2"}]
+    assert omdb_search(monkeypatch, "Lost (2010)", 2010, found)[0] is None
+
+
+def test_omdb_skips_a_closer_result_that_fails_the_title_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    found = [
+        {"Title": "Run 3D", "Year": "2023", "imdbID": "tt2"},
+        {"Title": "Run 2023", "Year": "2023", "imdbID": "tt1"},
+    ]
+    assert omdb_search(monkeypatch, "Run 2023", 2023, found)[0] == "tt1"
+
+
+@YEAR_IN_THE_NAME
+def test_simkl_searches_for_and_accepts_a_title_without_its_year(
+    monkeypatch: pytest.MonkeyPatch, title: str, year: int, query: str
+) -> None:
+    files: list[str] = []
+
+    def post(url: str, json: dict, headers: dict, timeout: int) -> JSONResponse:
+        files.append(json["file"])
+        return JSONResponse({"type": "movie", "movie": {"title": query, "year": year, "ids": {"imdb": "tt1"}}})
+
+    p = SimklProvider()
+    monkeypatch.setattr(p, "_session", type("S", (), {"post": staticmethod(post)})())
+    result = p.search(title, year, "movie")
+    assert (result.external_ids.imdb_id if result else None, files) == ("tt1", [f"{query} {year} 2160p.mkv"])

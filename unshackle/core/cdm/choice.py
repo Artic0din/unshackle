@@ -49,8 +49,9 @@ def choose_cdm(
 ) -> CdmChoice:
     """The choice the ``cdm`` mapping makes for ``service`` and the named ``drm`` system, else the first one it lists.
 
-    ``licence`` and ``stub`` read no ``cdm.default`` for a service with no entry. ``licence`` never gives the
-    other system's device, only the entry's ``default``. ``stub`` ignores ``drm`` and the profile.
+    ``licence`` and ``stub`` read no ``cdm.default`` for a service with no entry, and ``licence`` none for an entry
+    that names a DRM system. ``licence`` never gives the other system's device, only the entry's ``default``.
+    ``stub`` ignores ``drm`` and the profile.
     """
     if entry is None:
         entry = ci_get(cdm, service) if service else None
@@ -63,7 +64,9 @@ def choose_cdm(
     systems = tuple(key for key in lower if key in SYSTEMS or plugins.get(key))
     both = set(SYSTEMS) <= {key.lower() for key, value in entry.items() if value}
     if view == "licence":
-        device = (lower.get(drm) if drm in systems else None) or lower.get("default") or ci_get(cdm, "default")
+        # an entry that names a system leaves the others to the API key's devices, not to cdm.default
+        fallback = None if systems else ci_get(cdm, "default")
+        device = (lower.get(drm) if drm in systems else None) or lower.get("default") or fallback
     elif view == "stub" and systems:
         device = next(filter(None, (lower[system] for system in systems)), None)
     elif view == "stub":

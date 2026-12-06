@@ -65,60 +65,9 @@ class TemplateFormatter:
             raise ValueError(error_msg)
 
         try:
-            result = self.template
+            result = self.render(context)
 
-            for variable in self.variables:
-                placeholder = "{" + variable + "}"
-                is_conditional = variable.endswith("?")
-
-                if is_conditional:
-                    var_name = variable[:-1]
-                    value = context.get(var_name, "")
-
-                    if value:
-                        safe_value = str(value).strip()
-                        result = result.replace(placeholder, safe_value)
-                    else:
-                        # Remove the placeholder and consume the adjacent separator on one side
-                        # e.g. "{disc?}-{track}" → "{track}" when disc is empty
-                        # e.g. "{title}.{edition?}.{quality}" → "{title}.{quality}" when edition is empty
-                        def remove_conditional(m: re.Match) -> str:
-                            s = m.group(0)
-                            has_left = s[0] in ".- "
-                            has_right = s[-1] in ".- "
-                            if has_left and has_right:
-                                if s[-1] == "-":
-                                    return s[-1]
-                                return s[0]
-                            return ""
-
-                        result = re.sub(
-                            rf"[\.\s\-]?{re.escape(placeholder)}[\.\s\-]?",
-                            remove_conditional,
-                            result,
-                            count=1,
-                        )
-                else:
-                    value = context.get(variable, "")
-                    if value is None:
-                        log.warning(f"Template variable '{variable}' is None, using empty string")
-                        value = ""
-
-                    safe_value = str(value).strip()
-                    result = result.replace(placeholder, safe_value)
-
-            result = re.sub(r"\.{2,}", ".", result)
-            result = re.sub(r"\.-", "-", result)  # Remove dots before dashes (for dot-based templates)
-            result = re.sub(r"[\.\s]+([)\]])", r"\1", result)
-            result = re.sub(r"\(\s*\)|\[\s*\]", "", result)
-            # bracket removal is what creates neighbouring separators, so collapse after it
-            result = re.sub(r"\s{2,}", " ", result)
-            result = re.sub(r"(?:-\s*)+-", "-", result)
-            result = re.sub(r"^[\.\s\-]+|[\.\s\-]+$", "", result)
-
-            result = sanitize_filename(result, spacer=self.spacer)
-
-            if not result or result.isspace():
+            if not result:
                 log.warning("Template formatting resulted in empty filename, using fallback")
                 return "untitled"
 
@@ -130,6 +79,62 @@ class TemplateFormatter:
             fallback = f"error_formatting_{hash(self.template) % 10000}"
             log.warning(f"Using fallback filename: {fallback}")
             return fallback
+
+    def render(self, context: dict[str, Any]) -> str:
+        """Substitute ``context`` into the template and clean it into a file name, which can come out empty."""
+        result = self.template
+
+        for variable in self.variables:
+            placeholder = "{" + variable + "}"
+            is_conditional = variable.endswith("?")
+
+            if is_conditional:
+                var_name = variable[:-1]
+                value = context.get(var_name, "")
+
+                if value:
+                    safe_value = str(value).strip()
+                    result = result.replace(placeholder, safe_value)
+                else:
+                    # Remove the placeholder and consume the adjacent separator on one side
+                    # e.g. "{disc?}-{track}" → "{track}" when disc is empty
+                    # e.g. "{title}.{edition?}.{quality}" → "{title}.{quality}" when edition is empty
+                    def remove_conditional(m: re.Match) -> str:
+                        s = m.group(0)
+                        has_left = s[0] in ".- "
+                        has_right = s[-1] in ".- "
+                        if has_left and has_right:
+                            if s[-1] == "-":
+                                return s[-1]
+                            return s[0]
+                        return ""
+
+                    result = re.sub(
+                        rf"[\.\s\-]?{re.escape(placeholder)}[\.\s\-]?",
+                        remove_conditional,
+                        result,
+                        count=1,
+                    )
+            else:
+                value = context.get(variable, "")
+                if value is None:
+                    log.warning(f"Template variable '{variable}' is None, using empty string")
+                    value = ""
+
+                safe_value = str(value).strip()
+                result = result.replace(placeholder, safe_value)
+
+        result = re.sub(r"\.{2,}", ".", result)
+        result = re.sub(r"\.-", "-", result)  # Remove dots before dashes (for dot-based templates)
+        result = re.sub(r"[\.\s]+([)\]])", r"\1", result)
+        result = re.sub(r"\(\s*\)|\[\s*\]", "", result)
+        # bracket removal is what creates neighbouring separators, so collapse after it
+        result = re.sub(r"\s{2,}", " ", result)
+        result = re.sub(r"(?:-\s*)+-", "-", result)
+        result = re.sub(r"^[\.\s\-]+|[\.\s\-]+$", "", result)
+
+        result = sanitize_filename(result, spacer=self.spacer)
+        return "" if result.isspace() else result
 
     def validate(self, context: dict[str, Any]) -> tuple[bool, list[str]]:
         """Validate that all required variables are present in context.
