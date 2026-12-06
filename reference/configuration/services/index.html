@@ -2291,14 +2291,19 @@ A service's <code>authenticate()</code> accepts cookies, credentials, or both.</
 <p>Settings for extracting cookies directly from a local Firefox profile. A service block must give
 <code>hosts</code>, a list of cookie hostnames. unshackle ignores an entry shorter than 3 characters, to
 prevent a broad match dumping most of the profile. With an optional <code>local_storage</code> boolean,
-unshackle also pulls matching entries from <code>webappsstore.sqlite</code>, which only services that keep
-auth tokens in localStorage rather than in HTTP cookies need. Extraction is read-only.</p>
+unshackle also pulls matching LocalStorage entries from the legacy <code>webappsstore.sqlite</code> and from
+the per-site <code>storage/default/&lt;origin&gt;/ls/data.sqlite</code> stores current Firefox writes, which only
+services that keep auth tokens in localStorage rather than in HTTP cookies need. Where both hold a
+key, the per-site store wins. Extraction is read-only.</p>
+<p>Only the ordinary browsing session is read. Cookies and LocalStorage that belong to a
+Multi-Account Container or to partitioned third-party storage are left out, so they cannot
+replace the session you signed in with.</p>
 <div class="admonition note">
 <p class="admonition-title">Firefox does not need to be closed</p>
-<p>The extractor copies <strong>both</strong> <code>cookies.sqlite</code> <strong>and</strong> its WAL file into a <code>0700</code> temp
-directory, so the copy holds the writes Firefox has not yet flushed to the main DB. Extraction
-fails only if Firefox holds an exclusive write lock at the instant of the copy. The live
-profile is not modified.</p>
+<p>The extractor copies each database <strong>with</strong> its <code>-wal</code> and <code>-shm</code> files into a <code>0700</code> temp
+directory, owner-only, so the copy holds the writes Firefox has not yet flushed to the main DB.
+Extraction can still fail, for example if Firefox holds an exclusive write lock at the instant
+of the copy or a database is unreadable. The live profile is not modified.</p>
 </div>
 <div class="admonition warning">
 <p class="admonition-title">Extraction falls back silently to file cookies</p>
