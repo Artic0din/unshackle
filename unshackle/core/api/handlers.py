@@ -3348,7 +3348,8 @@ async def create_session(
             if store.peek(session_id) is not session:
                 SessionStore.cleanup_cache_dir(session_cache_tag)
 
-    store.track_login(asyncio.create_task(run_auth()))
+    session.login = asyncio.create_task(run_auth())
+    store.track_login(session.login)
 
     return web.json_response(
         SessionCreated(
