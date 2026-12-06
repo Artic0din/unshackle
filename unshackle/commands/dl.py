@@ -28,7 +28,7 @@ from rich.rule import Rule
 from rich.spinner import Spinner
 from rich.table import Table
 
-from unshackle.core import binaries, login, plugins, process_exit
+from unshackle.core import binaries, login, notifications, plugins, process_exit
 from unshackle.core.cdm.choice import choose_cdm
 from unshackle.core.cdm.detect import cdm_label, cdm_system, cdm_type_stub, is_remote_cdm
 from unshackle.core.cdm.loader import default_device
@@ -1866,7 +1866,14 @@ class dl:
 
     def cli_result(self, *args: Any, **kwargs: Any) -> RunOutcome:
         """Run :meth:`result` for the CLI and exit 1 when a download failed, unless a signal already stops the run."""
-        outcome = self.result(*args, **kwargs)
+        try:
+            outcome = self.result(*args, **kwargs)
+        except Exception as e:
+            if not process_exit.stopping():
+                notifications.notify_outcome(self.service, error=e)
+            raise
+        if not process_exit.stopping():
+            notifications.notify_outcome(self.service, outcome.files, outcome.error)
         if outcome.error is not None and not process_exit.stopping():
             sys.exit(1)
         return outcome
