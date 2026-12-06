@@ -3279,6 +3279,7 @@ class dl:
                     cookie_baseline = login.save_cookies(
                         cookie_file, service.login_cookies, cookie_baseline, cookie_seed
                     )
+                    cookie_seed = False
 
         self.playback.end("completed")
         self.keys.wait_vault_writes()

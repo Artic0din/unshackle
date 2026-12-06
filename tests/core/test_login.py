@@ -493,3 +493,41 @@ def test_a_firefox_session_seeds_no_cookie_the_file_holds_under_another_domain_s
     login.save_cookies(file, session.cookies, login.snapshot_login_cookies(firefox), True)
 
     assert [(c.domain, c.value) for c in login.load_cookie_file(file)] == [("example.com", "NEW")]
+
+
+def test_a_firefox_session_seeds_distinct_host_and_domain_scopes(tmp_path: Path) -> None:
+    """When Firefox holds both host-only and domain-wide cookies for the same slot, seed the missing scope."""
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + "example.com\tFALSE\t/\tFALSE\t0\tsid\tNEW_HOST\n", "utf8")
+    firefox = CookieJar()
+    firefox.set_cookie(
+        Cookie(0, "sid", "host", None, False, "example.com", False, False, "/", True, False, None, True, None, None, {})
+    )
+    firefox.set_cookie(
+        Cookie(0, "sid", "wide", None, False, ".example.com", True, True, "/", True, False, None, True, None, None, {})
+    )
+    session = requests.Session()
+    session.cookies.update(firefox)
+
+    login.save_cookies(file, session.cookies, login.snapshot_login_cookies(firefox), True)
+
+    saved = {(c.domain, c.value) for c in login.load_cookie_file(file)}
+    assert saved == {("example.com", "NEW_HOST"), (".example.com", "wide")}
+
+
+def test_subsequent_save_after_initial_seed_does_not_reseed_removed_cookie(tmp_path: Path) -> None:
+    """Once seeded, disabling seed on later saves prevents resurrecting a cookie a sign-in removed."""
+    file = tmp_path / "EXAMPLE.txt"
+    firefox = _jar(a="1", sid="ff")
+    session = requests.Session()
+    session.cookies.update(firefox)
+    baseline = login.snapshot_login_cookies(firefox)
+
+    baseline = login.save_cookies(file, session.cookies, baseline, True)
+    assert _names(login.load_cookie_file(file)) == {"a": "1", "sid": "ff"}
+
+    # Simulate a concurrent sign-in expiring/removing `sid` from the cookie file.
+    _write_rows(file, {"a": "1"})
+
+    baseline = login.save_cookies(file, session.cookies, baseline, False)
+    assert _names(login.load_cookie_file(file)) == {"a": "1"}
