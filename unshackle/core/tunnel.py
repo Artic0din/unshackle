@@ -468,9 +468,14 @@ async def env_proxy_hop(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandl
 def ca_bundle() -> str:
     """The CA file or directory requests verifies TLS with: REQUESTS_CA_BUNDLE, then CURL_CA_BUNDLE, then certifi's."""
     for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
-        if path := os.environ.get(name, "").strip():
+        if path := os.environ.get(name):
             return path
     return certifi.where()
+
+
+@functools.cache
+def _certifi_context(bundle: str) -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=bundle)
 
 
 def tls_context() -> ssl.SSLContext:
@@ -478,22 +483,28 @@ def tls_context() -> ssl.SSLContext:
     return bundle_context(ca_bundle())
 
 
-@functools.cache
 def bundle_context(bundle: str) -> ssl.SSLContext:
+    if bundle == certifi.where():
+        return _certifi_context(bundle)
     if os.path.isdir(bundle):  # a hashed CA directory, as requests reads one
         return ssl.create_default_context(capath=bundle)
     return ssl.create_default_context(cafile=bundle)
 
 
 def ws_tls(url: str) -> ssl.SSLContext | bool:
-    """The TLS check for a WebSocket to ``url``: ``tls_context`` for https:// and wss://, aiohttp's default otherwise.
+    """The TLS check for a WebSocket to ``url``: ``tls_context`` for https://, wss://, or an https:// env proxy.
 
-    The context also checks an https:// proxy on the way to the server. A plain ws:// URL builds no context, so a
-    CA bundle path that is gone breaks it no more than it breaks the http:// calls of requests.
+    A plain ws:// URL with no https:// proxy builds no context, so a CA bundle path that is gone breaks it no more
+    than it breaks the http:// calls of requests.
     """
-    # shortcut: an https:// proxy in front of a ws:// URL keeps aiohttp's default trust; give it tls_context()
-    # too if such a proxy ever needs a private CA
-    return tls_context() if urlsplit(url).scheme.lower() in ("https", "wss") else True
+    scheme = urlsplit(url).scheme.lower()
+    if scheme in ("https", "wss"):
+        return tls_context()
+    lookup = "http" + url[2:] if scheme == "ws" else url
+    proxy = env_proxy(lookup)
+    if proxy and urlsplit(proxy).scheme.lower() == "https":
+        return tls_context()
+    return True
 
 
 async def http_connect(

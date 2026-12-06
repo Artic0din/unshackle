@@ -834,6 +834,29 @@ def test_the_channel_and_the_tunnel_trust_the_ca_bundle_the_http_calls_trust(
         service.close()
 
 
+def test_the_channel_refuses_an_untrusted_certificate(
+    server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """WebSocketChannel refuses an HTTPS server whose CA is absent from the configured bundle."""
+    from unshackle.core.remote_channel import ServerMessages
+
+    site = web.TCPSite(server.runner, "127.0.0.1", 0, ssl_context=private_ca(tmp_path))
+    on_loop(server, site.start())
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    port = server.runner.addresses[-1][1]
+    service = make_client(f"https://127.0.0.1:{port}")
+    service.client.session_id = "session-1"
+    channel = WebSocketChannel(ServerMessages(service))
+    try:
+        with pytest.raises(RemoteError, match="Could not open the session channel"):
+            channel.open(timeout=5)
+        assert not channel.connected.is_set()
+    finally:
+        channel.close()
+        service.close()
+
+
 def test_a_redirect_takes_the_proxy_of_its_own_target(
     server: SimpleNamespace, proxy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

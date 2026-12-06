@@ -812,7 +812,7 @@ def test_a_proxy_the_tunnel_cannot_dial_through_is_refused_at_start() -> None:
 
 
 @pytest.mark.parametrize(
-    ("requests_bundle", "curl_bundle"), [("/a.pem", "/b.pem"), (None, "/b"), ("", "/b"), (None, None)]
+    ("requests_bundle", "curl_bundle"), [("/a.pem", "/b.pem"), (None, "/b"), ("", "/b"), ("  ", "/b"), (None, None)]
 )
 def test_the_ca_bundle_is_the_one_requests_verifies_with(
     monkeypatch: pytest.MonkeyPatch, requests_bundle: str | None, curl_bundle: str | None
@@ -832,7 +832,8 @@ def test_the_ca_bundle_is_the_one_requests_verifies_with(
     [
         ("ca.pem", "certifi", None),  # REQUESTS_CA_BUNDLE comes first
         ("certifi", "ca.pem", "certificate verify failed"),
-        ("  ", "ca.pem", None),  # a blank REQUESTS_CA_BUNDLE is unset
+        ("", "ca.pem", None),  # empty REQUESTS_CA_BUNDLE is unset, matching requests
+        ("  ", "ca.pem", "No such file"),  # non-empty whitespace is treated literally, matching requests
         (None, "ca-dir", None),  # a CA directory, after CURL_CA_BUNDLE
         (None, None, "certificate verify failed"),  # certifi has no private CA
         ("missing.pem", None, "No such file"),
@@ -850,7 +851,13 @@ def test_the_tunnel_trusts_the_ca_bundle_the_http_calls_trust(
         if value is None:
             monkeypatch.delenv(name, raising=False)
         else:
-            path = certifi.where() if value == "certifi" else value if value.isspace() else str(tmp_path / value)
+            path = (
+                certifi.where()
+                if value == "certifi"
+                else value
+                if value == "" or value.isspace()
+                else str(tmp_path / value)
+            )
             monkeypatch.setenv(name, path)
     client = TunnelClient(server, {"X-Secret-Key": "alice"})
     try:
@@ -871,3 +878,42 @@ def test_a_ws_tunnel_needs_no_ca_bundle(server: str, tmp_path: Path, monkeypatch
         assert client.start(timeout=5)
     finally:
         client.stop()
+
+
+@pytest.mark.parametrize("server", ["tls"], indirect=True)
+def test_in_place_ca_bundle_rotation_takes_effect_on_next_handshake(
+    server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacing a CA bundle file in place at the same path takes effect without restarting the process."""
+    bundle = tmp_path / "rotating-ca.pem"
+    bundle.write_bytes(Path(certifi.where()).read_bytes())
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(bundle))
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+
+    first = TunnelClient(server, {"X-Secret-Key": "alice"})
+    try:
+        with pytest.raises(ConnectionError, match="certificate verify failed"):
+            first.start(timeout=5)
+    finally:
+        first.stop()
+
+    bundle.write_bytes((tmp_path / "ca.pem").read_bytes())
+    second = TunnelClient(server, {"X-Secret-Key": "alice"})
+    try:
+        assert second.start(timeout=5)
+    finally:
+        second.stop()
+
+
+def test_ws_tls_uses_ca_bundle_for_https_proxy_to_ws_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ssl
+
+    bundle = tmp_path / "ca.pem"
+    bundle.write_bytes(Path(certifi.where()).read_bytes())
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(bundle))
+    monkeypatch.setenv("HTTP_PROXY", "https://proxy.example:8443")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert isinstance(tunnel.ws_tls("ws://target.example/ws"), ssl.SSLContext)
