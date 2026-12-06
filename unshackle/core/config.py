@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import re
+import unicodedata
 import warnings
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 import pycountry
 import yaml
@@ -68,6 +68,35 @@ def restore_bool_languages(data: Any) -> Any:
     return fixed
 
 
+def check_filename_replacements(value: Any) -> dict[str, str]:
+    """The ``filename_replacements`` map with NFC keys; exits with one line when it does not map text to text."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+        isinstance(k, str) and k and isinstance(v, str) for k, v in value.items()
+    ):
+        raise SystemExit(f"ERROR: filename_replacements must map text to text, not {value!r}")
+    return {unicodedata.normalize("NFC", k): v for k, v in value.items()}
+
+
+def renders_a_name(template: str) -> bool:
+    """Whether the file-name template gives a name: a required field does, else what is left with every field empty.
+
+    The renderer names the file "untitled" when nothing is left after its cleanup.
+    """
+    # imported here: the formatter imports utilities, which imports this module's config
+    from unshackle.core.utils.template_formatter import TemplateFormatter
+
+    formatter = TemplateFormatter(template)
+    return any(not name.endswith("?") for name in formatter.variables) or bool(formatter.render({}))
+
+
+def check_positive(key: str, value: Any) -> None:
+    """Exit naming ``key`` unless ``value`` is a positive whole number that fits a C int."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 2_147_483_647:
+        raise SystemExit(f"ERROR: {key} must be a positive whole number, not {value!r}")
+
+
 def service_language(value: Any) -> str:
     """A service's language as a standard BCP 47 tag, such as ``en``, ``en-GB`` or ``de``; raises ValueError."""
     if isinstance(value, bool):  # YAML reads a bare no/yes as a boolean
@@ -108,28 +137,12 @@ def resolve_decryption(decryption_map: dict, default: str, service: str) -> str:
     return ci_get(decryption_map, service, default)
 
 
-def check_positive(key: str, value: Any, whole: bool) -> None:
-    """Raise ValueError naming ``key`` unless ``value`` is a finite positive number (an int when ``whole``).
-
-    ValueError, not SystemExit, so a serve config reload rejects the file and keeps running.
-    """
-    kind = int if whole else (int, float)
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, kind)
-        or (isinstance(value, float) and not math.isfinite(value))
-        or value <= 0
-        or value > 2_147_483_647
-    ):
-        raise ValueError(f"{key} must be a positive {'whole number' if whole else 'number'}, not {value!r}")
-
-
 def resolve_cdm_name(cdm: dict, service: str, override: Any = None) -> Any:
     """Find a service's top-level CDM entry (case-insensitive), with default fallback."""
     return override or ci_get(cdm, service) or ci_get(cdm, "default")
 
 
-def cdm_entry_names_device(entry: Any, profile: Optional[str] = None) -> bool:
+def cdm_entry_names_device(entry: Any, profile: str | None = None) -> bool:
     """Whether a per-service ``cdm`` entry names a device when no quality is known.
 
     An entry that selects only by quality, or by a different profile, names none.
@@ -138,6 +151,22 @@ def cdm_entry_names_device(entry: Any, profile: Optional[str] = None) -> bool:
         return bool(entry)
     systems = {"widevine", "playready"} & {str(key).lower() for key in entry}
     return bool(systems or entry.get(profile) or entry.get("default"))
+
+
+NFO_KEYS = ("enabled", "tvshow_nfo", "artwork")
+
+
+def nfo_settings(raw: Any) -> dict[str, bool]:
+    """The ``nfo`` config section with every key present, each off unless set; exits naming a bad key or value."""
+    raw = {} if raw is None else raw
+    if not isinstance(raw, dict):
+        raise SystemExit(f"ERROR: nfo must be a mapping, not {raw!r}")
+    for key, value in raw.items():
+        if key not in NFO_KEYS:
+            raise SystemExit(f"ERROR: nfo.{key} is not an option, use {', '.join(NFO_KEYS)}")
+        if not isinstance(value, bool):
+            raise SystemExit(f"ERROR: nfo.{key} must be true or false, not {value!r}")
+    return {key: raw.get(key, False) for key in NFO_KEYS}
 
 
 class Config:
@@ -149,6 +178,7 @@ class Config:
         services: list[Path | str] = [namespace_dir / "services"]
         vaults = namespace_dir / "vaults"
         fonts = namespace_dir / "fonts"
+        plugins = namespace_dir / "plugins"
         user_configs = core_dir.parent
         data = core_dir.parent
         downloads = core_dir.parent.parent / "downloads"
@@ -174,7 +204,7 @@ class Config:
 
     def __init__(self, **kwargs: Any) -> None:
         # the file text this config was read from; serve hands it to job workers, so a rejected reload reaches none
-        self.yaml_text: Optional[str] = None
+        self.yaml_text: str | None = None
         self.dl: dict = kwargs.get("dl") or {}
         self.cdm: dict = kwargs.get("cdm") or {}
         self.chapter_fallback_name: str = kwargs.get("chapter_fallback_name") or ""
@@ -182,7 +212,7 @@ class Config:
         for key in ("connect_timeout", "read_timeout"):
             if key in self.network:
                 # whole: rnet takes only integer seconds, and both HTTP stacks must time out alike
-                check_positive(f"network.{key}", self.network[key], whole=True)
+                check_positive(f"network.{key}", self.network[key])
         self.curl_impersonate: dict = self.network
         if "curl_impersonate" in kwargs and "network" not in kwargs:
             warnings.warn(
@@ -224,9 +254,7 @@ class Config:
         self.key_vaults: list[dict[str, Any]] = kwargs.get("key_vaults", [])
         self.vault_timeout: float = kwargs.get("vault_timeout", 10.0)
         self.muxing: dict = kwargs.get("muxing") or {}
-        # merges at once, across every unshackle process that shares the temp root
-        self.mux_concurrency: int = self.muxing.get("concurrency", 4)
-        check_positive("muxing.concurrency", self.mux_concurrency, whole=True)
+        check_positive("muxing.concurrency", self.mux_concurrency)
         self.proxy_providers: dict = kwargs.get("proxy_providers") or {}
         self.remote_services: dict = kwargs.get("remote_services") or {}
         self.serve: dict = kwargs.get("serve") or {}
@@ -235,18 +263,19 @@ class Config:
             normalize_service_locale(block, f"services.{tag}")
         decryption_cfg = kwargs.get("decryption") or {}
         # decryptions at once, across every unshackle process that shares the temp root; None is no cap
-        self.decryption_concurrency: Optional[int] = None
+        self.decryption_concurrency: int | None = None
         if isinstance(decryption_cfg, dict):
             self.decryption_map = {k.upper(): v for k, v in decryption_cfg.items()}
             self.decryption_concurrency = self.decryption_map.pop("CONCURRENCY", None)
             if self.decryption_concurrency is not None:
-                check_positive("decryption.concurrency", self.decryption_concurrency, whole=True)
+                check_positive("decryption.concurrency", self.decryption_concurrency)
             self.decryption = self.decryption_map.get("DEFAULT", "shaka")
         else:
             self.decryption_map = {}
             self.decryption = decryption_cfg or "shaka"
         self.decrypt_segments: bool = bool(kwargs.get("decrypt_segments", False))
         self.merge_segments: bool = bool(kwargs.get("merge_segments", False))
+        self.verify_keys_before_download: bool = bool(kwargs.get("verify_keys_before_download", False))
 
         self.theme: str = kwargs.get("theme") or "default"
         self.wide_output: bool = kwargs.get("wide_output", False)
@@ -259,7 +288,7 @@ class Config:
         self.tvdb_api_key: str = kwargs.get("tvdb_api_key") or ""
         self.tvdb_pin: str = kwargs.get("tvdb_pin") or ""
         self.tvdb_order: str = (kwargs.get("tvdb_order") or "").lower()
-        self.metadata_providers: Union[list, dict] = kwargs.get("metadata_providers") or []
+        self.metadata_providers: list | dict = kwargs.get("metadata_providers") or []
         self.anilist_title_language: str = (kwargs.get("anilist_title_language") or "english").lower()
         self.disable_metadata: bool = kwargs.get("disable_metadata", False)
         self.simkl_client_id: str = kwargs.get("simkl_client_id") or ""
@@ -271,8 +300,10 @@ class Config:
         # mask local base dirs (install root/venv/home) in logged paths; False shows full paths
         self.redact_paths: bool = kwargs.get("redact_paths", True)
         self.continue_downloads: bool = kwargs.get("continue_downloads", False)
-        self.sample: Optional[tuple[int, int]] = None
+        self.sample: tuple[int, int] | None = None
         self.post_scripts: list = kwargs.get("post_scripts") or []
+        # remote alerts (see core/notifications.py); empty sends none
+        self.notifications: dict = kwargs.get("notifications") or {}
 
         self.language_tags: dict = kwargs.get("language_tags") or {}
         self.tag_rules: list = kwargs.get("tag_rules") or []
@@ -291,6 +322,7 @@ class Config:
                 f"ERROR: existing_file_policy must be one of {', '.join(EXISTING_FILE_POLICIES)}, "
                 f"not {self.existing_file_policy!r}"
             )
+        self.nfo: dict[str, bool] = nfo_settings(kwargs.get("nfo"))
         self.output_template: dict = kwargs.get("output_template") or {}
         folder_cfg = self.output_template.pop("folder", "")
         self.folder_template: str = ""
@@ -309,6 +341,7 @@ class Config:
             self.validate_output_templates()
 
         self.unicode_filenames: bool = kwargs.get("unicode_filenames", False)
+        self.filename_replacements = check_filename_replacements(kwargs.get("filename_replacements"))
 
         self.title_cache_time: int = kwargs.get("title_cache_time", 1800)  # 30 minutes default
         self.title_cache_max_retention: int = kwargs.get("title_cache_max_retention", 86400)  # 24 hours default
@@ -317,11 +350,43 @@ class Config:
         self.debug: bool = kwargs.get("debug", False)
         self.debug_keys: bool = kwargs.get("debug_keys", False)
         self.debug_requests: bool = kwargs.get("debug_requests", False)
+        self.debug_requests_body_limit: int = max(int(kwargs.get("debug_requests_body_limit") or 0), 0)
+
+    @property
+    def mux_concurrency(self) -> int:
+        """Muxes at once, across every unshackle process that shares the temp root.
+
+        Read from ``muxing`` on each use, so a ``services.<TAG>.muxing`` override that dl merges in applies.
+        """
+        return self.muxing.get("concurrency", 4)
 
     def validate_output_templates(self) -> None:
         """Validate output template configurations and warn about potential issues."""
         if not self.output_template:
             return
+
+        all_templates = dict(self.output_template)
+        if self.folder_template:
+            all_templates["folder"] = self.folder_template
+        for kind, tmpl in self.folder_templates.items():
+            if kind not in {"movies", "series", "sports", "songs", "albums"}:
+                warnings.warn(
+                    f"Unknown folder template kind '{kind}' (expected movies/series/sports/songs/albums)", stacklevel=1
+                )
+                continue
+            all_templates[f"folder.{kind}"] = tmpl
+
+        for template_type, template_str in all_templates.items():
+            # YAML can make a kind null, which would read as a job's template and render mid-load
+            for problem in self.output_template_problems(template_str, str(template_type)):
+                warnings.warn(problem, stacklevel=1)
+
+    @staticmethod
+    def output_template_problems(template_str: object, template_type: str | None = None) -> list[str]:
+        """Check an output template, optionally limiting variables to a resolved title kind."""
+        label = template_type or "filename"
+        if not isinstance(template_str, str):
+            return [f"Template '{label}' must be a string, got {type(template_str).__name__}"]
 
         valid_variables = {
             "title",
@@ -391,41 +456,25 @@ class Config:
 
         unsafe_chars = r'[<>:"/\\|?*]'
 
-        all_templates = dict(self.output_template)
-        if self.folder_template:
-            all_templates["folder"] = self.folder_template
-        for kind, tmpl in self.folder_templates.items():
-            if kind not in {"movies", "series", "sports", "songs", "albums"}:
-                warnings.warn(f"Unknown folder template kind '{kind}' (expected movies/series/sports/songs/albums)")
-                continue
-            all_templates[f"folder.{kind}"] = tmpl
+        problems: list[str] = []
+        kind = template_type.split(".")[-1] if template_type else None
+        allowed = shared | type_only.get(kind, set()) if kind is not None else valid_variables
+        for variable in re.findall(r"\{([^}]+)\}", template_str):
+            name = variable.removesuffix("?")
+            if name not in valid_variables:
+                problems.append(f"Unknown template variable '{variable}' in {label} template")
+            elif name not in allowed:
+                problems.append(f"Template variable '{variable}' is not available in the {label} template")
 
-        for template_type, template_str in all_templates.items():
-            if not isinstance(template_str, str):
-                warnings.warn(f"Template '{template_type}' must be a string, got {type(template_str).__name__}")
-                continue
-
-            variables = re.findall(r"\{([^}]+)\}", template_str)
-
-            kind = template_type.split(".")[-1]
-            allowed = shared | type_only.get(kind, set())
-            for var in variables:
-                var_clean = var.rstrip("?")
-                if var_clean not in valid_variables:
-                    warnings.warn(f"Unknown template variable '{var}' in {template_type} template")
-                elif var_clean not in allowed:
-                    warnings.warn(f"Template variable '{var}' is not available in the {template_type} template")
-
-            test_template = re.sub(r"\{[^}]+\}", "TEST", template_str)
-            if template_type.startswith("folder"):
-                unsafe_segment = any(re.search(unsafe_chars, seg) for seg in re.split(r"[\\/]", test_template))
-            else:
-                unsafe_segment = bool(re.search(unsafe_chars, test_template))
-            if unsafe_segment:
-                warnings.warn(f"Template '{template_type}' may contain filesystem-unsafe characters")
-
-            if not template_str.strip():
-                warnings.warn(f"Template '{template_type}' is empty")
+        text = re.sub(r"\{[^{}]+\}", "TEST", template_str)
+        segments = re.split(r"[\\/]", text) if template_type and template_type.startswith("folder") else [text]
+        if any(re.search(unsafe_chars, segment) for segment in segments):
+            problems.append(f"Template '{label}' may contain filesystem-unsafe characters")
+        if template_type is None and re.search(r"[{}\x00-\x1f\x7f]", text):
+            problems.append("Filename template contains unmatched braces or control characters")
+        if not template_str.strip() or (template_type is None and not renders_a_name(template_str)):
+            problems.append(f"Template '{label}' is empty")
+        return problems
 
     def get_folder_template(self, kind: str) -> str:
         """Find the folder template for the given title kind.
@@ -499,7 +548,7 @@ def duplicate_key_lines(root: Any) -> list[tuple[int, int]]:
 _warned: set[str] = set()
 
 
-def load_yaml(path: Path, text: Optional[str] = None) -> Any:
+def load_yaml(path: Path, text: str | None = None) -> Any:
     """yaml.safe_load a file, or its ``text`` already read, and warn with the lines of each duplicate key."""
     loader = yaml.SafeLoader(path.read_text(encoding="utf8") if text is None else text)
     try:
@@ -531,7 +580,7 @@ POSSIBLE_CONFIG_PATHS = (
 )
 
 
-def get_config_path() -> Optional[Path]:
+def get_config_path() -> Path | None:
     """
     Get Path to Config from any one of the possible locations.
 
@@ -547,10 +596,7 @@ def get_config_path() -> Optional[Path]:
 
 config_path = get_config_path()
 if config_path:
-    try:
-        config = Config.from_yaml(config_path)
-    except ValueError as e:
-        raise SystemExit(f"ERROR: {e}") from None
+    config = Config.from_yaml(config_path)
 else:
     config = Config()
 

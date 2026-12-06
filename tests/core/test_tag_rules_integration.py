@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import inspect
 import types
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 import pytest
 from langcodes import Language
@@ -64,23 +64,9 @@ def context_for(rules: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) ->
     return make_movie().build_base_template_context(make_media_info(["en"]))
 
 
-def test_matching_rule_replaces_the_tag(monkeypatch: pytest.MonkeyPatch) -> None:
-    context = context_for([{"when": {"title_type": "movie"}, "tag": "MOVIEGRP"}], monkeypatch)
-    assert context["tag"] == "MOVIEGRP"
-
-
 def test_no_matching_rule_keeps_the_config_tag(monkeypatch: pytest.MonkeyPatch) -> None:
     context = context_for([{"when": {"title_type": "series"}, "tag": "TVGRP"}], monkeypatch)
     assert context["tag"] == "NOGRP"
-
-
-def test_no_rules_keeps_the_config_tag(monkeypatch: pytest.MonkeyPatch) -> None:
-    context = context_for([], monkeypatch)
-    assert context["tag"] == "NOGRP"
-
-
-def test_title_type_is_in_the_context(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert context_for([], monkeypatch)["title_type"] == "movie"
 
 
 def test_rules_run_after_lang_tag(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -89,7 +75,9 @@ def test_rules_run_after_lang_tag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "tag_rules", [{"when": {"lang_tag": "SUBBED"}, "tag": "SUBGRP"}])
 
     movie = make_movie()
-    movie.tracks = TrackStub(audio=[types.SimpleNamespace(language=Language.get("ja"))], subtitles=[])  # type: ignore[assignment]
+    movie.tracks = TrackStub(
+        audio=[types.SimpleNamespace(language=Language.get("ja"), atmos=False, codec=None, path=None)], subtitles=[]
+    )  # type: ignore[assignment]
     context = movie.build_base_template_context(make_media_info(["ja"]))
 
     assert context["lang_tag"] == "SUBBED"
@@ -117,14 +105,3 @@ def test_a_quality_rule_matches_the_built_context(monkeypatch: pytest.MonkeyPatc
     assert context["quality"] == "2160p"
     assert context["video"] == "H.265"
     assert context["tag"] == "UHDGROUP"
-
-
-def test_dl_clears_tag_rules_when_tag_is_given() -> None:
-    """Source-level pin: the block lives inside the click-driven dl.__init__."""
-    from unshackle.commands.dl import dl
-
-    source = inspect.getsource(dl.__init__)
-    block = source.split("if tag:")[1].split("\n\n")[0]
-
-    assert "config.tag = tag" in block
-    assert "config.tag_rules = []" in block

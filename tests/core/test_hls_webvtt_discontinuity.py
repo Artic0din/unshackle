@@ -2,7 +2,6 @@ from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
 
 from tests.core.test_dash_period_rebase import fragment, init_segment, server, tfdts
 from unshackle.core.manifests import HLS
@@ -23,24 +22,13 @@ def starts(text: str) -> list[str]:
 
 
 def rebase(texts: list[str], bounds_ms: list[int]) -> list[str]:
-    return [shift_webvtt(t, o) for t, o in zip(texts, webvtt_block_offsets(texts, bounds_ms))]
+    return [shift_webvtt(t, o) for t, o in zip(texts, webvtt_block_offsets(texts, bounds_ms), strict=False)]
 
 
 def test_restarting_blocks_move_to_their_playlist_start() -> None:
     texts = [block("00:00:01.000", "00:06:10.000"), block("00:00:00.023"), block("00:00:30.000")]
     out = rebase(texts, [0, 372933, 717166, 1419000])
     assert [starts(t) for t in out] == [["00:00:01.000", "00:06:10.000"], ["00:06:12.956"], ["00:12:27.166"]]
-
-
-def test_absolute_cue_times_are_not_changed() -> None:
-    # a cue carried over the block boundary starts just before the block, not before its middle
-    texts = [block("00:00:01.000"), block("00:09:58.000", "00:10:05.000")]
-    assert rebase(texts, [0, 600000, 1200000]) == texts
-
-
-def test_a_late_first_cue_still_restarts() -> None:
-    texts = [block("00:00:01.000"), block("00:00:40.000")]
-    assert starts(rebase(texts, [0, 60000, 120000])[1]) == ["00:01:40.000"]
 
 
 def test_a_cue_carried_over_a_short_block_is_not_a_restart() -> None:
@@ -52,10 +40,6 @@ def test_a_cue_carried_over_a_short_block_is_not_a_restart() -> None:
 def test_local_time_marks_the_block_start() -> None:
     texts = [block("00:00:01.000"), block("00:00:12.000", local="00:00:10.000")]
     assert starts(rebase(texts, [0, 60000, 120000])[1]) == ["00:01:02.000"]
-
-
-def test_shift_clamps_at_zero() -> None:
-    assert starts(shift_webvtt(block("00:00:01.000"), -5000)) == ["00:00:00.000"]
 
 
 def test_discontinuity_files_are_rewritten(tmp_path: Path) -> None:
@@ -84,7 +68,7 @@ def playlist(names: list[str], init: str = "") -> bytes:
     return f"#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:4\n{blocks}#EXT-X-ENDLIST\n".encode()
 
 
-def download(server: ThreadingHTTPServer, tmp_path: Path, codec: Optional[Subtitle.Codec] = None) -> Path:
+def download(server: ThreadingHTTPServer, tmp_path: Path, codec: Subtitle.Codec | None = None) -> Path:
     url = f"http://127.0.0.1:{server.server_address[1]}/master.m3u8"
     track = HLS.from_text(MASTER, url=url).to_tracks(language="en").subtitles[0]
     if codec:

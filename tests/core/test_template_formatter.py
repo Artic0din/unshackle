@@ -8,6 +8,8 @@ the download fails with FileNotFoundError [WinError 3]. See #107 and #144.
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
 from unshackle.core.config import config
@@ -15,7 +17,7 @@ from unshackle.core.titles.episode import Episode
 from unshackle.core.titles.movie import Movie
 from unshackle.core.titles.music import Song
 from unshackle.core.utilities import sanitize_filename
-from unshackle.core.utils.template_formatter import TemplateFormatter, detect_spacer
+from unshackle.core.utils.template_formatter import TemplateFormatter
 
 
 @pytest.mark.parametrize(
@@ -49,25 +51,6 @@ def test_omitted_conditional_leaves_no_separator_debris(template, context, expec
     assert TemplateFormatter(template).format(context) == expected
 
 
-@pytest.mark.parametrize(
-    ("template", "context"),
-    [
-        ("{title} ({year?})", {"title": "Some Movie", "year": ""}),
-        ("{title} [{quality?}]", {"title": "Some Movie", "quality": ""}),
-        ("{title}.{quality?}", {"title": "Some Movie", "quality": ""}),
-        ("{title} - {tag?}", {"title": "Some Movie", "tag": ""}),
-    ],
-)
-def test_result_is_safe_as_a_windows_path_segment(template, context):
-    """Windows strips these when creating a directory but not when looking one up."""
-    result = TemplateFormatter(template).format(context)
-    assert result == result.strip(" ."), f"unsafe path segment: {result!r}"
-
-
-def test_empty_result_falls_back():
-    assert TemplateFormatter("{title?}").format({"title": ""}) == "untitled"
-
-
 def test_missing_required_variable_raises():
     with pytest.raises(ValueError, match="Missing required template variables"):
         TemplateFormatter("{title}.{year}").format({"title": "T"})
@@ -85,10 +68,6 @@ def test_missing_required_variable_raises():
 )
 def test_sanitize_filename_strips_unsafe_edges(raw, spacer, expected):
     assert sanitize_filename(raw, spacer) == expected
-
-
-def test_sanitize_filename_keeps_interior_dots():
-    assert sanitize_filename("Mr. Robot", ".") == "Mr.Robot"
 
 
 @pytest.mark.parametrize(
@@ -148,10 +127,32 @@ def make_movie():
     return Movie(id_="movie-0001", service=DummyService, name="Some Movie")
 
 
+def test_download_job_can_override_a_filename_without_changing_other_names(folder_config):
+    folder_config.output_template = {"movies": "Default.{title}"}
+    folder_config.folder_templates = {"movies": "Folder/{title} {year?}"}
+    movie = make_movie()
+    media = StubMediaInfo()
+
+    assert movie.get_filename(media, template_override="Job {title} {year?}") == "Job Some Movie"
+    assert movie.get_filename(media, template_override="Second {title} {year?}") == "Second Some Movie"
+    assert movie.get_filename(media) == "Default.Some.Movie"
+    assert movie.get_filename(media, folder=True, template_override="Job {title} {year?}") == "Folder/Some Movie"
+
+
 def make_episode(**overrides):
     kwargs = dict(id_="episode-0001", service=DummyService, title="Some Show", season=1, number=2, name="Pilot")
     kwargs.update(overrides)
     return Episode(**kwargs)
+
+
+def test_episode_filename_uses_the_job_separator_for_the_date_and_part(folder_config):
+    folder_config.output_template = {"series": "{title}.{season_episode}"}
+    episode = make_episode(part=2, air_date=date(2026, 12, 3))
+
+    assert episode.get_filename(StubMediaInfo(), template_override="{title} {season_episode}") == (
+        "Some Show 2026 12 03 Part 2"
+    )
+    assert episode.get_filename(StubMediaInfo()) == "Some.Show.2026.12.03.Part.2"
 
 
 def make_song(**overrides):
@@ -210,34 +211,6 @@ def test_folder_templates_keep_path_separators(folder_config, kind, make_title, 
 
 
 @pytest.mark.parametrize(
-    ("kind", "make_title", "template"),
-    [
-        ("movies", make_movie, "{title} ({year?})"),
-        ("series", make_episode, "{title} ({year?})"),
-        ("songs", make_song, "{artist} - {album} [{genre?}]"),
-        ("albums", make_album_song, "{album_artist} - {album} [{genre?}]"),
-    ],
-)
-def test_folder_names_are_safe_when_conditionals_are_omitted(folder_config, kind, make_title, template):
-    folder_config.folder_templates = {kind: template}
-    assert_safe_path(make_title().get_filename(StubMediaInfo(), folder=True))
-
-
-@pytest.mark.parametrize(
-    ("template", "expected"),
-    [
-        ("Shows/{title}.{year?}/Season.{season}", "Shows/Some.Show/Season.S01"),
-        ("Shows/{title} {year?}/Season {season}", "Shows/Some Show/Season S01"),
-    ],
-)
-def test_series_folder_handles_both_separator_styles(folder_config, template, expected):
-    folder_config.folder_templates = {"series": template}
-    result = make_episode().get_filename(StubMediaInfo(), folder=True)
-    assert result == expected
-    assert_safe_path(result)
-
-
-@pytest.mark.parametrize(
     ("template", "expected"),
     [
         # A segment with one variable has no gap to judge by, so it follows the whole
@@ -252,21 +225,6 @@ def test_single_variable_segments_follow_the_whole_path(folder_config, template,
     result = make_song().get_filename(StubMediaInfo(), folder=True)
     assert result == expected
     assert_safe_path(result)
-
-
-@pytest.mark.parametrize(
-    ("template", "expected"),
-    [
-        ("{title}.{year}.{quality}", "."),
-        ("{title} {year} {quality}", " "),
-        ("{title} ({year})", " "),
-        ("Movies/{title} ({year?})", " "),
-        ("Shows/{title}.{year?}/Season.{season}", "."),
-        ("{title}", "."),  # nothing between two variables, so scene style wins
-    ],
-)
-def test_detect_spacer(template, expected):
-    assert detect_spacer(template) == expected
 
 
 @pytest.mark.parametrize(

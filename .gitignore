@@ -30,6 +30,7 @@ unshackle/cache/
 unshackle/cookies/
 unshackle/certs/
 unshackle/WVDs/
+unshackle/plugins/
 unshackle/PRDs/
 unshackle/exports/
 temp/
@@ -260,3 +261,6 @@ tests/remote/e2e/fixtures/fixtures.yaml
 
 # Maintainer-side scripts, kept local
 tools/
+
+# macOS Finder metadata
+.DS_Store

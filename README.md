@@ -44,7 +44,7 @@ In a clone, run every command as `uv run unshackle ...`.
 
 External tools. (recommended versions):
 
-- [Python](https://www.python.org/) - 3.11 - 3.14
+- [Python](https://www.python.org/) - 3.11.5 - 3.14
 - [uv](https://docs.astral.sh/uv/) - ≥ 0.5
 - [FFmpeg](https://ffmpeg.org/) - ≥ 6.0
 - [MKVToolNix](https://mkvtoolnix.download/) - ≥ 80
@@ -73,6 +73,6 @@ license, appears to be the cap. Before concluding any service needs a
 stronger device, check whether the manifest or the endpoint's device
 expectations are what actually limit quality.
 
-## License
+## Licence
 
 [GPL-3.0](LICENSE). Do not use unshackle for content you do not have the rights to. Keep the core free and open. Keep service code private. Be kind.

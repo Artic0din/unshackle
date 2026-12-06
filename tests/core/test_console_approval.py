@@ -4,7 +4,6 @@ import io
 import threading
 from functools import partial
 from types import SimpleNamespace
-from typing import Optional
 
 import pytest
 from rich.console import Console, Group
@@ -19,7 +18,7 @@ class _FakeLive:
         displays: list[_FakeLive],
         renderable: Group,
         *_args: object,
-        transient: Optional[bool] = None,
+        transient: bool | None = None,
         **_kwargs: object,
     ) -> None:
         self.renderable = renderable
@@ -103,3 +102,17 @@ def test_format_approval_fields_as_literal_text() -> None:
         console.format_approval(notice).plain
         == "[bold]\nURL: https://tv.example\nCode: AB\nExpires: 2030-01-01T00:00:00Z"
     )
+
+
+def test_an_owner_other_than_the_thread_clears_its_own_approval(displays: list[_FakeLive]) -> None:
+    owner = object()
+    shown = threading.Thread(target=console.show_approval, args=(ApprovalNotice("Pair"), owner))
+    shown.start()
+    shown.join(timeout=5)
+    assert len(displays[0].renderable.renderables) == 1
+
+    console.show_approval(None)
+    assert not displays[0].stopped
+    console.show_approval(None, owner)
+    assert displays[0].stopped
+    assert not console._approval_renderables

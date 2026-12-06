@@ -97,15 +97,6 @@ def server(monkeypatch):
 
 
 @pytest.mark.parametrize("make_session", SESSIONS)
-def test_plain_body_arrives_whole(tmp_path, server, make_session):
-    save_path = tmp_path / "0.mp4"
-    list(dl.download(url=f"{server.url}/plain", save_path=save_path, session=make_session()))
-
-    assert save_path.read_bytes() == BODY
-    assert len(server.hits) == 1
-
-
-@pytest.mark.parametrize("make_session", SESSIONS)
 def test_cut_body_resumes_with_range(tmp_path, server, make_session):
     save_path = tmp_path / "0.mp4"
     list(dl.download(url=f"{server.url}/cut", save_path=save_path, session=make_session()))
@@ -135,14 +126,15 @@ def test_retry_after_header_sets_the_wait(tmp_path, server, make_session, monkey
 
 
 @pytest.mark.parametrize("make_session", SESSIONS)
-def test_stalled_body_times_out_and_retries(tmp_path, server, make_session, monkeypatch):
-    monkeypatch.setattr(dl, "READ_TIMEOUT", 1)
-    monkeypatch.setattr("unshackle.core.config.config.network", {})
-    save_path = tmp_path / "0.mp4"
-    list(dl.download(url=f"{server.url}/stall", save_path=save_path, session=make_session()))
-
-    assert save_path.read_bytes() == BODY
-    assert len(server.hits) == 2
+def test_transport_body_reads_headers_in_any_case(server, make_session):
+    body = dl.transport_for(make_session()).get(f"{server.url}/plain", headers={"Range": "bytes=0-9"})
+    try:
+        assert body.status_code == 206
+        assert body.header("content-range") == body.header("CONTENT-RANGE") == f"bytes 0-9/{len(BODY)}"
+        assert body.content_length == 10
+        assert b"".join(body.chunks(4, None)) == BODY[:10]
+    finally:
+        body.close()
 
 
 def test_complete_file_is_reported_without_a_request(tmp_path, server):

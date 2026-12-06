@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any
 
 import click
 import pytest
 
-from unshackle.core.api import handlers
+from tests.admission import refusal
+from tests.remote.sessions import launch_session
+from tests.remote.unit.test_remote_service_helpers import _sent_create_data
+from unshackle.core.api import handlers, job_admission
 from unshackle.core.api.errors import APIError, APIErrorCode
+from unshackle.core.api.key_policy import KeyPolicy
+from unshackle.core.dl_options import cast_dl_params
+from unshackle.core.remote_protocol import Licensor
 from unshackle.core.service import Service
 
 pytestmark = pytest.mark.unit
@@ -53,8 +59,8 @@ def built(monkeypatch, tmp_path: Path) -> list[LocaleService]:
     monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace(cli=cli))
     monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
     monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr("unshackle.commands.dl.dl.get_cookie_jar", staticmethod(lambda service, profile: None))
-    monkeypatch.setattr("unshackle.commands.dl.dl.get_credentials", staticmethod(lambda service, profile: None))
+    monkeypatch.setattr(handlers.login, "get_cookie_jar", lambda service, profile: None)
+    monkeypatch.setattr(handlers.login, "get_credentials", lambda service, profile: None)
     return instances
 
 
@@ -63,7 +69,7 @@ def search(data: dict, service: str) -> None:
 
 
 def list_titles(data: dict, service: str) -> None:
-    handlers.setup_list_service({"no_proxy": True, **data}, service, None, "title")
+    handlers.launch_served(handlers.LIST, {"no_proxy": True, **data}, service, "title", None)
 
 
 @pytest.mark.parametrize("call", [search, list_titles])
@@ -102,13 +108,13 @@ def test_handlers_refuse_an_invalid_value(built, handler, key, value):
 
 @pytest.mark.parametrize(("data", "message"), [({"language": "english"}, "language"), ({"country": "A1"}, "country")])
 def test_download_refuses_an_invalid_value(data, message):
-    assert message in (handlers.validate_download_parameters(data) or "")
+    assert message in (refusal(data) or "")
 
 
 def test_download_casts_language_and_country():
     from unshackle.commands.dl import dl
 
-    params = handlers.cast_dl_params(dl.cli, {"language": "en-gb", "country": "gb"})
+    params = cast_dl_params(dl.cli, {"language": "en-gb", "country": "gb"})
     assert (params["language"], params["country"]) == ("en-GB", "GB")
 
 
@@ -117,16 +123,18 @@ class _CapturedCtx(Exception):
 
 
 def perform(monkeypatch, tmp_path: Path, service: str, params: dict) -> click.Context:
+    """The dl context of a job as dl launches its service, with the ``ctx.obj`` it gives the service."""
     import unshackle.commands.dl as dl_module
     from unshackle.core.api import download_manager
 
-    class FakeDl:
-        cli = dl_module.dl.cli
+    def launch(ctx: click.Context, keys: object, obj: object = None) -> None:
+        ctx.obj = obj
+        raise _CapturedCtx(ctx)
 
-        def __init__(self, ctx: click.Context, **kwargs: object) -> None:
-            raise _CapturedCtx(ctx)
-
-    monkeypatch.setattr(dl_module, "dl", FakeDl)
+    monkeypatch.setattr(dl_module, "launch", launch)
+    # dl's constructor needs a filename template and reads the cdm map; neither may come from the machine's config
+    monkeypatch.setattr(handlers.config, "output_template", {"movies": "{title}.{year}"})
+    monkeypatch.setattr(handlers.config, "cdm", {})
     monkeypatch.setattr(handlers.config, "services", SERVICES)
     monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda s: tmp_path))
     monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
@@ -146,8 +154,6 @@ def test_download_job_gets_its_service_defaults_and_request_values(monkeypatch, 
 
 
 def test_a_lent_device_refills_the_config_the_service_holds(built, monkeypatch):
-    from unshackle.core.api.input_bridge import InputBridge
-
     services = {"ALPHA": {"default_language": "de", "default_country": "DE", "esn": "SERVER"}}
     monkeypatch.setattr(handlers.config, "services", services)
     server_device = object()
@@ -156,9 +162,7 @@ def test_a_lent_device_refills_the_config_the_service_holds(built, monkeypatch):
     monkeypatch.setattr(handlers.Services, "load", lambda service: module)
 
     data = {"cdm_type": "widevine", "cdm_relay": True, "service_config": {"esn": "CLIENT"}, "language": "en-GB"}
-    service, _, _ = handlers.create_service_instance(
-        "ALPHA", "t", data, None, [], None, client_device=True, input_bridge=InputBridge(), local_server_auth=False
-    )
+    service = launch_session("ALPHA", "t", data, licensor=Licensor.CLIENT_DEVICE).service
     assert service.config is service.ctx.obj.config
     assert (service.config["esn"], service.config["default_language"]) == ("CLIENT", "en-GB")
 
@@ -192,8 +196,8 @@ def test_a_service_option_named_language_still_takes_the_flat_value(monkeypatch,
     monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace(cli=cli))
     monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args, **kwargs: (None, []))
     monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr("unshackle.commands.dl.dl.get_cookie_jar", staticmethod(lambda service, profile: None))
-    monkeypatch.setattr("unshackle.commands.dl.dl.get_credentials", staticmethod(lambda service, profile: None))
+    monkeypatch.setattr(handlers.login, "get_cookie_jar", lambda service, profile: None)
+    monkeypatch.setattr(handlers.login, "get_credentials", lambda service, profile: None)
 
     list_titles({"language": "fr", "country": "FR"}, "ALPHA")
     list_titles({"language": "fr", "service_params": {"country": "BE"}}, "ALPHA")
@@ -246,13 +250,12 @@ def remote_service(parent_params: dict) -> Any:
     [({"language": "de", "country": "DE"}, {"language": "de", "country": "DE"}), ({}, {})],
 )
 def test_remote_requests_forward_the_locale(request_name, params, expected):
-    svc = remote_service(params)
-    with pytest.raises(_Sent) as exc:
-        if request_name == "search":
-            next(svc.search())
-        else:
-            svc.authenticate()
-    sent = exc.value.args[0]
+    if request_name == "search":
+        with pytest.raises(_Sent) as exc:
+            next(remote_service(params).search())
+        sent = exc.value.args[0]
+    else:
+        sent = _sent_create_data(params, {})
     assert {k: sent[k] for k in ("language", "country") if k in sent} == expected
 
 
@@ -275,29 +278,20 @@ def test_session_create_refuses_an_invalid_locale():
 
 
 def test_session_service_gets_the_request_locale(built):
-    service, _, _ = handlers.create_service_instance(
-        "ALPHA", "t", {"language": "fr", "country": "FR"}, None, [], None, local_server_auth=False
-    )
+    service = launch_session("ALPHA", "t", {"language": "fr", "country": "FR"}).service
     assert (service.default_language, service.default_country) == ("fr", "FR")
 
 
-def enqueued(monkeypatch, data: dict, serve: Optional[dict] = None) -> dict:
-    captured: dict = {}
-
+def enqueued(monkeypatch, data: dict, serve: dict | None = None) -> dict:
     async def relay_target(data: dict, request: Any) -> tuple:
         return None, None, data
-
-    async def enqueue_job(service: str, title_id: str, params: dict, *args: Any, **kwargs: Any) -> None:
-        captured.update(params)
 
     monkeypatch.setattr(handlers.config, "services", SERVICES)
     monkeypatch.setattr(handlers.config, "serve", serve or {})
     monkeypatch.setattr(handlers, "relay_target", relay_target)
     monkeypatch.setattr(handlers, "validate_service", lambda tag, request=None: tag)
     monkeypatch.setattr(handlers.Services, "load", lambda service: SimpleNamespace())
-    monkeypatch.setattr(handlers, "enqueue_job", enqueue_job)
-    asyncio.run(handlers.download_handler({"service": "ALPHA", "title_id": "t1", **data}))
-    return captured
+    return asyncio.run(job_admission.admit_job({"service": "ALPHA", "title_id": "t1", **data})).params
 
 
 @pytest.mark.parametrize("key", ["lang", "a_lang", "s_lang"])
@@ -326,7 +320,7 @@ def test_a_keys_service_config_locale_is_checked(monkeypatch, tmp_path, block, m
     monkeypatch.setattr(handlers.config, "services", SERVICES)
     monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda service: tmp_path))
     with pytest.raises(APIError) as exc_info:
-        handlers.key_service_yaml("ALPHA", {"service_config": {"ALPHA": block}})
+        KeyPolicy({"service_config": {"ALPHA": block}}).service_yaml("ALPHA")
     assert message in exc_info.value.message
 
 
@@ -334,6 +328,6 @@ def test_a_keys_service_config_locale_is_normalized(monkeypatch, tmp_path):
     monkeypatch.setattr(handlers.config, "services", SERVICES)
     monkeypatch.setattr(handlers.Services, "get_path", staticmethod(lambda service: tmp_path))
     user = {"service_config": {"ALPHA": {"default_language": "fr-fr", "default_country": "fr"}}}
-    merged = handlers.key_service_yaml("ALPHA", user)
+    merged = KeyPolicy(user).service_yaml("ALPHA")
     assert (merged["default_language"], merged["default_country"]) == ("fr-FR", "FR")
     assert user["service_config"]["ALPHA"] == {"default_language": "fr-fr", "default_country": "fr"}

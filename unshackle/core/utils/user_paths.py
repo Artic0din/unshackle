@@ -10,7 +10,7 @@ _dirs = PlatformDirs("unshackle", appauthor=False)
 def _user_dir(env_var: str, default: str) -> Path:
     # Match appdirs: ignore XDG on macOS and use unmodified values on Unix.
     if sys.platform == "darwin":
-        return Path.home() / "Library/Application Support/unshackle"
+        return Path(os.path.expanduser("~/Library/Application Support/unshackle"))
     if sys.platform != "win32" and (path := os.environ.get(env_var)) is not None:
         return Path(path) / "unshackle"
     return Path(default)

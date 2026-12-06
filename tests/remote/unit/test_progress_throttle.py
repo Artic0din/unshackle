@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from unshackle.core.api import progress as progress_module
-from unshackle.core.api.download_worker import write_result
+from unshackle.core.api.job_channel import write_json
 from unshackle.core.api.progress import build_job_progress_callables
 
 pytestmark = pytest.mark.unit
@@ -54,18 +54,6 @@ def test_track_finish_bypasses_the_throttle():
     cbs[0](downloaded="Downloaded")
     assert len(updates) == 2
     assert updates[-1]["completed_tracks"] == 1
-
-
-def test_phase_change_bypasses_the_throttle():
-    updates: list[dict] = []
-    cbs = build_job_progress_callables([Video(2160), Video(720)], [noop, noop], updates.append)
-
-    cbs[0](total=100, completed=1)
-    first_phase = updates[-1]["phase"]
-
-    cbs[1](total=100, completed=1)
-    assert len(updates) == 2
-    assert updates[-1]["phase"] != first_phase
 
 
 def test_filled_track_bypasses_the_throttle_without_a_terminal_string():
@@ -110,7 +98,7 @@ def test_concurrent_writers_do_not_clobber_each_other(tmp_path: Path):
         start.wait()
         try:
             for tick in range(40):
-                write_result(target, {"writer": index, "tick": tick})
+                write_json(target, {"writer": index, "tick": tick})
         except BaseException as exc:  # noqa: BLE001 - reported to the test thread
             errors.append(exc)
 

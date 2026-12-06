@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import re
 import socket
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Mapping, Optional, Union
+from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
-ALLOWED_APPROVAL_KEYS = frozenset({"message", "url", "code", "expires_at"})
+ALLOWED_APPROVAL_KEYS = frozenset({"message", "url", "code", "expires_at", "qr"})
 MAX_APPROVAL_MESSAGE_LENGTH = 2048
 MAX_APPROVAL_URL_LENGTH = 2048
 MAX_APPROVAL_CODE_LENGTH = 128
+MAX_APPROVAL_QR_LENGTH = 2048
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _PRIVATE_DOMAINS = {
     "localhost",
@@ -34,14 +36,14 @@ _SECRET_PARAM = re.compile(
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 
 
-def format_approval_expiry(value: Optional[Union[str, datetime]]) -> Optional[str]:
+def format_approval_expiry(value: str | datetime | None) -> str | None:
     if value is None:
         return None
     try:
         if isinstance(value, str) and _TIMESTAMP.fullmatch(value):
             value = datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
         if isinstance(value, datetime) and value.utcoffset() is not None:
-            return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
     except (OverflowError, ValueError):
         pass
     raise ValueError("Invalid approval expires_at")
@@ -96,12 +98,17 @@ def _approval_url(url: str) -> str:
 
 @dataclass(frozen=True)
 class ApprovalNotice:
-    """A device-approval message that must not enter durable logs."""
+    """A device-approval message that must not enter durable logs.
+
+    ``qr`` is the text of a QR code for the user to scan, which often holds the code too, so it travels here and
+    never in a log record.
+    """
 
     message: str
-    url: Optional[str] = None
-    code: Optional[str] = None
-    expires_at: Optional[str] = None
+    url: str | None = None
+    code: str | None = None
+    expires_at: str | None = None
+    qr: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -125,6 +132,12 @@ class ApprovalNotice:
             if not isinstance(self.expires_at, str):
                 raise ValueError("Invalid approval expires_at")
             object.__setattr__(self, "expires_at", format_approval_expiry(self.expires_at))
+        if self.qr is not None and (
+            not isinstance(self.qr, str)
+            or not 1 <= len(self.qr) <= MAX_APPROVAL_QR_LENGTH
+            or any(_control(c) for c in self.qr)
+        ):
+            raise ValueError("Invalid approval qr")
 
     def __repr__(self) -> str:
         return "ApprovalNotice(<redacted>)"

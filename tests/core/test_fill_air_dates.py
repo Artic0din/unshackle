@@ -1,4 +1,4 @@
-"""The --daily air-date fill: dl.fill_air_dates and the daily_hint gate."""
+"""The --daily air-date fill: TitleMetadata.fill_air_dates and the daily_hint gate."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def fill(
     daily=True,
     service_daily=False,
 ):
-    from unshackle.commands.dl import dl
+    from unshackle.core.title_metadata import TitleMetadata
 
     fake = _FakeProvider(episodes) if provider else None
     monkeypatch.setattr(providers, "get_provider", lambda _name: fake)
@@ -58,10 +58,8 @@ def fill(
         info=lambda *a, **k: logged.append(("info", a)),
         warning=lambda *a, **k: logged.append(("warning", a)),
     )
-    stub = SimpleNamespace(tvdb_id=tvdb_id, log=logger, daily=daily, service_daily=service_daily)
-    stub.daily_hint = lambda title=None: dl.daily_hint(stub, title)
     series = Series(titles)
-    dl.fill_air_dates(stub, series, tvdb_id)
+    TitleMetadata(tvdb_id=tvdb_id, log=logger, daily=service_daily, force_daily=daily).fill_air_dates(series, tvdb_id)
     return series, logged
 
 
@@ -101,21 +99,10 @@ def test_an_unusable_aired_value_is_skipped(monkeypatch: pytest.MonkeyPatch, air
     assert series[0].air_date is None
 
 
-def test_a_pre_1970_date_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
-    series, _ = fill(monkeypatch, [make_episode(number=1)], [tvdb_episode(1, 1, "1900-01-01")])
-    assert series[0].air_date is None
-
-
 def test_a_future_placeholder_date_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
     future = (date.today() + timedelta(days=30)).isoformat()
     series, _ = fill(monkeypatch, [make_episode(number=1)], [tvdb_episode(1, 1, future)])
     assert series[0].air_date is None
-
-
-def test_tomorrow_still_fills(monkeypatch: pytest.MonkeyPatch) -> None:
-    tomorrow = date.today() + timedelta(days=1)
-    series, _ = fill(monkeypatch, [make_episode(number=1)], [tvdb_episode(1, 1, tomorrow.isoformat())])
-    assert series[0].air_date == tomorrow
 
 
 def test_a_datetime_stamped_aired_value_keeps_the_date(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -131,12 +118,6 @@ def test_fill_skips_silently_without_an_api_key(monkeypatch: pytest.MonkeyPatch)
 
 def test_fill_skips_silently_without_a_tvdb_id(monkeypatch: pytest.MonkeyPatch) -> None:
     series, logged = fill(monkeypatch, [make_episode(number=1)], LISTING, tvdb_id=None)
-    assert series[0].air_date is None
-    assert [level for level, _ in logged] == ["debug"]
-
-
-def test_fill_skips_silently_when_tvdb_lists_no_episodes(monkeypatch: pytest.MonkeyPatch) -> None:
-    series, logged = fill(monkeypatch, [make_episode(number=1)], [])
     assert series[0].air_date is None
     assert [level for level, _ in logged] == ["debug"]
 

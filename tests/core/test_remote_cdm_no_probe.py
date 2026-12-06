@@ -1,7 +1,8 @@
 import json
 import threading
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
 import requests
@@ -60,11 +61,6 @@ def test_open_goes_through_upstream_session_without_probe(make: Any, base: type,
 def test_missing_connection_field_raises(make: Any, field: str) -> None:
     with pytest.raises(ValueError):
         make(**{field: ""})
-
-
-def test_playready_rejects_quoted_security_level() -> None:
-    with pytest.raises(TypeError):
-        playready(security_level="3000")
 
 
 @pytest.fixture

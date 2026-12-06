@@ -2,44 +2,36 @@
 
 from __future__ import annotations
 
-from enum import Enum
+import base64
+import zlib
 
 import pytest
 
-from unshackle.core.api.handlers import serialize_audio_track, serialize_subtitle_track, serialize_video_track
+from tests.remote.sessions import hold_session, session_entry
 from unshackle.core.manifests.snapshot import match_track
-from unshackle.core.remote_service import (
-    RemoteService,
+from unshackle.core.remote_service import RemoteService
+from unshackle.core.run_plan import session_request
+from unshackle.core.titles.episode import Episode
+from unshackle.core.tracks import Audio, Subtitle, Video
+from unshackle.core.wire import (
     build_title,
     build_tracks,
     deserialize_audio,
     deserialize_subtitle,
     deserialize_video,
-    enum_get,
     reconstruct_drm,
+    serialize_audio_track,
+    serialize_subtitle_track,
+    serialize_video_track,
+    track_from_dict,
+    track_to_dict,
 )
-from unshackle.core.titles.episode import Episode
-from unshackle.core.titles.movie import Movie
-from unshackle.core.tracks import Audio, Subtitle, Video
 
 pytestmark = pytest.mark.unit
 
 
-class _Color(Enum):
-    RED = 1
-    BLUE = 2
-
-
-def test_enum_get_known() -> None:
-    assert enum_get(_Color, "RED") is _Color.RED
-
-
-def test_enum_get_unknown_returns_default() -> None:
-    assert enum_get(_Color, "PURPLE", default=_Color.BLUE) is _Color.BLUE
-
-
-def test_enum_get_none_returns_default() -> None:
-    assert enum_get(_Color, None, default=_Color.RED) is _Color.RED
+def blob(text: str) -> str:
+    return base64.b64encode(zlib.compress(text.encode())).decode("ascii")
 
 
 def test_deserialize_video_minimal() -> None:
@@ -64,21 +56,15 @@ def test_a_stereo_track_stays_3d_over_remote() -> None:
 
 
 def test_a_track_note_shows_over_remote_and_export_and_is_not_an_edition() -> None:
-    from unshackle.core.tracks.track import Track
-
     v = Video(url="https://x/v.mp4", language="ja", codec=Video.Codec.AVC, note="h264mpl40-dash")
     a = Audio(url="https://x/a.mp4", language="ja", codec=Audio.Codec.AAC, note="heaac-2-dash")
     s = Subtitle(url="https://x/s.vtt", language="en", codec=Subtitle.Codec.WebVTT, note="webvtt-lssdh")
     copies = [deserialize_video(serialize_video_track(v)), deserialize_audio(serialize_audio_track(a))]
     copies += [deserialize_subtitle(serialize_subtitle_track(s))]
-    copies += [Track.from_dict(t.to_dict()) for t in (v, a, s)]
+    copies += [track_from_dict(track_to_dict(t)) for t in (v, a, s)]
     for copy in copies:
         assert copy.note and str(copy).endswith(f"| {copy.note}")
         assert copy.edition == []
-
-
-def test_a_note_that_is_not_text_is_dropped_not_fatal() -> None:
-    assert deserialize_video({"id": "v1", "codec": "AVC", "width": 1, "height": 1, "note": {"x": 1}}).note is None
 
 
 def test_deserialize_video_unknown_codec_falls_back_to_none() -> None:
@@ -95,55 +81,12 @@ def test_deserialize_audio_atmos_flag_without_a_count() -> None:
     assert a.bitrate == 256_000
 
 
-def test_deserialize_audio_atmos_keeps_a_real_joc_count() -> None:
-    a = deserialize_audio({"id": "a3", "codec": "EC3", "atmos": True, "joc": 16, "channels": 6})
-    assert a.atmos is True
-    assert a.joc == 16
-
-
-def test_deserialize_audio_no_atmos() -> None:
-    a = deserialize_audio({"id": "a2", "codec": "AAC", "channels": 2})
-    assert a.atmos is False
-    assert not a.joc
-
-
-def test_deserialize_subtitle_forced_flag() -> None:
-    s = deserialize_subtitle({"id": "s1", "codec": "WebVTT", "language": "en", "forced": True})
-    assert isinstance(s, Subtitle)
-    assert s.forced is True
-    assert s.sdh is False
-
-
-def test_deserialize_subtitle_sdh_flag() -> None:
-    s = deserialize_subtitle({"id": "s2", "codec": "WebVTT", "language": "en", "sdh": True})
-    assert s.sdh is True
-    assert s.forced is False
-
-
-def test_reconstruct_drm_empty() -> None:
-    assert reconstruct_drm(None) == []
-    assert reconstruct_drm([]) == []
-
-
 def test_reconstruct_drm_skips_entries_without_pssh() -> None:
     assert reconstruct_drm([{"type": "widevine"}]) == []
 
 
 def test_reconstruct_drm_invalid_pssh_silently_dropped() -> None:
     assert reconstruct_drm([{"type": "widevine", "pssh": "not-real-pssh"}]) == []
-
-
-def test_build_tracks_aggregates() -> None:
-    data = {
-        "video": [{"id": "v", "codec": "AVC", "width": 1280, "height": 720, "bitrate": 2500}],
-        "audio": [{"id": "a", "codec": "AAC", "channels": 2, "bitrate": 128}],
-        "subtitles": [{"id": "s", "codec": "WebVTT", "language": "en"}],
-        "attachments": [],
-    }
-    t = build_tracks(data)
-    assert len(t.videos) == 1
-    assert len(t.audio) == 1
-    assert len(t.subtitles) == 1
 
 
 def test_build_tracks_restores_drm_preference() -> None:
@@ -168,12 +111,6 @@ def test_match_track_by_id() -> None:
     b = deserialize_video({"id": "v2", "codec": "AVC", "width": 1280, "height": 720})
     remote = deserialize_video({"id": "v2", "codec": "AVC", "width": 1280, "height": 720})
     assert match_track(remote, [a, b]) is b
-
-
-def test_match_track_by_attributes_when_id_missing() -> None:
-    local = deserialize_video({"id": "X", "codec": "AVC", "width": 1920, "height": 1080, "language": "en"})
-    remote = deserialize_video({"id": "Y", "codec": "AVC", "width": 1920, "height": 1080, "language": "en"})
-    assert match_track(remote, [local]) is local
 
 
 def test_match_track_by_attributes_keeps_range_and_bitrate_apart() -> None:
@@ -213,19 +150,6 @@ def test_match_track_by_attributes_matches_probed_hdr10p_to_local_hdr10() -> Non
     assert match_track(remote, [sdr, hdr10]) is hdr10
 
 
-def test_match_track_no_candidates_returns_none() -> None:
-    remote = deserialize_video({"id": "X", "codec": "AVC", "width": 1, "height": 1})
-    assert match_track(remote, []) is None
-
-
-def test_build_title_movie() -> None:
-    info = {"type": "movie", "id": "movie-0001", "name": "Foo", "year": 2024, "language": "en"}
-    title = build_title(info, "EXAMPLE", "fallback")
-    assert isinstance(title, Movie)
-    assert title.id == "movie-0001"
-    assert title.name == "Foo"
-
-
 def test_build_title_episode() -> None:
     info = {
         "type": "episode",
@@ -242,11 +166,6 @@ def test_build_title_episode() -> None:
     assert title.season == 1
     assert title.number == 2
     assert title.name == "Pilot"
-
-
-def test_build_title_falls_back_to_id_when_missing() -> None:
-    title = build_title({"type": "movie", "name": "x"}, "EXAMPLE", "fallback-id")
-    assert title.id == "fallback-id"
 
 
 def test_credential_cache_digests_cover_common_key_schemes() -> None:
@@ -406,9 +325,7 @@ def test_load_cache_files_forwards_nested_keys(tmp_path, monkeypatch) -> None:
 
 
 def test_save_returned_cache_writes_nested_keys_and_rejects_escapes(tmp_path, monkeypatch) -> None:
-    import base64
     import logging
-    import zlib
     from types import SimpleNamespace
 
     from unshackle.core.config import config
@@ -417,9 +334,6 @@ def test_save_returned_cache_writes_nested_keys_and_rejects_escapes(tmp_path, mo
     tag = "TESTSVC"
     monkeypatch.setattr(config.directories, "cache", tmp_path)
     stub = SimpleNamespace(service_tag=tag, log=logging.getLogger("test"))
-
-    def blob(text: str) -> str:
-        return base64.b64encode(zlib.compress(text.encode())).decode("ascii")
 
     RemoteService.save_returned_cache(
         stub,
@@ -469,6 +383,20 @@ def test_save_returned_cache_drops_other_profiles_files(tmp_path, monkeypatch) -
     assert sorted(p.name for p in (tmp_path / tag).iterdir()) == ["tokens.json", "tokens_work.json"]
 
 
+def test_save_returned_cache_stops_at_the_total_byte_limit(tmp_path, monkeypatch) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from unshackle.core.config import config
+
+    monkeypatch.setattr("unshackle.core.api.sanitize.MAX_SESSION_CACHE_BYTES", 10)
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    monkeypatch.setattr(config, "credentials", {})
+    stub = SimpleNamespace(service_tag="TESTSVC", log=logging.getLogger("test"))
+    RemoteService.save_returned_cache(stub, {"first": blob('"1234"'), "second": blob('"5678"')})
+    assert sorted(p.name for p in tmp_path.rglob("*.json")) == ["first.json"]
+
+
 def test_save_returned_cache_ignores_oversized_payload(tmp_path, monkeypatch) -> None:
     import logging
     from types import SimpleNamespace
@@ -490,7 +418,6 @@ async def test_session_delete_returns_nested_cache_keys(tmp_path, monkeypatch) -
     import base64
     import json
     import zlib
-    from types import SimpleNamespace
 
     from unshackle.core.api import handlers, session_store
 
@@ -502,22 +429,19 @@ async def test_session_delete_returns_nested_cache_keys(tmp_path, monkeypatch) -
         path.write_text(rel)
     monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
 
-    session = SimpleNamespace(cache_tag=cache_tag, client_auth=True, input_bridge=None)
+    session = session_entry(service_tag="TESTSVC", cache_tag=cache_tag, client_auth=True)
 
-    async def fake_validated(session_id, request):
+    async def fake_validated(session_id, request, needs_channel):
         return session
 
-    class FakeStore:
-        async def delete(self, session_id):
-            return True
-
     monkeypatch.setattr(handlers, "get_validated_session", fake_validated)
-    monkeypatch.setattr(session_store, "get_session_store", lambda: FakeStore())
+    monkeypatch.setattr(session_store, "get_session_store", session_store.SessionStore)
 
     response = await handlers.session_delete_handler("sid", None)
     body = json.loads(response.body)
     assert set(body["cache"]) == {"tokens", "session_web/abc", "MSL/web/keys", "MSL/keys.v2"}
     assert zlib.decompress(base64.b64decode(body["cache"]["session_web/abc"])) == b"session_web/abc"
+    assert session.channel.ended
 
 
 def test_resolve_manifest_data_matches_across_per_range_manifests() -> None:
@@ -559,43 +483,38 @@ def test_resolve_manifest_data_matches_across_per_range_manifests() -> None:
     assert remote_hdr.data["ism"]["quality_level"].get("CodecPrivateData") == VIDEO_HEVC_PQ_CPD
 
 
-def test_session_create_writes_nested_cache_and_skips_colliding_keys(tmp_path, monkeypatch) -> None:
-    """The server writes a nested key under the session cache dir with the ``.json``
-    suffix appended, not substituted, and a key that collides with an existing file
-    (``x`` then ``x.json/y``) is skipped instead of failing the whole create."""
-    import asyncio
-    import base64
-    import logging
-    import zlib
-    from types import SimpleNamespace
-
+def test_write_client_cache_writes_nested_keys_and_skips_colliding_keys(tmp_path, monkeypatch) -> None:
+    """A nested key gets the ``.json`` suffix appended, not substituted, and a key that collides with
+    an existing file (``x`` then ``x.json/y``) is skipped instead of failing the whole write."""
     from unshackle.core.api import handlers
 
-    class Stop(Exception):
-        pass
-
-    def blob(text: str) -> str:
-        return base64.b64encode(zlib.compress(text.encode())).decode("ascii")
-
     monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
-    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
-    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
-    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: type("Svc", (), {}))
-    monkeypatch.setattr(
-        handlers,
-        "create_service_instance",
-        lambda *args, **kwargs: (SimpleNamespace(log=logging.getLogger("Svc")), None, None),
+    handlers.write_client_cache(
+        {"x": blob('"flat"'), "x.json/y": blob('"collides"'), "MSL/keys.v2": blob('"dotted"')}, "t"
     )
-    monkeypatch.setattr("unshackle.core.api.session_store.refuse_while_draining", lambda: None)
-    monkeypatch.setattr("unshackle.core.api.session_store.get_session_store", lambda: (_ for _ in ()).throw(Stop()))
-
-    cache = {"x": blob('"flat"'), "x.json/y": blob('"collides"'), "MSL/keys.v2": blob('"dotted"')}
-    response = asyncio.run(handlers.session_create_handler({"service": "TESTSVC", "title_id": "t", "cache": cache}))
-    assert response.status == 422  # the Stop stand-in fired after the cache write
 
     written = {p.name: p.read_text() for p in tmp_path.rglob("*.json") if p.is_file()}
     assert written == {"x.json": '"flat"', "keys.v2.json": '"dotted"'}
+
+
+@pytest.mark.parametrize("last", ["over_total", "not_compressed"])
+def test_write_client_cache_refuses_a_bad_map_before_it_writes_a_file(tmp_path, monkeypatch, last) -> None:
+    import base64
+
+    from unshackle.core.api import handlers
+    from unshackle.core.api.errors import APIError, APIErrorCode
+    from unshackle.core.api.sanitize import MAX_SESSION_CACHE_BYTES
+
+    monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
+    half = '"' + "a" * (MAX_SESSION_CACHE_BYTES // 2) + '"'
+    cache = {"first": blob('"ok"'), "big1": blob(half)}
+    cache["last"] = blob(half) if last == "over_total" else base64.b64encode(b"plain").decode()
+
+    with pytest.raises(APIError) as e:
+        handlers.write_client_cache(cache, "t")
+    assert e.value.error_code == APIErrorCode.INVALID_INPUT
+    assert ("inflate to more than" in e.value.message) is (last == "over_total")
+    assert not any(tmp_path.iterdir())
 
 
 class _SentCreate(Exception):
@@ -617,11 +536,14 @@ def _remote_service(parent_params: dict, service_params: dict) -> RemoteService:
     svc.service_tag = "EXAMPLE"
     svc.title_id = "t1"
     svc._server_accounts = {"global": True}
-    svc._server_cdm = True
+    svc._server_cdm_request = True
     svc._service_params = service_params
-    svc._session = requests.Session()
+    svc._client_config = {}
+    svc._client_preferences = {}
+    svc.session = requests.Session()
     svc.log = logging.getLogger("test")
     svc.client = SimpleNamespace(post=post, server_url="https://server.example")
+    hold_session(svc, None)
     return svc
 
 
@@ -629,6 +551,14 @@ def _sent_create_data(parent_params: dict, service_params: dict) -> dict:
     with pytest.raises(_SentCreate) as exc:
         _remote_service(parent_params, service_params).authenticate()
     return exc.value.args[0]
+
+
+def test_open_session_posts_what_session_request_builds() -> None:
+    parent = {"profile": "work", "lang": ["en"], "range_": [Video.Range.DV], "quality": [1080]}
+    data = _sent_create_data(parent, {"lang": 3})
+    sent = {k: v for k, v in data.items() if k not in ("service", "title_id", "client", "session_id", "plugins")}
+    assert sent == session_request({"no_proxy": True, **parent}, {"lang": 3})
+    assert sent["dl_params"]["lang"] == ["en"]
 
 
 @pytest.mark.parametrize("no_proxy, expected", [(False, {"all": "http://proxy.example:8080"}), (True, {})])
@@ -643,43 +573,9 @@ def test_the_client_session_downloads_through_the_proxy_it_sends(
     svc = _remote_service({"no_proxy": no_proxy, "proxy": "http://proxy.example:8080"}, {})
     with pytest.raises(_SentCreate) as exc:
         svc.authenticate()
-    assert dict(svc._session.proxies) == expected
-    assert svc._session.trust_env is no_proxy  # a proxied session ignores HTTP(S)_PROXY
+    assert dict(svc.session.proxies) == expected
+    assert svc.session.trust_env is no_proxy  # a proxied session ignores HTTP(S)_PROXY
     assert exc.value.args[0].get("proxy") == (None if no_proxy else "http://proxy.example:8080")
-
-
-def test_dl_selection_travels_nested_and_a_service_option_cannot_override_it() -> None:
-    parent_params = {
-        "lang": ["orig", "es-419"],
-        "v_lang": [],
-        "a_lang": [],
-        "s_lang": ["ko"],
-        "acodec": [Audio.Codec.EC3],
-        "forced_subs": True,
-        "exact_lang": True,
-    }
-    data = _sent_create_data(parent_params, {"lang": 3, "a_lang": "x"})
-    assert data["dl_params"] == {
-        "lang": ["orig", "es-419"],
-        "v_lang": [],
-        "a_lang": [],
-        "s_lang": ["ko"],
-        "acodec": ["EC3"],
-        "forced_subs": True,
-        "exact_lang": True,
-    }
-    assert "lang" not in data and "a_lang" not in data
-    assert data["service_params"] == {"lang": 3, "a_lang": "x"}
-
-
-def test_a_service_profile_option_travels_nested_and_keeps_the_credential_profile() -> None:
-    data = _sent_create_data({"profile": "work"}, {"profile": "QC"})
-    assert data["profile"] == "work"
-    assert data["service_params"] == {"profile": "QC"}
-
-
-def test_no_dl_params_when_the_ctx_has_no_selection() -> None:
-    assert "dl_params" not in _sent_create_data({}, {})
 
 
 def test_resolve_manifest_data_keeps_the_periods_the_server_filtered() -> None:

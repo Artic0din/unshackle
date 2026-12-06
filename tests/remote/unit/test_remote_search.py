@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,6 +15,7 @@ pytestmark = pytest.mark.unit
 
 class FakeClient:
     server_url = "https://server.example"
+    _auth_header_found = True
 
     def __init__(self) -> None:
         self.sent: dict[str, Any] = {}
@@ -73,31 +73,6 @@ def test_search_sends_no_login(server_accounts: Any, anonymous: bool) -> None:
     assert client.sent == {"endpoint": "/api/search", "service": "TEST", "query": "query"}
 
 
-@pytest.mark.parametrize("proxy", [None, "http://127.0.0.1:8080"])
-def test_local_proxy_sends_the_server_a_tunnel(monkeypatch: pytest.MonkeyPatch, proxy: str | None) -> None:
-    class FakeTunnel:
-        def __init__(self, server_url: str, headers: dict, exit_proxy: str | None = None) -> None:
-            self.id = "abc"
-            self.exit_proxy = exit_proxy
-
-        def start(self) -> str:
-            return self.id
-
-        def stop(self) -> None:
-            self.stopped = True
-
-    monkeypatch.setattr(remote_service, "TunnelClient", FakeTunnel)
-    svc, client, _ = make_service({"local_proxy": True, "proxy": proxy})
-    svc.log = logging.getLogger("test")
-    client.session = SimpleNamespace(headers={"X-Secret-Key": "k"})  # type: ignore[attr-defined]
-
-    list(svc.search())
-
-    assert client.sent["proxy"] == "tunnel:abc"
-    assert client.tunnel.exit_proxy == proxy
-    assert client.tunnel.stopped
-
-
 def test_a_loopback_proxy_points_to_local_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     import click
 
@@ -114,4 +89,11 @@ def test_local_proxy_is_refused_for_a_server_account_service() -> None:
     svc, _, _ = make_service({"local_proxy": True}, {"global": True})
 
     with pytest.raises(click.ClickException, match="its own account"):
+        list(svc.search())
+
+
+def test_malformed_search_results_from_the_server_are_one_remote_error() -> None:
+    svc, client, _ = make_service({"no_proxy": True}, server_accounts={"global": True})
+    client.post = lambda endpoint, data: {"results": [{"title": "no id"}]}  # type: ignore[method-assign]
+    with pytest.raises(remote_service.RemoteError, match="malformed search results"):
         list(svc.search())

@@ -1,15 +1,17 @@
-# Services & authentication { #services-auth }
+# Services & Authentication { #services-auth }
 
 ## `services`
 
 - **Type:** `dict` keyed by service tag &nbsp;·&nbsp; **Default:** `{}`
 
-Per-service configuration, keyed by the canonical service tag (for example `EXAMPLE1`, `EXAMPLE2`,
+Per-service configuration, keyed by the service tag in any case (for example `EXAMPLE1`, `EXAMPLE2`,
 `EXAMPLE3`). unshackle reads several well-known sub-keys out of each service's block:
 
-- **`proxy_map`**: remaps the region query you passed to `-p/--proxy` for this service.
-  A config key is that query, or `"provider:query"` when the flag also named a proxy provider. The value is
-  the query asked of the proxy provider instead. It has no effect when you give `-p` a full proxy URL.
+- **`proxy_map`**: remaps the region query you passed to `--proxy` for this service.
+  A config key is that query, or `"provider:query"` when the flag also named a proxy provider, in any case. The value is
+  the query asked of the proxy provider instead. When no proxy provider answers it, unshackle logs a warning and asks
+  the original query. It has no effect when you give `--proxy` a full proxy URL.
+  `dl`, `search` and a REST API download job apply it. The other REST API routes and a `--remote` remote session do not.
 - **`title_map`**: an exact-match rename map applied to fetched titles (source name →
   desired name), so a service that names a title differently from your library still matches.
 - **`default_language`** and **`default_country`**: the language and country this service uses
@@ -24,15 +26,28 @@ Per-service configuration, keyed by the canonical service tag (for example `EXAM
   When a download sets no `-l`, `-al` or `-sl`, `default_language` also selects the tracks, as `-l` would.
   `--language` outranks `dl.lang` there, and `dl.lang` outranks `default_language`.
 - **`dl`**: per-service download defaults, using the same keys as the global
-  [`dl`](download.md#dl) block. Set `remote: true` to send the `dl` and `search` runs of that
+  [`dl`](download.md#dl) block. A service's own options go in the global `dl` block, see
+  [service option defaults](download.md#service-option-defaults). Set `remote: true` to send the `dl` and `search` runs of that
   service to a [remote server](#remote_services) without `--remote`. Add `server` to select one of
   several servers. On the command line, `--local` and `--server` override these keys. A REST API job ignores both keys.
   A REST API job takes the other keys that it accepts as download parameters as its defaults,
   above the `serve` defaults and below the values that the request sends.
-  See [making a service remote by default](../../dev/rest-api/remote-sessions.md#making-a-service-remote-by-default).
+  A `--remote` run and a REST API job relayed to a remote server do not apply the other keys.
+  See [making a service remote by default](../../guide/remote-sessions.md#making-a-service-remote-by-default).
 
-Individual services may read any additional keys they define. unshackle hands the merged result
-(the service's own `config.yaml` with this block layered on top) to the service as `self.config`.
+A service can also read settings of its own, such as a preferred metadata language. The service's own
+`config.yaml` and its README, when it has one, name them. To change one, copy its config key into this
+block with the same nesting. unshackle merges this block over the service's `config.yaml` and gives
+the result to the service as `self.config`. A nested config key replaces only that value, so the
+other values in the same section stay.
+
+Over `--remote`, the server builds the service from its own config. The client sends only the
+config keys that the service lists for a client identity, see
+[your own device identity](../../guide/remote-sessions.md#your-own-device-identity),
+and the strings, numbers and booleans of its `preferences` block. Each preference that you set
+replaces the server's value for that config key, in every licensing mode, see
+[your preferences](../../guide/remote-sessions.md#your-preferences).
+For every other setting, the value in the server's config applies.
 
 User- or device-specific values (API keys, account IDs, device attributes) belong in this block
 rather than in the service's own `config.yaml`, which holds shared defaults. See
@@ -46,6 +61,8 @@ services:
       "nordvpn:ca": ca-toronto
     title_map:
       "My Show: The Movie": "My Show Presents The Movie"
+    preferences:
+      language: ko
   EXAMPLE2:
     default_language: en-GB
     default_country: GB
@@ -81,14 +98,28 @@ credentials:
 Settings for extracting cookies directly from a local Firefox profile. A service block must give
 `hosts`, a list of cookie hostnames. unshackle ignores an entry shorter than 3 characters, to
 prevent a broad match dumping most of the profile. With an optional `local_storage` boolean,
-unshackle also pulls matching entries from `webappsstore.sqlite`, which only services that keep
-auth tokens in localStorage rather than in HTTP cookies need. Extraction is read-only.
+unshackle also pulls matching LocalStorage entries from the legacy `webappsstore.sqlite` and from
+the per-site `storage/default/<origin>/ls/data.sqlite` stores current Firefox writes, which only
+services that keep auth tokens in localStorage rather than in HTTP cookies need. Where both hold a
+key for the same origin, the per-site store wins. Extraction is read-only.
+
+Each LocalStorage key reaches the service as one cookie on the `.localstorage` domain, which is
+never sent to a site and never saved to the service's cookie file. When several matching origins
+(such as `https://www.example.com` and `https://api.example.com`) hold the key, the cookie takes the
+value of an origin whose host is exactly one of `hosts`, the first listed winning, and otherwise
+of the first origin in alphabetical order, preferring `https`. The cookie's `origin` attribute
+(`cookie.get_nonstandard_attr("origin")`) names that origin, and the jar's `local_storage`
+attribute maps every origin to its own keys and values.
+
+Only the ordinary browsing session is read. Cookies and LocalStorage that belong to a
+Multi-Account Container or to partitioned third-party storage are left out, so they cannot
+replace the session you signed in with.
 
 !!! note "Firefox does not need to be closed"
-    The extractor copies **both** `cookies.sqlite` **and** its WAL file into a `0700` temp
-    directory, so the copy holds the writes Firefox has not yet flushed to the main DB. Extraction
-    fails only if Firefox holds an exclusive write lock at the instant of the copy. The live
-    profile is not modified.
+    The extractor copies each database **with** its `-wal` and `-shm` files into a `0700` temp
+    directory, owner-only, so the copy holds the writes Firefox has not yet flushed to the main DB.
+    Extraction can still fail, for example if Firefox holds an exclusive write lock at the instant
+    of the copy or a database is unreadable. The live profile is not modified.
 
 !!! warning "Extraction falls back silently to file cookies"
     If extraction yields no cookies or fails for **any** reason, unshackle silently falls back
@@ -133,6 +164,13 @@ remote_services:
 When the server refuses the server CDM for a service whose `cdm` entry loaded the device,
 unshackle logs the fallback to that device as info, not as a warning.
 
+The same device licenses a track when the server licence for that track fails, for example with a
+server error or an answer with no content key for the track. unshackle logs one info line that
+gives the server failure and the device. Without a `cdm` entry for the service that names the
+loaded device, a failed server licence stops the run with one `DRM_ERROR` line: unshackle never
+falls back to the device of the `default` entry. When the fallback device also fails, the run
+stops at the licence step of that track.
+
 The server has the last word. When it keeps the server CDM for a remote session that your
 device was to license, unshackle shows a warning. This occurs with a server that does not read
 your choice, and with a service option that runs the remote session on the server's device.
@@ -140,23 +178,28 @@ your choice, and with a service option that runs the remote session on the serve
 `auth_headers` lists extra header names to send the API key in, tried before the defaults
 `X-Secret-Key` and `X-Api-Key`, which unshackle always appends as fallbacks. It sends the
 first name. If the server answers `401`, it retries the same request with the next name, and
-keeps the one that works for the rest of the HTTP session. Names you give keep your spelling and
+keeps the one that works for the rest of the HTTP session. After a request succeeds, a `401`
+does not move the API key to another name. Names you give keep your spelling and
 are not repeated in the fallbacks, so unshackle tries
 `auth_headers: ["Authorization", "x-secret-key"]` as `Authorization`, `x-secret-key`, `X-Api-Key`.
 
+When the server answers `401` to each name, or `403` with a JSON body and no `error_code`, the
+run stops with one line: `Remote server <url> rejected the API key (HTTP 401)`. When the server
+does not answer, `dl --remote` keeps a service command with no service options, so `--help` still
+works.
+
 `timeout` is the time in seconds that the client waits for data from the server. The
 default is `120`. The server sends a heartbeat every 30 seconds while it gets titles, tracks
-or licences, so a slow service does not cause a timeout. Increase `timeout` only when the
-server runs an older version that sends no heartbeat. Give a number of seconds. With a
+or licences, so a slow service does not cause a timeout. Give a number of seconds. With a
 value below 30 the client can time out before the first heartbeat. `0` means the default.
 
 In `--remote` mode unshackle turns the server's service list into synthetic CLI
 commands that operate against it, falling back to the tags in that `services` sub-dict when
 unshackle cannot fetch the list. Each synthetic command carries the server-side service's options and
 documentation, so `unshackle dl --remote <TAG> -h` shows the same help text as it does on the
-server. Service names resolve against the server's tags and aliases, not your local services.
+server. unshackle resolves a service tag against the server's tags and aliases, not your local services.
 If the server does not offer a name to your API key, unshackle rejects the name and lists the
-tags it does offer. See [remote sessions](../../dev/rest-api/remote-sessions.md) for the
+tags it does offer. See [remote sessions](../../guide/remote-sessions.md) for the
 full setup.
 
 ## `serve`
@@ -164,7 +207,7 @@ full setup.
 - **Type:** `dict` &nbsp;·&nbsp; **Default:** `{}`
 
 Configuration for the `serve` command (the built-in REST API server). The full server guide
-is the [REST API](../../dev/rest-api/index.md) section. These are the config keys.
+is the [Server](../../dev/rest-api/index.md) section of the user guide. These are the config keys.
 
 | Sub-key | Type | Default | Description |
 |---------|------|---------|-------------|
@@ -172,10 +215,10 @@ is the [REST API](../../dev/rest-api/index.md) section. These are the config key
 | `users` | dict | `{}` | Per-user API keys and their allowlists (see below). |
 | `tiers` | dict | `{}` | Named settings that `users` entries reference by name (see below). |
 | `services` | list | *(unset)* | Global service allowlist. Omit to allow all. |
-| `remote_only` | bool | `false` | Expose only the remote service session endpoints (health, services, search, session) and disable the rest of the REST API. |
-| `dashboard` | dict | *(unset)* | Developer dashboard: `key` is the API key for the read-only `/api/dashboard/` endpoints (status, remote sessions, remote session logs, jobs, keys, services, health, logs, SSE events). Unset leaves those routes unregistered. See [dashboard endpoints](../../dev/rest-api/dashboard.md). |
-| `session_ttl` | int (s) | `300` | Seconds a remote session can stay idle before it expires. A remote client sends keep-alive requests to its remote session during a download, so the remote session does not expire during a long download. |
-| `max_sessions` | int or null | `100` | Maximum concurrent remote sessions; at the cap the server evicts the oldest. Set it to `null` or `0` for no limit, which is also what `/api/dashboard/status` then reports, so a dashboard can tell "no cap" from a cap that happens to sit at the default. |
+| `remote_only` | bool | `false` | Expose only the [remote session routes](../../dev/rest-api/remote-sessions.md#routes) and disable the rest of the REST API. |
+| `dashboard` | dict | *(unset)* | Server dashboard: `key` is the API key for the read-only `/api/dashboard/` endpoints (status, remote sessions, remote session logs, jobs, keys, services, health, logs, SSE events). Unset leaves those routes unregistered, and a reload that removes the key makes them answer `404`. See [dashboard endpoints](../../dev/rest-api/dashboard.md). |
+| `session_ttl` | int (s) | `300` | Seconds a remote session can stay idle before it expires. An open session channel, or a request that works on the remote session, keeps it from expiring, so it does not expire during a long download. A remote session that still logs in can stay idle for the larger of this value and 600 seconds. A client that closes or loses its channel and does not come back loses its remote session sooner: see [Client presence](../../dev/rest-api/remote-sessions.md#client-presence). |
+| `max_sessions` | int or null | `100` | Maximum concurrent remote sessions. At the cap, a new remote session ends one: the server picks first among the remote sessions that no request works on, then among those of the API key that holds the most, and takes the least recently used. Set it to `null` or `0` for no limit, which is also what `/api/dashboard/status` then reports, so a dashboard can tell "no cap" from a cap that happens to sit at the default. |
 | `history_limit` | int | `100` | How many finished jobs to retain in history. |
 | `compression_level` | int | `1` | gzip level for responses. |
 | `services_refresh_interval` | int (s) | `0` | How often the server pulls the git-backed service repositories in `directories.services` and hot-reloads the services that changed. `0` turns it off. A service with a running or queued job, or a live remote session, is staged and swaps to the new code as soon as its last job and session finish. |
@@ -199,10 +242,16 @@ list.
     the whole file again, globs the device directories again, and swaps in the new `users`,
     `tiers`, `services` and device lists in one step. Open CDM sessions and remote sessions
     continue; an API key you removed gets `401` on its next request. A file that does not parse
-    or validate keeps the running settings and logs the reason. A change to `remote_only`,
-    `services_refresh_interval`, the first PlayReady device, or any command-line flag needs
-    a restart, and the log says so. A new `global_speed_limit` applies to jobs that start after the
-    reload; running jobs keep their share.
+    or validate keeps the running settings and logs the reason. Each download job starts in a
+    new process that reads the file on disk, so a job fails until you correct a rejected file.
+
+    A change to `remote_only`, `services_refresh_interval`, the first PlayReady device, a
+    `dashboard.key` on a server that started without one, or any command-line flag needs a
+    restart, and the log says so. A reload that removes `dashboard.key` closes the dashboard: its
+    routes answer `404` and an open `/api/dashboard/events` connection ends. A new
+    `global_speed_limit` applies to jobs that start after the reload; running jobs keep their share.
+    To change the limit for running jobs too, use
+    [`POST /api/speed-limit`](../../dev/rest-api/endpoints.md#post-apispeed-limit).
 
 `server_cdm` decides whether the server runs the CDM licensing for that API key. Set it to
 `true` to enable every service, or to a list of service tags to enable only those. It is `false`
@@ -222,8 +271,10 @@ server-identity flag, keeps the server CDM.
 Set it to a height in pixels for every service, or to a map of service tag to height with an
 optional `default` entry. A service the map does not name or sets to `null` gets the `default`, and
 with no `default` it has no limit. The server compares the limit with the lowest `-q` that selects
-the track: the track height, or the 16:9 height from the width when that is lower. The server reads
-the remote client's `-q` when the remote session starts:
+the track, by the rule of `dl -q`: the track height, the 16:9 height from the width, or the standard
+resolution of a padded or cropped encode (the nearest standard height within 10%). Thus the server
+never refuses a track that `-q` at the limit selects: a padded `2048x1088` track passes a `1080`
+limit. The server reads the remote client's `-q` when the remote session starts:
 
 - With no `-q`, or a `-q` at or below the limit, the server CDM licenses the remote session. The server
   refuses a live licence for a video track taller than the limit, and the client licenses that
@@ -267,7 +318,8 @@ startup or refuses the reload.
 which the server merges over the service's `config.yaml` and the top-level `services` entry. A
 section of the service config that sets one of the same plain (not mapping or list) keys, such as
 a profile section with its own device identity, takes the API key's value too, so a client cannot
-select another identity through its profile name. The values stay on the server: no response sends
+select another identity through its profile name. A setting that the API key's own section of that
+name sets keeps that section's value. The values stay on the server: no response sends
 them to a client. The cache that the service builds from them stays on the server only for a
 service that lists its identity cache keys, and the server logs a warning for a service that lists
 none. The server deletes that cache when a reload removes the API key.
@@ -309,13 +361,13 @@ positive whole number, stops the server at startup, because the alternative is a
 silently gets no limit. The rate limit never applies to the dashboard key, and never to
 `/api/health`.
 
-`server_accounts` lists the accounts the server lends to remote sessions for each service.
-For a listed service, a client with the `server_accounts` grant uses a server profile and its cache.
-
-For an unlisted service, a client can open a session without a title by sending `{"auth_only": true}` to `POST /api/session/create`.
-In full mode (the default or `api_only`), this session loads the server's local profile cookies and credentials and uses the persistent cache for that service.
-The calling API key needs the `server_accounts` grant for the service or the request returns `403 FORBIDDEN`.
-For an unlisted service, title-bound sessions and all sessions on a `--remote-only` server use client-isolated credentials, cookies, and cache.
+`server_accounts` lists, per service, the accounts the server lends to remote sessions. A remote
+session for a listed service ignores the credentials, cookies, and cache the client sends and
+uses one of the server's own profiles from `credentials`. For a service that is not listed the
+server never uses its own accounts: a client that sends nothing authenticates with nothing.
+The one exception is a sign-in-only session (`{"auth_only": true}` to `POST /api/session/create`) on a full-mode
+server: it signs in the server's own profile for the service, with its cookies, credentials and cache, and needs the
+`server_accounts` grant for that service, or the request returns `403 FORBIDDEN`.
 
 ```yaml
 credentials:
@@ -333,17 +385,16 @@ serve:
     EXAMPLE2: true            # every profile (or the single credential), any region
 ```
 
-Each entry under a service names a profile from `credentials`, or a cookie file
+Each entry under a service is the name of a profile from `credentials`, or of a cookie file
 `cookies/<TAG>/<profile>.txt` for a service that has no credentials. Its value is the region or
 regions that account works in: a two-letter country code, a list of them, or `global`. Quote
 `no` (Norway), because YAML reads the bare word as `false`.
 
-The region of a remote session is the country the client asked for with `--proxy` (`ca`, `ca1`,
-`provider:ca`), the server's own region with `--no-proxy`, or the client's own region otherwise.
-A full proxy URI carries no country, so with one only a `global` account matches. The server
-picks the profiles that cover that region (or are `global`) and rotates through them
-round-robin, one account per remote session. With no matching account it rejects the remote
-session. These services ignore the client's `-p/--profile`.
+The region of a remote session is the country the client asked for with `--proxy` (`ca`, `ca1`, `provider:ca`), the server's own region with `--no-proxy`, or the client's reported `client_region` otherwise.
+The server rejects full proxy URIs (and `controld://` and `tunnel:` proxies) for services that use server accounts, including services with a `global` account.
+It picks the profiles that cover the selected region or are `global` and rotates through them round-robin, one account per remote session.
+With no matching account it rejects the remote session.
+These services ignore the client's `-p/--profile`.
 
 Cookies come only from the profile's own file (`cookies/EXAMPLE1/ca_main.txt`; the server does
 not read a bare `cookies/EXAMPLE1.txt`), and each account keeps its own persistent cache under
@@ -372,10 +423,14 @@ pick a proxy for the client's region and for a service geofence. The client repo
 region; a client that reports none is not blocked.
 
 Without `server_proxy`, the server refuses a proxy URI whose host is not a public address:
-loopback, private, link-local and other special-purpose addresses, and `localhost`. This also
-applies to a server on a LAN, so a client proxy on that LAN needs `server_proxy` or an admin key.
-The server checks the proxy values the job uses, including a `proxy` default from the server's
-own config.
+loopback, private, link-local and other special-purpose addresses, and `localhost`. It also
+refuses a host name that does not resolve. This also applies to a server on a LAN, so a client
+proxy on that LAN needs `server_proxy` or an admin key. The server checks the proxy values the
+job uses, including a `proxy` default from the server's own config, when you submit the job and
+again when the job starts. A job whose proxy host does not resolve at that time fails with
+`INVALID_PROXY`; submit it again. The checks read the DNS answer at that time only, so a host
+name that a client controls can still answer another address when the server connects. Give
+`server_proxy` only to API keys you trust with your network.
 
 ```yaml
 serve:

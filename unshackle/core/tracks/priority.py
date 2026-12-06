@@ -7,8 +7,8 @@ the title has no listed one, so a priority list never skips a title.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
-from typing import Any, Callable, Optional, Union
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any
 
 from unshackle.core.tracks.audio import Audio
 from unshackle.core.tracks.video import Video
@@ -45,7 +45,7 @@ def split_tokens(values: Any) -> list[str]:
     return [token for token in (str(v).strip() for v in values) if token]
 
 
-def parse_list(values: Any, canonical: Callable[[str], Optional[str]], kind: str, choices: Iterable[str]) -> list[str]:
+def parse_list(values: Any, canonical: Callable[[str], str | None], kind: str, choices: Iterable[str]) -> list[str]:
     """Each entry as its canonical name, first position kept. Raises ValueError naming an unknown entry."""
     parsed: list[str] = []
     for token in split_tokens(values):
@@ -58,7 +58,7 @@ def parse_list(values: Any, canonical: Callable[[str], Optional[str]], kind: str
 
 
 def parse_range_priority(values: Any) -> list[str]:
-    def canonical(token: str) -> Optional[str]:
+    def canonical(token: str) -> str | None:
         name = token.upper().replace("HDR10P", "HDR10+").replace("HDR VIVID", "VIVID")
         return name if name in RANGE_REQUESTS else None
 
@@ -78,7 +78,7 @@ def parse_acodec_priority(values: Any) -> list[str]:
 
 
 def parse_channel_priority(values: Any) -> list[str]:
-    def canonical(token: str) -> Optional[str]:
+    def canonical(token: str) -> str | None:
         try:
             layout = Audio.parse_channels(token)
         except (NotImplementedError, ValueError):
@@ -86,6 +86,15 @@ def parse_channel_priority(values: Any) -> list[str]:
         return str(layout) if Audio.channel_total(layout) > 0 else None
 
     return parse_list(values, canonical, "channel layout", ["7.1", "5.1", "2.0", "1.0", "5.1.4"])
+
+
+# Each priority list's dl param, the config section and key it falls back to, and its parser.
+PRIORITY_CONFIG: dict[str, tuple[str, str, Callable[[Any], list[str]]]] = {
+    "range_priority": ("video", "range_priority", parse_range_priority),
+    "vcodec_priority": ("video", "codec_priority", parse_vcodec_priority),
+    "acodec_priority": ("audio", "codec_priority", parse_acodec_priority),
+    "audio_quality_priority": ("audio", "channel_priority", parse_channel_priority),
+}
 
 
 def rank(priority: Sequence[str], label: str) -> int:
@@ -122,7 +131,7 @@ def requested_ranges(range_priority: Sequence[str]) -> list[Video.Range]:
 
 
 def prefer_videos(
-    videos: list[Video], range_priority: Sequence[str], codec_priority: Optional[Sequence[str]]
+    videos: list[Video], range_priority: Sequence[str], codec_priority: Sequence[str] | None
 ) -> list[Video]:
     """Keep the tracks of the best listed range, then codec, among tracks that differ only in those.
 
@@ -163,7 +172,7 @@ def channel_rank(track: Audio, priority: Sequence[str]) -> int:
     if not track.channels:
         return len(priority)
     total = math.ceil(Audio.channel_total(track.channels))
-    layouts: list[Union[str, float]] = [Audio.parse_channels(layout) for layout in priority]
+    layouts: list[str | float] = [Audio.parse_channels(layout) for layout in priority]
     return next(
         (i for i, layout in enumerate(layouts) if math.ceil(Audio.channel_total(layout)) == total), len(priority)
     )

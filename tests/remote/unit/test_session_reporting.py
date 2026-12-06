@@ -2,13 +2,16 @@
 
 import asyncio
 import shlex
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from tests.remote.sessions import stub_service_build
 from unshackle.core.api import session_store as store_mod
-from unshackle.core.api.handlers import find_title_for_track, session_tracks_handler
+from unshackle.core.api.handlers import session_tracks_handler
+from unshackle.core.api.server_keys import find_title_for_track
 from unshackle.core.api.session_store import SessionEntry
 from unshackle.core.tracks import Tracks
 from unshackle.core.utils.redact import redact_text
@@ -28,24 +31,12 @@ def make_entry() -> SessionEntry:
     return entry
 
 
-def test_summary_falls_back_to_the_first_title() -> None:
-    summary = make_entry().summary()
-    assert summary["title_id"] == "t1"
-    assert summary["title"] == "Example Show 2024 S01E01"
-
-
 def test_summary_reports_the_title_the_client_asked_for() -> None:
     entry = make_entry()
     entry.current_title_id = "t3"
     summary = entry.summary()
     assert summary["title_id"] == "t3"
     assert summary["title"] == "Example Show 2024 S01E03"
-
-
-def test_summary_ignores_a_title_id_that_left_the_map() -> None:
-    entry = make_entry()
-    entry.current_title_id = "gone"
-    assert entry.summary()["title_id"] == "t1"
 
 
 def test_unknown_track_resolves_to_the_live_title() -> None:
@@ -119,7 +110,12 @@ def test_tracks_handler_marks_the_title_live_before_it_fetches(monkeypatch: pyte
     monkeypatch.setattr(store_mod.bus, "publish", lambda topic, data: published.append((topic, data)))
 
     class StubService:
+        LICENSE_FIRST = False
+
         session = SimpleNamespace(headers={}, cookies=[])
+
+        def fairplay_bridge(self) -> None:
+            return None
 
         def get_tracks(self, title: Any) -> Tracks:
             seen_during_fetch.append(published[-1][1]["title"] if published else None)
@@ -133,6 +129,7 @@ def test_tracks_handler_marks_the_title_live_before_it_fetches(monkeypatch: pyte
         entry = await store.create(
             service_tag="EXAMPLE", service_instance=StubService(), session_id="live", owner_key=None
         )
+        entry.presence.attached()
         entry.title_map = {"t1": FakeTitle("Example Show 2024 S01E01"), "t3": FakeTitle("Example Show 2024 S01E03")}
         published.clear()
         resp = await session_tracks_handler({"title_id": "t3"}, "live")
@@ -143,3 +140,43 @@ def test_tracks_handler_marks_the_title_live_before_it_fetches(monkeypatch: pyte
         await store.delete("live")
 
     asyncio.run(run())
+
+
+def test_the_create_event_carries_the_session_as_created(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """The dashboard learns a new session with its licensing mode, client and login state, not the defaults."""
+    import json
+
+    from unshackle.core.api import handlers
+    from unshackle.core.api.events import bus
+    from unshackle.core.config import config
+
+    class Service:
+        _input_bridge = None
+        log = None
+        cache = None
+
+        def authenticate(self, cookies: Any, credential: Any) -> None:
+            pass
+
+    monkeypatch.setattr(config.directories, "cache", tmp_path)
+    monkeypatch.setattr(handlers, "validate_service", lambda service, request=None: service)
+    monkeypatch.setattr(handlers, "resolve_handler_proxy", lambda *args: (None, []))
+    monkeypatch.setattr(handlers, "server_account_for", lambda *args: False)
+    monkeypatch.setattr(handlers, "choose_session_cdm", lambda *args: (True, 1080))
+    monkeypatch.setattr(handlers.Services, "load", lambda service: Service)
+    stub_service_build(monkeypatch, Service)
+
+    async def run() -> list:
+        mark = bus.seq
+        body = {"service": "EXAMPLE", "title_id": "t", "session_id": str(uuid.uuid4()), "client": {"version": "1.0"}}
+        resp = await handlers.session_create_handler(body)
+        await store_mod.get_session_store().delete(json.loads(resp.body)["session_id"])
+        return [e["data"] for e in bus.since(mark) if e["event"] == "session" and e["data"]["action"] == "create"]
+
+    (created,) = asyncio.run(run())
+    assert {k: created[k] for k in ("auth_status", "server_cdm", "server_cdm_max_height", "client")} == {
+        "auth_status": "authenticating",
+        "server_cdm": True,
+        "server_cdm_max_height": 1080,
+        "client": {"version": "1.0"},
+    }

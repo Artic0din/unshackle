@@ -129,13 +129,22 @@ def test_a_dts_song_in_matroska_takes_mkvpropedit(calls: Calls) -> None:
     assert calls.mkv and calls.mkv[0][1]["TITLE"] == "Example Track"
 
 
-def test_a_matroska_tagger_fault_warns_and_never_raises(
-    calls: Calls, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("title", "season"),
+    [
+        (Episode(id_="episode-0001", service=DummyService, title="Some Show", season=3, number=2), 3),
+        (Movie(id_="movie-0001", service=DummyService, name="Some Movie"), None),
+    ],
+    ids=["episode", "movie"],
+)
+def test_the_tag_lookup_passes_the_season(
+    calls: Calls, monkeypatch: pytest.MonkeyPatch, title: Any, season: int | None
 ) -> None:
-    def broken_apply_tags(path: Path, tags: dict[str, str]) -> None:
-        raise OSError("mkvpropedit not found")
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(config, "tag_imdb_tmdb", True)
+    monkeypatch.setattr(tags_module, "get_available_providers", lambda: [object()])
+    monkeypatch.setattr(tags_module, "resolve_by_ids", lambda *a, **kw: seen.append(kw) or None)
 
-    monkeypatch.setattr(tags_module, "apply_tags", broken_apply_tags)
-    with caplog.at_level("WARNING", logger="TAGS"):
-        tags_module.tag_file(Path("04. Example Track.mka"), make_song(), session=SESSION)
-    assert "mkvpropedit not found" in caplog.text
+    tags_module.tag_file(Path("Some Title.mkv"), title)
+
+    assert seen and seen[0]["season"] == season

@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import logging
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any
 
 import click
 import pytest
 from click.core import ParameterSource
 
 import unshackle.commands.dl as dl_module
+from tests.admission import refusal
 from tests.lang_selection import test_kind_only_selection as harness
 from tests.remote.unit.test_remote_service_helpers import _sent_create_data
 from unshackle.commands.dl import apply_priority_lists, dl
 from unshackle.core.api import download_manager, handlers
-from unshackle.core.api.handlers import cast_dl_params, validate_download_parameters
 from unshackle.core.config import config
+from unshackle.core.dl_options import cast_dl_params
+from unshackle.core.run_plan import served_plan
 from unshackle.core.service import Service, TrackRequest
 from unshackle.core.services import Services
 from unshackle.core.titles import Episode
@@ -28,7 +30,7 @@ ALL_RANGES = ["DV+HDR10+", "DV+HDR10", "DV", "HDR10+", "HDR10", "HLG", "SDR"]
 class PoolService(harness.FakeService):
     """The harness episode with the given videos and audio."""
 
-    def __init__(self, videos: list[Video], audio: Optional[list[Audio]] = None) -> None:
+    def __init__(self, videos: list[Video], audio: list[Audio] | None = None) -> None:
         super().__init__({1: {}})
         self.videos, self.audio = videos, audio
 
@@ -55,7 +57,7 @@ def video(
     )
 
 
-def audio(id_: str, codec: Audio.Codec, channels: str, bitrate: int, joc: Optional[int] = None) -> Audio:
+def audio(id_: str, codec: Audio.Codec, channels: str, bitrate: int, joc: int | None = None) -> Audio:
     return Audio(
         id_=id_, url=f"https://x/{id_}", language="en", codec=codec, channels=channels, bitrate=bitrate, joc=joc
     )
@@ -397,21 +399,17 @@ def test_the_remote_client_forwards_the_range_fallback_flag(fallback: bool) -> N
 @pytest.mark.parametrize(
     "sent, expected", [({}, False), ({"range_fallback": True}, True), ({"range_fallback": 1}, False)]
 )
-def test_a_remote_session_gives_the_range_fallback_flag_to_the_service(
-    monkeypatch: pytest.MonkeyPatch, sent: dict[str, Any], expected: bool
-) -> None:
-    seen: dict[str, Any] = {}
+def test_a_remote_session_gives_the_range_fallback_flag_to_the_service(sent: dict[str, Any], expected: bool) -> None:
+    assert served_plan(sent).params["range_fallback"] is expected
 
-    def fake_instantiate(parent_ctx: click.Context, *args: Any) -> object:
-        seen["params"] = parent_ctx.params
-        return object()
 
-    monkeypatch.setattr(handlers, "load_service_yaml", lambda service: {})
-    monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
-    monkeypatch.setattr(handlers.Services, "load", lambda service: None)
-    monkeypatch.setattr(handlers, "instantiate_service", fake_instantiate)
-    handlers.create_service_instance("EXAMPLE", "title", sent, None, [], None)
-    assert seen["params"]["range_fallback"] is expected
+def test_a_relay_session_is_pooled_per_range_fallback() -> None:
+    def key(**extra: Any) -> tuple:
+        data = {"service": "EXAMPLE", "service_params": {}, "range_": ["HDR10", "SDR"], **extra}
+        return handlers.remote_pool_key(data, "server", {}, None, "t", None)
+
+    assert key(range_fallback=True) != key()
+    assert key(range_fallback=1) == key()  # the session reads only a JSON true as the flag
 
 
 class _Captured(Exception):
@@ -440,6 +438,33 @@ def test_a_serve_range_counts_as_configured_and_a_sent_one_as_explicit(
     job = {"range": ["SDR"], "client_keys": []}
     assert sources(job) == (ParameterSource.DEFAULT_MAP, ParameterSource.DEFAULT)
     assert sources({**job, "client_keys": ["range"]})[0] == ParameterSource.COMMANDLINE
+
+
+def test_a_null_range_leaves_the_job_range_auto(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unshackle.core.api.job_admission import job_spec
+
+    class FakeDl:
+        cli = dl_module.dl.cli
+
+        def __init__(self, ctx: click.Context, **kwargs: object) -> None:
+            raise _Captured(ctx.get_parameter_source("range_"))
+
+    monkeypatch.setattr(dl_module, "dl", FakeDl)
+    monkeypatch.setattr(Services, "get_path", staticmethod(lambda s: tmp_path))
+    monkeypatch.setattr(Services, "load", staticmethod(lambda s: SimpleNamespace()))
+    monkeypatch.setattr(handlers, "load_full_cdm", lambda *a: None)
+
+    def range_source(body: dict[str, Any]) -> Any:
+        spec = job_spec(
+            {"service": "EXAMPLE", "title_id": "t1", "range_priority": ["HDR10", "SDR"], **body}, None, None
+        )
+        with pytest.raises(_Captured) as exc:
+            download_manager.perform_download("job-1", spec.service, spec.title_id, spec.params)
+        return exc.value.args[0]
+
+    assert range_source({}) == ParameterSource.DEFAULT
+    assert range_source({"range": None}) == ParameterSource.DEFAULT
+    assert range_source({"range": ["SDR"]}) == ParameterSource.COMMANDLINE
 
 
 # /api/download
@@ -477,13 +502,13 @@ def test_the_api_takes_each_list_by_its_api_name() -> None:
     ],
 )
 def test_the_api_rejects_unknown_values(data: dict[str, Any], fragment: str) -> None:
-    error = validate_download_parameters(data)
+    error = refusal(data)
     assert error is not None and fragment in error
 
 
 def test_the_api_accepts_the_issue_defaults() -> None:
     assert (
-        validate_download_parameters(
+        refusal(
             {
                 "range_priority": ALL_RANGES,
                 "vcodec_priority": ["AVC", "HEVC", "VP8", "VP9", "AV1", "OTHER"],

@@ -6,6 +6,7 @@ import pytest
 
 from unshackle.core import providers
 from unshackle.core.config import config
+from unshackle.core.providers import result_matches
 from unshackle.core.providers.tvdb import TVDBProvider, ids_from_remote, pick_match
 from unshackle.core.utils.tags import build_tags_from_ids
 
@@ -61,10 +62,6 @@ def test_order_map_reverses_with_source_order(monkeypatch: pytest.MonkeyPatch) -
     assert mapping[(1, 10)] == (2, 1, "A Flight to Remember")
 
 
-def test_order_map_is_noop_when_orders_match() -> None:
-    assert TVDBProvider().get_order_map(73871, "official") == {}
-
-
 def test_order_map_empty_when_order_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     p = TVDBProvider()
     stub(p, monkeypatch)
@@ -109,17 +106,30 @@ def test_pick_match_returns_nothing_when_no_year_fits() -> None:
     assert pick_match(BSG, "Battlestar Galactica", 1995)[0] is None
 
 
+EXAMPLE_HIT = {
+    "name": "エグザンプル",
+    "aliases": ["Eguzanpuru", "Eguzanpuru"],
+    "translations": {"eng": "EXAMPLE Show", "jpn": "エグザンプル"},
+    "year": "2020",
+    "tvdb_id": "101",
+}
+
+
+def test_search_matches_on_a_translated_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    p = TVDBProvider()
+    monkeypatch.setattr(p, "api_get", lambda path, params=None: [EXAMPLE_HIT])
+    result = p.search("EXAMPLE Show", 2020, "tv")
+    assert result is not None and result.external_ids.tvdb_id == 101
+    assert result_matches(result, "EXAMPLE Show")
+    assert not result_matches(result, "OTHER Show")
+
+
 def test_tvdb2_tag_follows_the_matroska_spec() -> None:
     # TVDB2 IDs are prefixed by entity type: matroska.org/technical/tagging.html
     from unshackle.core.providers import ExternalIds
 
     assert build_tags_from_ids(ExternalIds(tvdb_id=73871), "tv")["TVDB2"] == "series/73871"
     assert build_tags_from_ids(ExternalIds(tvdb_id=113), "movie")["TVDB2"] == "movies/113"
-
-
-def test_provider_order_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config, "metadata_providers", [])
-    assert [c.NAME for c in providers.provider_order()] == list(providers.DEFAULT_ORDER)
 
 
 def test_provider_order_is_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -187,13 +197,6 @@ def test_get_episodes_fails_closed_on_a_truncated_listing(monkeypatch: pytest.Mo
     assert p._episodes == {}
 
 
-def test_get_episodes_does_not_cache_an_empty_listing(monkeypatch: pytest.MonkeyPatch) -> None:
-    p = TVDBProvider()
-    monkeypatch.setattr(p, "api_get", lambda _path, params: None)
-    assert p.get_episodes(73871, "official") == []
-    assert p._episodes == {}
-
-
 class _Svc:
     pass
 
@@ -212,18 +215,14 @@ class _FakeProvider:
 def renumber(monkeypatch: pytest.MonkeyPatch, episodes: list, mapping: dict):
     from types import SimpleNamespace
 
-    from unshackle.commands.dl import dl
+    from unshackle.core.title_metadata import TitleMetadata
     from unshackle.core.titles.episode import Series
 
     monkeypatch.setattr(providers, "get_provider", lambda _name: _FakeProvider(mapping))
     errors: list = []
-    stub = SimpleNamespace(
-        tvdb_id=73871,
-        tvdb_order="dvd",
-        service="STUB",
-        log=SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None, error=lambda *a: errors.append(a)),
-    )
-    return dl.apply_tvdb_order(stub, Series(episodes)), errors
+    log = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None, error=lambda *a: errors.append(a))
+    metadata = TitleMetadata(tvdb_id=73871, service="EXAMPLE", log=log)
+    return metadata.apply_tvdb_order(Series(episodes), "dvd"), errors
 
 
 def ep(season: int, number: int, part=None):

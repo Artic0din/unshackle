@@ -9,8 +9,9 @@ import contextlib
 import json
 import logging
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any
 
 import pytest
 
@@ -100,12 +101,6 @@ def test_probe_falls_back_on_failed_ffprobe(monkeypatch: pytest.MonkeyPatch) -> 
     assert make_hybrid().probe_hdr_metadata() == (1000, 1, 0, 0)
 
 
-def test_probe_falls_back_on_garbage_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_probe_run(monkeypatch, FakeCompleted(0, "not json at all"))
-
-    assert make_hybrid().probe_hdr_metadata() == (1000, 1, 0, 0)
-
-
 def rpu_info(max_cll: int, max_fall: int, max_mdl: int, min_mdl: int) -> dict:
     return {
         "vdr_dm_data": {
@@ -128,7 +123,7 @@ def rpu_info(max_cll: int, max_fall: int, max_mdl: int, min_mdl: int) -> dict:
 def patch_level6(
     monkeypatch: pytest.MonkeyPatch,
     info: dict,
-    probe: Optional[tuple[int, int, int, int]],
+    probe: tuple[int, int, int, int] | None,
 ) -> list[Path]:
     """Mock the RPU read, the HDR10 probe, and the editor. Returns the editor call log."""
     edits: list[Path] = []

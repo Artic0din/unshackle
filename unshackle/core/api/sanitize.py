@@ -6,19 +6,23 @@ import json
 import re
 from collections.abc import Iterator
 from pathlib import PureWindowsPath
-from typing import Any, Optional
+from typing import Any
 
 MAX_CACHE_KEY_DEPTH = 8
-MAX_CACHE_PAYLOAD_DEPTH = 64
-MAX_SESSION_CACHE_KEYS = 64
+MAX_SESSION_CACHE_KEYS = 256
+MAX_SESSION_CACHE_BYTES = 16 * 1024 * 1024
 
 
-def sanitize_log(value: object) -> str:
-    """Sanitise a value for safe logging by removing newlines and control characters."""
-    return str(value).replace("\n", "").replace("\r", "").replace("\x00", "")
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+CONTROL_CHARS_BUT_LF = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
 
-def safe_cache_key(key: object) -> Optional[str]:
+def sanitize_log(value: object, keep_lines: bool = False) -> str:
+    """Remove control characters, and so ANSI escapes, from a value; newlines too unless ``keep_lines``."""
+    return (CONTROL_CHARS_BUT_LF if keep_lines else CONTROL_CHARS).sub("", str(value))
+
+
+def safe_cache_key(key: object) -> str | None:
     """Return a relative posix path for a peer-supplied cache key, or None if it escapes its directory.
 
     unshackle writes each cache key as ``<key>.json`` inside a fixed directory, and a key may
@@ -50,6 +54,7 @@ SAFE_PICKLE_TAGS = frozenset({"py/object", "py/type", "py/reduce", "py/tuple", "
 SAFE_PICKLE_TYPES = frozenset(
     {"datetime.datetime", "datetime.date", "datetime.time", "datetime.timedelta", "datetime.timezone"}
 )
+MAX_CACHE_PAYLOAD_DEPTH = 100
 
 
 def safe_cache_payload(text: str) -> bool:
@@ -63,19 +68,19 @@ def safe_cache_payload(text: str) -> bool:
         root = json.loads(text)
     except (ValueError, RecursionError):
         return False
-    stack: list[tuple[Iterator[Any], int]] = [(iter((root,)), 1)]
+    # one iterator per open container, so memory follows the payload's depth and not its width
+    stack: list[tuple[Iterator[Any], int]] = [(iter((root,)), 0)]
     while stack:
-        values, depth = stack[-1]
+        nodes, depth = stack[-1]
         try:
-            node = next(values)
+            node = next(nodes)
         except StopIteration:
             stack.pop()
             continue
         if depth > MAX_CACHE_PAYLOAD_DEPTH:
             return False
-        child_depth = depth + 1
         if isinstance(node, list):
-            stack.append((iter(node), child_depth))
+            stack.append((iter(node), depth + 1))
         elif isinstance(node, dict):
             for key, value in node.items():
                 if key.startswith("py/") and key not in SAFE_PICKLE_TAGS:
@@ -86,5 +91,5 @@ def safe_cache_payload(text: str) -> bool:
                     isinstance(value, list) and value and isinstance(value[0], dict) and value[0].keys() == {"py/type"}
                 ):
                     return False
-            stack.append((iter(node.values()), child_depth))
+            stack.append((iter(node.values()), depth + 1))
     return True

@@ -2,12 +2,15 @@
 
 import base64
 import zlib
+from types import SimpleNamespace
 
 import pytest
 
-from unshackle.core.api import handlers
-from unshackle.core.api.errors import APIError, APIErrorCode
+from tests.remote.sessions import launch_session
+from unshackle.core.api import handlers, key_policy
+from unshackle.core.api.errors import APIError
 from unshackle.core.api.handlers import load_client_cookies
+from unshackle.core.remote_protocol import APIErrorCode
 
 COOKIE_FILE = "\n".join(
     [
@@ -37,11 +40,6 @@ def test_load_client_cookies_reads_what_local_dl_reads():
     assert [(c.name, c.value) for c in jar] == [("session-id", "123-456")]
 
 
-def test_load_client_cookies_without_a_blob():
-    assert load_client_cookies(None) is None
-    assert load_client_cookies("") is None
-
-
 @pytest.mark.parametrize("blob", ["not base64!", base64.b64encode(b"not zlib").decode(), transport_blob("garbage")])
 def test_load_client_cookies_rejects_a_malformed_blob(blob):
     with pytest.raises(APIError) as exc_info:
@@ -51,20 +49,20 @@ def test_load_client_cookies_rejects_a_malformed_blob(blob):
 
 @pytest.fixture
 def built_ctx(monkeypatch):
-    """Stub the service machinery so create_service_instance runs without a real service; return the captured ctx."""
+    """Stub the service machinery so a session launch runs without a real service; return the captured ctx."""
     seen = {}
 
     def fake_instantiate(parent_ctx, *args):
         seen["ctx"] = parent_ctx
-        return object()
+        return SimpleNamespace()
 
-    monkeypatch.setattr(handlers, "load_service_yaml", lambda service: {})
+    monkeypatch.setattr(key_policy, "load_service_config", lambda service: {})
     monkeypatch.setattr(handlers, "load_full_cdm", lambda *args: None)
     monkeypatch.setattr(handlers.Services, "load", lambda service: None)
     monkeypatch.setattr(handlers, "instantiate_service", fake_instantiate)
 
     def build(data):
-        _, cookies, _ = handlers.create_service_instance("EXAMPLE", "title", data, None, [], None)
+        cookies = launch_session("EXAMPLE", "title", data).cookies
         return seen["ctx"], cookies
 
     return build

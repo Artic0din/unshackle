@@ -8,7 +8,6 @@ the fallback for a track that declares no KID.
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,7 +17,8 @@ from uuid import UUID
 import click
 from pywidevine.pssh import PSSH
 
-from unshackle.commands.dl import dl
+from tests.core.key_resolver import install_batch
+from tests.core.test_export import make_writer, written
 from unshackle.core.drm import ClearKey, Widevine
 from unshackle.core.drm.key_args import ZERO_KID
 from unshackle.core.import_service import ImportService
@@ -85,13 +85,11 @@ def write_export(tmp_path: Path, kids: bool = True) -> Path:
     for track in DASH.from_text(MPD, MPD_URL).to_tracks(language="en"):
         title.tracks.add(track)
     title.tracks.manifest_url = MPD_URL
-    runner = dl.__new__(dl)
-    runner.service = "EXAMPLE"
-    runner.log = logging.getLogger("download")
-    export = tmp_path / "export.json"
+    writer = make_writer(tmp_path)
     drm = {"video": widevine(VIDEO_KID, VIDEO_KEY), "en": widevine(AUDIO_KID, AUDIO_KEY)}
     for track in [*title.tracks.videos, *title.tracks.audio]:
-        runner.write_export(export, title, track, drm.get(label(track)))
+        writer.record(title, track, drm.get(label(track)))
+    export = written(writer)
     if not kids:
         doc = json.loads(export.read_text(encoding="utf8"))
         for row in doc["titles"][0]["tracks"]:
@@ -120,7 +118,7 @@ def keys_by_track(svc: ImportService) -> dict[str, dict[UUID, str]]:
     movie = next(iter(svc.get_titles()))
     with patch.object(DASH, "from_url", side_effect=lambda url, session=None, **kw: DASH.from_text(MPD, url)):
         movie.tracks = svc.get_tracks(movie)
-    svc.resolve_server_keys(movie)
+    install_batch(svc, movie)
     return {label(t): dict(t.drm[0].content_keys) for t in [*movie.tracks.videos, *movie.tracks.audio]}
 
 
@@ -220,13 +218,11 @@ def hls_import(
     for track in HLS.from_text(HLS_MASTER, HLS_URL).to_tracks(language="en"):
         title.tracks.add(track)
     title.tracks.manifest_url = HLS_URL
-    runner = dl.__new__(dl)
-    runner.service = "EXAMPLE"
-    runner.log = logging.getLogger("download")
-    export = tmp_path / "export.json"
+    writer = make_writer(tmp_path)
     drm = {"video": widevine(VIDEO_KID, VIDEO_KEY), "en": audio_drm, "es": subtitle_drm}
     for track in [*title.tracks.videos, *title.tracks.audio, *title.tracks.subtitles]:
-        runner.write_export(export, title, track, drm.get(label(track)))
+        writer.record(title, track, drm.get(label(track)))
+    export = written(writer)
     if not kids:
         doc = json.loads(export.read_text(encoding="utf8"))
         for row in doc["titles"][0]["tracks"]:
@@ -235,7 +231,7 @@ def hls_import(
     svc = import_service(export)
     movie = next(iter(svc.get_titles()))
     movie.tracks = svc.get_tracks(movie)
-    svc.resolve_server_keys(movie)
+    install_batch(svc, movie)
     return {label(t): t.drm for t in movie.tracks}
 
 
@@ -273,6 +269,6 @@ def test_a_track_whose_drm_holds_its_own_key_is_left_alone() -> None:
         patch.object(ImportService, "exported_kids", return_value=[VIDEO_KID.hex]),
         patch.object(ImportService, "exported_keys", return_value={VIDEO_KID: VIDEO_KEY}),
     ):
-        svc.resolve_server_keys(cast(Any, title))
+        install_batch(svc, cast(Any, title))
 
     assert isinstance(track.drm[0], ClearKey)

@@ -1,22 +1,30 @@
-"""A multi-period DASH manifest must fetch and probe the init segment of the first content
-period only.
+"""A multi-period DASH manifest must probe the KID of the first content period's init only.
 
 ``DASH.download_track`` keeps the init data and the KID of period 0 and discards them for
-every later period, so a request and an FFprobe process per extra period gain nothing. The
-``SegmentBase`` form is the exception: its ``media_range`` is built from ``len(init_data)``,
-so the request stays for every period and only the probe is dropped.
+every later period, so an FFprobe process per extra period gains nothing. Later inits are
+still fetched for a track with no DRM, to prove they stay clear, and for the ``SegmentBase``
+form, whose ``media_range`` is built from ``len(init_data)``.
 """
 
 from __future__ import annotations
 
+import io
+import sys
 import threading
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 import requests
+from pywidevine.pssh import PSSH
 
+from tests.core.test_dash_clear_pssh import pssh_without_kid, tenc_without_kid
+from unshackle.core import binaries
 from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY
+from unshackle.core.drm import Widevine
 from unshackle.core.manifests import DASH
 from unshackle.core.tracks.track import DownloadContext, Track
 from unshackle.core.utils.xml import load_xml
@@ -26,7 +34,10 @@ INIT_LEN = 100
 
 
 class _Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def do_HEAD(self):
+        self.do_GET(head=True)
+
+    def do_GET(self, head=False):
         server = self.server
         rng = self.headers.get("Range")
         with server.lock:
@@ -47,7 +58,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if not head:
+            self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -147,25 +159,27 @@ def make_ctx(tmp_path):
     )
 
 
-def test_segment_template_init_is_fetched_once_for_two_periods(server, probes, licence_only, tmp_path):
+def test_segment_template_clear_track_fetches_each_init_but_probes_once(server, probes, licence_only, tmp_path):
     track = make_track(template_mpd(server), server)
 
     DASH.download_track(track, make_ctx(tmp_path))
 
     # both periods contributed a segment, so period 1 was parsed, not skipped
     assert len(track.data["dash"]["segment_durations"]) == 2
+    # a clear track fetches the later init to prove it stays clear
+    assert [path for path, _ in server.requests] == ["/p0/init.bin", "/p1/init.bin"]
+    assert len(probes) == 1
+
+
+def test_segment_template_track_with_drm_fetches_only_the_first_init(server, probes, licence_only, tmp_path):
+    track = make_track(template_mpd(server), server)
+    track.drm = [Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[UUID(int=1)]))]
+    ctx = make_ctx(tmp_path)
+    ctx.license_widevine = lambda *a, **kw: None
+
+    DASH.download_track(track, ctx)
+
     assert [path for path, _ in server.requests] == ["/p0/init.bin"]
-    assert len(probes) == 1
-
-
-def test_segment_base_keeps_each_request_but_probes_once(server, probes, licence_only, tmp_path):
-    track = make_track(base_mpd(server), server)
-
-    DASH.download_track(track, make_ctx(tmp_path))
-
-    # media_range needs the init bytes of every period, so every period keeps its request
-    assert [path for path, _ in server.requests] == ["/p0.mp4", "/p1.mp4"]
-    assert len(probes) == 1
 
 
 def test_segment_base_range_survives_a_skipped_probe(server, probes):
@@ -211,3 +225,56 @@ def test_segment_template_can_fetch_later_init_without_probing_kid(server, probe
     assert init_data == MEDIA[:INIT_LEN]
     assert track_kid is None
     assert not probes
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["init-before-index", "head-of-file"])
+def test_clear_first_period_does_not_hide_encryption_in_a_later_single_file(
+    server, probes, licence_only, tmp_path, monkeypatch, indexed
+):
+    clear_init, encrypted_init = pssh_without_kid(), pssh_without_kid() + tenc_without_kid()
+    server.routes["/p0.mp4"] = clear_init + MEDIA
+    server.routes["/p1.mp4"] = encrypted_init + (MEDIA if indexed else b"")
+    index = f' indexRange="{len(encrypted_init)}-{len(encrypted_init) + 99}"' if indexed else ""
+    mpd = base_mpd(server).replace(f'range="0-{INIT_LEN - 1}"', f'range="0-{len(clear_init) - 1}"', 1)
+    mpd = mpd.replace(
+        f"""<SegmentBase>
+          <Initialization range="0-{INIT_LEN - 1}"/>
+        </SegmentBase>""",
+        f"<SegmentBase{index}/>",
+    )
+    monkeypatch.setattr(binaries, "FFProbe", Path(sys.executable))
+
+    with pytest.raises(Widevine.Exceptions.KIDNotFound):
+        DASH.download_track(make_track(mpd, server), make_ctx(tmp_path))
+
+
+class Raw(io.BytesIO):
+    """The body of a streamed response, which records the release of its connection."""
+
+    released = False
+
+    def release_conn(self) -> None:
+        self.released = True
+
+
+def test_a_segment_base_init_request_that_fails_closes_its_response():
+    """A streamed response holds its connection until it is closed."""
+    response = requests.Response()
+    response.status_code = 404
+    response.raw = raw = Raw()
+    tree = load_xml(base_mpd(SimpleNamespace(server_address=("127.0.0.1", 9))).encode())
+    period = tree.find("Period")
+    aset = period.find("AdaptationSet")
+
+    with pytest.raises(requests.HTTPError, match="404"):
+        DASH.get_period_segments(
+            period,
+            aset,
+            aset.find("Representation"),
+            tree,
+            Track(url="http://127.0.0.1:9/", language="en"),
+            "http://127.0.0.1:9/manifest.mpd",
+            SimpleNamespace(get=lambda url, **kwargs: response),
+        )
+
+    assert (raw.closed, raw.released) == (True, True)

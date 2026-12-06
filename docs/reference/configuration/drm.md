@@ -22,7 +22,8 @@ licenses the remote session.
 On a server, an API key can replace the entry for a service with its own (see
 [`serve`](services.md#serve)).
 With only the top-level `default` entry, the server CDM licenses when the API key has it. Set
-`server_cdm: true` on the server entry to keep a per-service entry for local runs only. See
+`server_cdm: true` on the server entry to keep a per-service entry for local runs only. Its device
+then licenses only a track that the server refuses or fails to license. See
 [`remote_services`](services.md#remote_services).
 
 ```yaml
@@ -57,7 +58,8 @@ does not set the order.
 On a server, an entry that holds `widevine` and `playready` gives a remote session the server CDM
 of the DRM system of the client's local CDM. The service then makes its manifest for that system,
 so the client's vault keys and its own device apply to the tracks. A client with no local CDM gets
-the device that the entry lists first.
+the device that the entry lists first. A service option that runs the remote session on the server's
+device, such as a server-identity flag, always gets the device that the entry lists first.
 
 A quality key can also hold a dict of `widevine` / `playready` devices, and so can the
 top-level `default` entry:
@@ -79,7 +81,9 @@ needs a device for each system from one of these shapes.
 unshackle finds the resolved name in [`remote_cdm`](#remote_cdm) by `name` first. If no entry
 matches, unshackle loads it as a local device file, in this order: `<name>.prd` in
 `directories.prds`, `<name>.prd` in `directories.wvds`, then `<name>.wvd` in
-`directories.wvds`.
+`directories.wvds`, then a device file of a DRM plugin, `<name><suffix>` in `directories.wvds` or
+`directories.prds`, then in the device files of the plugin. A service that needs a plugin device gets
+the default device of the plugin when its entry names no device of that system.
 
 ## `remote_cdm`
 
@@ -91,7 +95,7 @@ A list of remote CDM definitions. unshackle matches each entry by its `name` (re
 | `type` | Backend | Key fields |
 |--------|---------|-----------|
 | `decrypt_labs` | Decrypt Labs KeyXtractor | `host`, `device_name`, `secret` ([fields](#remote-cdm-decrypt-labs)) |
-| `custom_api` | Fully YAML-configurable remote API | `host` (required), `device`, `auth`, `endpoints`, `request_mapping`, `response_mapping`, `caching`, `timeout` ([fields](#remote-cdm-custom-api)) |
+| `custom_api` | Fully YAML-configurable remote API | `host` (required), `device`, `auth`, `endpoints`, `request_mapping`, `response_mapping`, `timeout` ([fields](#remote-cdm-custom-api)) |
 | *(none)*, `Device Type: PLAYREADY` | pyplayready `RemoteCdm` | `host`, `secret`, `device_name`, `security_level` (default 3000) |
 | *(none)*, otherwise | pywidevine `RemoteCdm` | `host`, `secret`, `device_name`, `device_type`, `system_id`, `security_level` (default 3000) |
 
@@ -148,7 +152,6 @@ unshackle uses PlayReady mode when `device_type` is `PLAYREADY` or `device_name`
 | `endpoints` | dict | `get_request` and `decrypt_response`, each `{path, method, timeout}` |
 | `request_mapping` | dict | Per endpoint: `param_names`, `static_params`, `conditional_params`, `transforms`, `nested_params`, `exclude_params` |
 | `response_mapping` | dict | Per endpoint: `fields`, `transforms`, `response_types`, `success_conditions`, `error_fields`, `key_fields` |
-| `caching` | dict | `enabled`, `use_vaults`, `check_cached_first` |
 | `legacy` | dict | Legacy mode options. |
 | `timeout` | int | Default `30`. Request timeout in seconds. |
 
@@ -193,6 +196,11 @@ unshackle decrypts a stereoscopic 3D (MV-HEVC) track with mp4decrypt whatever th
 shaka-packager refuses its Dolby Vision configuration (version 3), and before v3.5.0 it also drops
 the boxes of the second view.
 
+unshackle also uses mp4decrypt, whatever this setting says, for a fragmented track whose first
+`moof` gives a base data offset in its `tfhd` or has a `trun` with no data offset, as
+`MP4Box -frag` writes. shaka-packager reads every sample offset from the start of the `moof`, so
+it writes noise for such a track.
+
 mp4decrypt finds a content key by the KID in the first `sinf` box of the track. When that box
 has no CENC `tenc` (for example, a PIFF `sinf` before the CENC one), unshackle also gives
 mp4decrypt the content key of that KID by track ID. When mp4decrypt copies a track through
@@ -217,7 +225,7 @@ retry needs shaka-packager installed.
 
 - **Type:** positive `int` &nbsp;·&nbsp; **Default:** unset (no limit)
 
-The most mp4decrypt, shaka-packager and MonaLisa decryptions that run at the same time.
+The most mp4decrypt and shaka-packager decryptions that run at the same time.
 The limit covers whole-file and per-segment decryption, and it is shared by every unshackle
 process that uses the same temp directory, so concurrent `serve` jobs count against one limit.
 It also caps the threads of [`decrypt_segments`](#decrypt_segments).
@@ -247,12 +255,36 @@ tracks that use one init segment, one `EXT-X-KEY` and no `EXT-X-DISCONTINUITY`. 
 track keeps the whole-file decryption, and so does a track whose init segment mp4decrypt
 cannot key by KID when no content key has that KID.
 
-!!! note "No resume"
+A DRM plugin that decrypts each segment does so as the segments arrive, whatever this option
+and `decryption` say, on an HLS track with no `EXT-X-DISCONTINUITY`. The plugin then runs its
+fix on the merged file once.
 
-    A track that decrypts segment by segment always downloads from the start.
-    [`continue_downloads`](download.md#continue_downloads) cannot reuse its segments, because a reused segment
-    is already decrypted.
+With [`continue_downloads`](download.md#continue_downloads) on, a failed track keeps its
+decrypted segments, and the next download reuses them when it has the same content key.
 
 ```yaml
 decrypt_segments: true
+```
+
+## `verify_keys_before_download`
+
+- **Type:** `bool` &nbsp;·&nbsp; **Default:** `false`
+
+Checks a content key that a key vault gave on one encrypted fragment before the rest of the
+track downloads. After the licence step, a DASH track, or an HLS track with one init segment,
+no discontinuity and one encrypted span, with or without a clear lead or tail, downloads its
+init segment and up to 4 of its first media segments, all from the first period of a DASH track. unshackle decrypts the first one that holds encrypted samples and FFmpeg decodes it. A segment of a clear lead never counts as a pass:
+when none of those segments is encrypted, the check gives no verdict and the download goes on.
+
+A content key that fails is flagged as in the [decode check](../../guide/vaults.md), and the
+remaining vaults and then the CDM are asked for the content key before the download starts. This
+also protects [`decrypt_segments`](#decrypt_segments), which keeps no ciphertext to retry with.
+Content keys from a licence are not checked here, except on a FairPlay-only track that the FairPlay
+bridge licensed: a licence content key of that track that fails is flagged and stops the track before
+the download, with the error the check after the download gives. When a failed segment holds both kinds
+of content key, the vault keys are replaced first. The check after the download still runs.
+The check needs FFmpeg; without it, or when a segment cannot be fetched or decrypted, nothing is checked.
+
+```yaml
+verify_keys_before_download: true
 ```

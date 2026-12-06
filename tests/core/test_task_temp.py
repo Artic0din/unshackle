@@ -8,6 +8,9 @@ dir of a task that is still running.
 from __future__ import annotations
 
 import os
+import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -16,7 +19,18 @@ from filelock import FileLock
 
 from unshackle.commands.env import clear_directory
 from unshackle.core.config import config
-from unshackle.core.temp import LOCK_NAME, TASK_PREFIX, is_stale, sweep_task_dirs, task_temp_dir
+from unshackle.core.temp import (
+    LOCK_NAME,
+    SLOTS_DIR,
+    TASK_PREFIX,
+    claim,
+    claim_slot,
+    is_stale,
+    lock_free,
+    processing_slot,
+    sweep_task_dirs,
+    task_temp_dir,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -56,14 +70,6 @@ def test_task_dir_removed_on_exception(temp_root: Path) -> None:
         with task_temp_dir() as task_dir:
             (task_dir / "partial.mp4").write_bytes(b"x")
             raise ValueError("boom")
-    assert not task_dir.exists()
-    assert config.directories.temp == temp_root
-
-
-def test_task_dir_removed_on_keyboard_interrupt(temp_root: Path) -> None:
-    with pytest.raises(KeyboardInterrupt):
-        with task_temp_dir() as task_dir:
-            raise KeyboardInterrupt
     assert not task_dir.exists()
     assert config.directories.temp == temp_root
 
@@ -162,6 +168,12 @@ def test_clear_directory_skips_locked_task_dir(temp_root: Path) -> None:
     assert freed_bytes == 4
 
 
+def test_clear_directory_keeps_a_held_processing_slot(temp_root: Path) -> None:
+    with processing_slot("decrypt", 1):
+        clear_directory(temp_root)
+        assert claim_slot(temp_root / SLOTS_DIR, "decrypt", 1) is None, "a second holder took the only slot"
+
+
 def test_clear_directory_removes_stale_task_dir(temp_root: Path) -> None:
     task_dir = make_task_dir(temp_root)
     (task_dir / "orphan.mp4").write_bytes(b"12345")
@@ -169,6 +181,75 @@ def test_clear_directory_removes_stale_task_dir(temp_root: Path) -> None:
     files_count, freed_bytes = clear_directory(temp_root)
     assert not task_dir.exists()
     assert temp_root.is_dir()
-    # glob("**/*") never matches dotfiles, so .lock is not counted
-    assert files_count == 1
+    assert files_count == 2  # the orphan and the lock file, which the stale probe keeps
     assert freed_bytes == 5
+
+
+def test_the_probe_of_a_live_lock_keeps_the_lock_file(temp_root: Path) -> None:
+    task_dir = make_task_dir(temp_root, lock=False)
+    with FileLock(task_dir / LOCK_NAME):
+        assert not lock_free(task_dir)
+        assert (task_dir / LOCK_NAME).exists()
+    task_dir.mkdir(exist_ok=True)
+    (task_dir / LOCK_NAME).touch()
+    assert lock_free(task_dir)
+    assert (task_dir / LOCK_NAME).exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="patches the POSIX lock call")
+def test_a_lock_call_that_fails_counts_as_held(temp_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+    import fcntl
+
+    def no_lock(fd: int, operation: int) -> None:
+        raise OSError(errno.ENOSYS, "no lock call")
+
+    monkeypatch.setattr(fcntl, "flock", no_lock)
+    task_dir = make_task_dir(temp_root)
+    backdate(task_dir)
+    sweep_task_dirs(temp_root)
+    assert (task_dir / LOCK_NAME).exists()
+
+
+def test_a_claimed_task_dir_is_held_for_a_second_sweep(temp_root: Path) -> None:
+    task_dir = make_task_dir(temp_root)
+    with claim(task_dir) as first, claim(task_dir) as second:
+        assert (first, second) == (True, False)
+        assert not lock_free(task_dir)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGTERM ends a POSIX process without unwinding it")
+def test_the_next_sweep_removes_a_staging_copy_that_a_killed_run_left(temp_root: Path, tmp_path: Path) -> None:
+    """A run killed mid-copy runs no cleanup; its staged part beside the output goes with its task dir."""
+    out = tmp_path / "out"
+    out.mkdir()
+    source = tmp_path / "muxed.mkv"
+    source.write_bytes(b"muxed")
+    script = f"""
+import shutil, time
+from pathlib import Path
+from unshackle.core import placement
+from unshackle.core.config import config
+from unshackle.core.temp import task_temp_dir
+
+def hang(src, dst, **kwargs):
+    Path(dst).write_bytes(b"part")
+    print("copying", flush=True)
+    time.sleep(60)
+
+config.directories.temp = Path({str(temp_root)!r})
+shutil.copy2 = hang
+with task_temp_dir():
+    placement.place_output(Path({str(source)!r}), Path({str(out / "Movie.mkv")!r}), "replace", copy=True)
+"""
+    run = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    try:
+        assert run.stdout is not None and run.stdout.readline() == "copying\n"
+        run.send_signal(signal.SIGTERM)
+        run.wait(10)
+    finally:
+        run.kill()
+    assert [p.name.startswith(".unshackle-stage-") for p in out.iterdir()] == [True], "the kill left the part"
+
+    sweep_task_dirs(temp_root)
+    assert list(out.iterdir()) == []

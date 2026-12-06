@@ -8,18 +8,22 @@ stubbing the route table for selected paths.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections import Counter, defaultdict
 
+import click
 import pytest
 from aiohttp import web
 
-from unshackle.core.api import routes
+from unshackle.core.api import cdm_devices, routes
 from unshackle.core.api.compression import compression_middleware
-from unshackle.core.api.errors import APIError, APIErrorCode
-from unshackle.core.api.routes import api_handler, cors_middleware, heartbeat, setup_routes
+from unshackle.core.api.errors import APIError
+from unshackle.core.api.routes import api_handler, cors_middleware, setup_routes
+from unshackle.core.config import config
+from unshackle.core.remote_protocol import APIErrorCode
 
 pytestmark = pytest.mark.unit
+
+ABOVE_APP_LIMIT = 2 * 1024 * 1024
 
 
 @pytest.fixture
@@ -71,32 +75,26 @@ def test_service_details_reports_pairing_auth_method(monkeypatch: pytest.MonkeyP
     assert routes.service_details("PAIRED")["auth_methods"] == ["pairing"]
 
 
-def test_setup_routes_full_mode_wires_all_endpoints(make_app) -> None:
-    app = make_app(remote_only=False)
-    paths = collect_paths(app)
-    expected = {
-        ("GET", "/api/health"),
-        ("GET", "/api/services"),
-        ("POST", "/api/search"),
-        ("POST", "/api/list-titles"),
-        ("POST", "/api/list-tracks"),
-        ("POST", "/api/download"),
-        ("GET", "/api/download/jobs"),
-        ("GET", "/api/download/jobs/{job_id}"),
-        ("DELETE", "/api/download/jobs/{job_id}"),
-        ("POST", "/api/download/jobs/{job_id}/input"),
-        ("POST", "/api/session/create"),
-        ("GET", "/api/session/{session_id}/titles"),
-        ("POST", "/api/session/{session_id}/tracks"),
-        ("POST", "/api/session/{session_id}/segments"),
-        ("POST", "/api/session/{session_id}/license"),
-        ("GET", "/api/session/{session_id}/logs"),
-        ("GET", "/api/session/{session_id}/prompt"),
-        ("POST", "/api/session/{session_id}/prompt"),
-        ("GET", "/api/session/{session_id}"),
-        ("DELETE", "/api/session/{session_id}"),
-    }
-    assert expected.issubset(set(paths))
+def test_service_details_reports_only_static_option_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    mode = click.Option(["--mode"], flag_value="example-mode", default=True)
+
+    class DemoService:
+        AUTH_METHODS = ("pairing",)
+        cli = click.Command(
+            "demo",
+            params=[
+                click.Option(["--movie"], is_flag=True),
+                click.Option(["--format"]),
+                click.Option(["--dynamic"], default=lambda: pytest.fail("API must not call option defaults")),
+                mode,
+            ],
+        )
+
+    monkeypatch.setattr(routes.Services, "load", lambda tag: DemoService)
+    monkeypatch.setattr(routes, "SERVICE_DETAILS", {})
+
+    defaults = {option["name"]: option["default"] for option in routes.service_details("DEMO")["cli_params"]}
+    assert defaults == {"movie": False, "format": None, "dynamic": None, "mode": mode.default}
 
 
 def test_setup_routes_remote_only_excludes_list_and_download(make_app) -> None:
@@ -116,9 +114,6 @@ def test_setup_routes_remote_only_excludes_list_and_download(make_app) -> None:
         ("POST", "/api/session/{session_id}/tracks"),
         ("POST", "/api/session/{session_id}/segments"),
         ("POST", "/api/session/{session_id}/license"),
-        ("GET", "/api/session/{session_id}/logs"),
-        ("GET", "/api/session/{session_id}/prompt"),
-        ("POST", "/api/session/{session_id}/prompt"),
         ("GET", "/api/session/{session_id}"),
         ("DELETE", "/api/session/{session_id}"),
     }
@@ -147,66 +142,6 @@ async def test_api_handler_maps_apierror(aiohttp_client) -> None:
     assert body["details"] == {"x": 1}
 
 
-async def test_heartbeat_keeps_slow_request_alive(aiohttp_client, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A fast route answers unchanged; a slow one streams newlines, then its body, and a late error arrives as 200."""
-    monkeypatch.setattr(routes, "HEARTBEAT_INTERVAL", 0.05)
-
-    @heartbeat
-    async def fast(request: web.Request) -> web.Response:
-        return web.json_response({"x": 1}, status=201)
-
-    @heartbeat
-    async def slow(request: web.Request) -> web.Response:
-        await asyncio.sleep(0.2)
-        return web.json_response({"titles": [1]})
-
-    @heartbeat
-    async def slow_fail(request: web.Request) -> web.Response:
-        await asyncio.sleep(0.2)
-        raise APIError(APIErrorCode.SERVICE_ERROR, "late")
-
-    app = web.Application()
-    app["debug_api"] = False
-    app.router.add_get("/fast", fast)
-    app.router.add_get("/slow", slow)
-    app.router.add_get("/slow_fail", slow_fail)
-    client = await aiohttp_client(app)
-
-    resp = await client.get("/fast")
-    assert resp.status == 201 and await resp.json() == {"x": 1}
-
-    resp = await client.get("/slow")
-    text = await resp.text()
-    assert resp.status == 200 and text.startswith("\n") and json.loads(text) == {"titles": [1]}
-    assert resp.headers["X-Accel-Buffering"] == "no"
-
-    resp = await client.get("/slow_fail")
-    body = json.loads(await resp.text())
-    assert resp.status == 200 and body["status"] == "error" and body["error_code"] == "SERVICE_ERROR"
-
-
-@pytest.mark.parametrize("delay", [0, 0.2])
-async def test_heartbeat_answers_a_service_exit_and_keeps_serving(
-    aiohttp_client, monkeypatch: pytest.MonkeyPatch, delay: float
-) -> None:
-    """A SystemExit inside the heartbeat task becomes a SERVICE_ERROR instead of stopping the event loop."""
-    monkeypatch.setattr(routes, "HEARTBEAT_INTERVAL", 0.05)
-
-    @heartbeat
-    async def exits(request: web.Request) -> web.Response:
-        await asyncio.sleep(delay)
-        raise SystemExit(1)
-
-    app = web.Application()
-    app["debug_api"] = False
-    app.router.add_get("/exits", api_handler(exits))
-    client = await aiohttp_client(app)
-
-    for _ in range(2):
-        resp = await client.get("/exits")
-        assert json.loads(await resp.text())["error_code"] == "SERVICE_ERROR"
-
-
 async def test_unguarded_route_answers_a_service_exit(aiohttp_client) -> None:
     async def exits(request: web.Request) -> web.Response:
         raise SystemExit(1)
@@ -218,31 +153,6 @@ async def test_unguarded_route_answers_a_service_exit(aiohttp_client) -> None:
     for _ in range(2):
         resp = await client.get("/exits")
         assert resp.status == 422 and (await resp.json())["error_code"] == "SERVICE_ERROR"
-
-
-async def test_heartbeat_late_error_counts_as_rejected(aiohttp_client, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stats count a late failure by its real status and the bytes the stream sent (with framing), not as an empty 200."""
-    from unshackle.core.api.stats import stats, stats_middleware
-
-    monkeypatch.setattr(routes, "HEARTBEAT_INTERVAL", 0.05)
-    monkeypatch.setattr(stats, "keys", {})
-    monkeypatch.setattr(stats, "errors", defaultdict(Counter))
-
-    @heartbeat
-    async def slow_fail(request: web.Request) -> web.Response:
-        await asyncio.sleep(0.2)
-        raise APIError(APIErrorCode.SERVICE_ERROR, "late")
-
-    app = web.Application(middlewares=[stats_middleware])
-    app["debug_api"] = False
-    app.router.add_get("/slow_fail", slow_fail)
-    client = await aiohttp_client(app)
-
-    resp = await client.get("/slow_fail")
-    sent = len(await resp.read())
-    (entry,) = stats.keys.values()
-    assert resp.status == 200 and entry.rejected == 1 and entry.bytes_out >= sent > 0
-    assert stats.errors == {"-": {"SERVICE_ERROR": 1}}
 
 
 @pytest.mark.usefixtures("example_service")
@@ -272,32 +182,6 @@ async def test_error_is_counted_by_service_and_logged_with_its_ref(
     assert f"Error ref {body['ref']}: SERVICE_ERROR 422 POST /fail service={counted_as}" in caplog.text
 
 
-async def test_heartbeat_client_disconnect_is_quiet(
-    aiohttp_client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A client that leaves during the heartbeat logs no traceback, and the work runs to the end."""
-    monkeypatch.setattr(routes, "HEARTBEAT_INTERVAL", 0.02)
-    finished = asyncio.Event()
-
-    @heartbeat
-    async def slow(request: web.Request) -> web.Response:
-        await asyncio.sleep(0.3)
-        finished.set()
-        return web.json_response({})
-
-    app = web.Application()
-    app["debug_api"] = False
-    app.router.add_get("/slow", slow)
-    client = await aiohttp_client(app)
-
-    resp = await client.get("/slow")
-    await resp.content.read(1)
-    resp.close()
-    await asyncio.wait_for(finished.wait(), 2)
-    await asyncio.sleep(0.1)
-    assert "Error handling request" not in caplog.text
-
-
 async def test_cors_preflight_returns_headers(make_app, aiohttp_client) -> None:
     app = make_app(remote_only=True)
     client = await aiohttp_client(app)
@@ -306,16 +190,6 @@ async def test_cors_preflight_returns_headers(make_app, aiohttp_client) -> None:
     assert resp.headers["Access-Control-Allow-Origin"] == "*"
     assert "GET" in resp.headers["Access-Control-Allow-Methods"]
     assert "X-Secret-Key" in resp.headers["Access-Control-Allow-Headers"]
-
-
-async def test_health_endpoint_responds_ok(make_app, aiohttp_client) -> None:
-    app = make_app(remote_only=True)
-    client = await aiohttp_client(app)
-    resp = await client.get("/api/health")
-    assert resp.status == 200
-    body = await resp.json()
-    assert body["status"] == "ok"
-    assert "version" in body
 
 
 async def test_every_response_carries_a_generic_server_header(make_app, aiohttp_client) -> None:
@@ -336,18 +210,52 @@ async def test_every_response_carries_a_generic_server_header(make_app, aiohttp_
 
 
 async def test_services_load_errors_go_to_the_admin_key_only(
-    make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch
+    make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch, example_service: None
 ) -> None:
     from unshackle.core import services as services_module
+    from unshackle.core.api import routes
     from unshackle.core.config import config
 
     monkeypatch.setattr(services_module, "LOAD_ERRORS", ["BAD: failed to import - ImportError: boom"])
+    monkeypatch.setattr(routes, "service_catalogue", lambda tags: {tag: {"tag": tag} for tag in tags})
     monkeypatch.setattr(config, "serve", {"api_secret": "admin", "users": {"user": {"services": ["EXAMPLE"]}}})
     client = await aiohttp_client(make_app(remote_only=True))
     user = await (await client.get("/api/services", headers={"X-Secret-Key": "user"})).json()
     admin = await (await client.get("/api/services", headers={"X-Secret-Key": "admin"})).json()
     assert user["load_errors"] == []
     assert admin["load_errors"] == ["BAD: failed to import - ImportError: boom"]
+
+
+@pytest.mark.parametrize(
+    "path", ["/api/maintenance/clear-cache", "/api/maintenance/clear-temp", "/api/maintenance/refresh-services"]
+)
+async def test_maintenance_needs_an_admin_key(make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch, path) -> None:
+    from unshackle.commands import env
+    from unshackle.core import services as services_module
+    from unshackle.core.config import config
+
+    monkeypatch.setattr(env, "clear_directory", lambda path: (0, 0))
+    monkeypatch.setattr(services_module, "refresh_and_reload", lambda busy: [])
+    monkeypatch.setattr(config, "serve", {"api_secret": "admin", "users": {"user": {}, "boss": {"admin": True}}})
+    client = await aiohttp_client(make_app())
+    user = await client.post(path, headers={"X-Secret-Key": "user"})
+    assert user.status == 403
+    assert (await user.json())["error_code"] == "FORBIDDEN"
+    for key in ("admin", "boss"):
+        assert (await client.post(path, headers={"X-Secret-Key": key})).status == 200, key
+
+
+async def test_config_sends_directories_to_an_admin_key_only(
+    make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unshackle.core.config import config
+
+    monkeypatch.setattr(config, "serve", {"api_secret": "admin", "users": {"user": {}}})
+    client = await aiohttp_client(make_app())
+    user = await (await client.get("/api/config", headers={"X-Secret-Key": "user"})).json()
+    admin = await (await client.get("/api/config", headers={"X-Secret-Key": "admin"})).json()
+    assert "directories" not in user["config"]
+    assert set(admin["config"]["directories"]) == {"downloads", "temp", "cache"}
 
 
 async def test_health_needs_an_api_key(make_app, aiohttp_client) -> None:
@@ -358,15 +266,6 @@ async def test_health_needs_an_api_key(make_app, aiohttp_client) -> None:
     assert (await client.get("/api/health", headers={"X-Secret-Key": "good-key"})).status == 200
 
 
-async def test_auth_middleware_rejects_missing_key(make_app, aiohttp_client) -> None:
-    app = make_app(remote_only=True, with_auth_middleware=True)
-    client = await aiohttp_client(app)
-    resp = await client.get("/api/session/abc")
-    assert resp.status == 401
-    body = await resp.json()
-    assert "Secret Key" in body["message"]
-
-
 async def test_auth_middleware_rejects_invalid_key(make_app, aiohttp_client) -> None:
     app = make_app(remote_only=True, with_auth_middleware=True)
     client = await aiohttp_client(app)
@@ -374,13 +273,29 @@ async def test_auth_middleware_rejects_invalid_key(make_app, aiohttp_client) -> 
     assert resp.status == 401
 
 
-async def test_auth_middleware_accepts_known_key(make_app, aiohttp_client) -> None:
-    app = make_app(remote_only=True, with_auth_middleware=True)
-    app["config"]["users"]["good-key"] = {"devices": []}
+@pytest.mark.asyncio
+async def test_cdm_device_test_checks_authentication_and_scope_over_http(
+    make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_name = "scoped-client"
+    users = {key_name: {"server_cdm": True, "devices": ["allowed"]}}
+    monkeypatch.setattr(config, "serve", {"users": users})
+    app = make_app(with_auth_middleware=True)
+    app["config"]["users"] = users
     client = await aiohttp_client(app)
-    resp = await client.get("/api/session/nonexistent", headers={"X-Secret-Key": "good-key"})
-    # Auth passed; handler then 404s the session; anything other than 401 is fine here.
-    assert resp.status != 401
+    payload = {"kind": "widevine", "name": "excluded"}
+
+    def unexpected_vendor_test(*args: object) -> None:
+        pytest.fail("a denied request must not reach vendor testing")
+
+    monkeypatch.setattr(cdm_devices, "test_widevine", unexpected_vendor_test)
+    endpoint = "/api/cdm/devices/test"
+    unauthenticated = await client.post(endpoint, json=payload)
+    denied = await client.post(endpoint, json=payload, headers={"X-Secret-Key": key_name})
+
+    assert unauthenticated.status == 401
+    assert denied.status == 403
+    assert (await denied.json())["error_code"] == APIErrorCode.FORBIDDEN.value
 
 
 def test_setup_routes_cdm_only_keeps_health_and_dashboard_only() -> None:
@@ -393,14 +308,31 @@ def test_setup_routes_cdm_only_keeps_health_and_dashboard_only() -> None:
     assert all(path == "/api/health" or path.startswith("/api/dashboard/") for path in paths)
 
 
-def test_setup_routes_with_docs_registers_each_route_once() -> None:
-    """Swagger registers the routes itself, so docs add none twice and drop none."""
-    plain, documented = web.Application(), web.Application()
-    setup_routes(plain, dashboard=True)
-    setup_routes(documented, dashboard=True, docs=True)
-    routes_with_docs = Counter((r.method, r.resource.canonical) for r in documented.router.routes())
-    assert max(routes_with_docs.values()) == 1
-    assert {route for route in routes_with_docs if not route[1].startswith("/api/docs")} == set(collect_paths(plain))
+@pytest.mark.parametrize(
+    "path, handler", [("/api/session/create", "session_create_handler"), ("/api/search", "search_handler")]
+)
+async def test_a_login_route_reads_a_body_above_the_application_limit(
+    path: str, handler: str, make_app, aiohttp_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def echo(data: dict, request: web.Request) -> web.Response:
+        return web.json_response({"size": len(data["cache"]["a"])})
+
+    monkeypatch.setattr(routes, handler, echo)
+    client = await aiohttp_client(make_app())
+
+    taken = await client.post(path, json={"cache": {"a": "x" * ABOVE_APP_LIMIT}})
+    refused = await client.post(path, json={"cache": {"a": "x" * routes.MAX_LOGIN_BODY_BYTES}})
+
+    assert await taken.json() == {"size": ABOVE_APP_LIMIT}
+    assert (await refused.json())["error_code"] == APIErrorCode.INVALID_INPUT.value
+
+
+async def test_another_route_keeps_the_application_body_limit(make_app, aiohttp_client) -> None:
+    client = await aiohttp_client(make_app())
+
+    refused = await client.post("/api/list-titles", json={"cache": {"a": "x" * ABOVE_APP_LIMIT}})
+
+    assert "Too Large" in (await refused.json())["details"]["error"]
 
 
 @pytest.mark.parametrize(
@@ -416,8 +348,8 @@ async def test_title_free_provider_access(aiohttp_client, make_app, tmp_path, mo
 
     import click
 
-    from unshackle.commands.dl import dl
-    from unshackle.core.api import handlers
+    from unshackle.core import login
+    from unshackle.core.api import handlers, key_policy
     from unshackle.core.api.session_store import get_session_store
     from unshackle.core.api.stats import stats
     from unshackle.core.service import AUTH_ONLY_TITLE, Service
@@ -431,6 +363,7 @@ async def test_title_free_provider_access(aiohttp_client, make_app, tmp_path, mo
     class Provider:
         cache = SimpleNamespace(service_tag="FAKE")
         log = logging.getLogger("pairing-fixture")
+        login_cookies = None
         observe_authentication = Service.observe_authentication
 
         def get_titles(self):
@@ -459,11 +392,11 @@ async def test_title_free_provider_access(aiohttp_client, make_app, tmp_path, mo
     monkeypatch.setattr(handlers.config, "serve", {})
     monkeypatch.setattr(handlers.config.directories, "cache", tmp_path)
     monkeypatch.setattr(handlers, "validate_service", lambda *args: "FAKE")
-    monkeypatch.setattr(handlers, "load_service_yaml", lambda *_: {})
+    monkeypatch.setattr(key_policy, "load_service_config", lambda tag: {})
     monkeypatch.setattr(handlers, "load_full_cdm", lambda *_: None)
     monkeypatch.setattr(handlers.Services, "load", lambda *_: SimpleNamespace(cli=cli))
-    monkeypatch.setattr(dl, "get_cookie_jar", lambda *_: "local cookies")
-    monkeypatch.setattr(dl, "get_credentials", lambda *_: "local credential")
+    monkeypatch.setattr(login, "get_cookie_jar", lambda *_: "local cookies")
+    monkeypatch.setattr(login, "get_credentials", lambda *_: "local credential")
     client = await aiohttp_client(make_app())
     encoded = base64.b64encode(zlib.compress(b'{"data":"test"}')).decode()
     result = await client.post(
@@ -475,7 +408,8 @@ async def test_title_free_provider_access(aiohttp_client, make_app, tmp_path, mo
     assert body["auth_only"] is True
     sid = body["session_id"]
     path = f"/api/session/{sid}"
-    session = get_session_store().peek(sid)
+    store = get_session_store()
+    session = store.peek(sid)
     try:
         assert await asyncio.to_thread(entered.wait, 3)
         assert material == ([("local cookies", "local credential")] if local else [(None, None)])
@@ -495,7 +429,7 @@ async def test_title_free_provider_access(aiohttp_client, make_app, tmp_path, mo
             return
     finally:
         finish.set()
-        await asyncio.gather(*handlers._auth_tasks)
+        await asyncio.gather(*store._logins)
     completed = await (await client.get(path + "/prompt")).json()
     assert "approval" not in completed
     if outcome in {"timeout", "failure"}:

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from abc import ABCMeta, abstractmethod
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import Optional, Union
 
 import requests
 from requests.adapters import HTTPAdapter, Retry
@@ -14,7 +14,7 @@ log = logging.getLogger("METADATA")
 
 HEADERS = {"User-Agent": "unshackle-tags/1.0"}
 
-STRIP_RE = re.compile(r"[^a-z0-9]+", re.I)
+LATIN_ACCENT_RE = re.compile(r"[\u0300-\u036f]")
 YEAR_RE = re.compile(r"\s*\(?[12][0-9]{3}\)?$")
 
 
@@ -22,24 +22,25 @@ YEAR_RE = re.compile(r"\s*\(?[12][0-9]{3}\)?$")
 class ExternalIds:
     """Normalized external IDs across providers."""
 
-    imdb_id: Optional[str] = None
-    tmdb_id: Optional[int] = None
-    tmdb_kind: Optional[str] = None  # "movie" or "tv"
-    tvdb_id: Optional[int] = None
-    anilist_id: Optional[int] = None
+    imdb_id: str | None = None
+    tmdb_id: int | None = None
+    tmdb_kind: str | None = None  # "movie" or "tv"
+    tvdb_id: int | None = None
+    anilist_id: int | None = None
 
 
 @dataclass
 class MetadataResult:
     """Unified metadata result from any metadata provider."""
 
-    title: Optional[str] = None
-    year: Optional[int] = None
-    kind: Optional[str] = None  # "movie" or "tv"
+    title: str | None = None
+    year: int | None = None
+    kind: str | None = None  # "movie" or "tv"
     external_ids: ExternalIds = field(default_factory=ExternalIds)
-    original_language: Optional[str] = None  # alpha-2 or alpha-3, whichever the provider speaks
+    original_language: str | None = None  # alpha-2 or alpha-3, whichever the provider speaks
     source: str = ""
-    raw: Optional[dict] = None
+    raw: dict | None = None
+    names: tuple[str, ...] = ()
 
 
 class MetadataProvider(metaclass=ABCMeta):
@@ -47,11 +48,11 @@ class MetadataProvider(metaclass=ABCMeta):
 
     NAME: str = ""
     REQUIRES_KEY: bool = True
-    ID_KIND: Optional[str] = None
+    ID_KIND: str | None = None
 
     def __init__(self) -> None:
         self.log = logging.getLogger(f"METADATA.{self.NAME.upper()}")
-        self._session: Optional[requests.Session] = None
+        self._session: requests.Session | None = None
 
     @property
     def session(self) -> requests.Session:
@@ -75,27 +76,58 @@ class MetadataProvider(metaclass=ABCMeta):
         """Return True if this metadata provider has the credentials/keys it needs."""
 
     @abstractmethod
-    def search(self, title: str, year: Optional[int], kind: str) -> Optional[MetadataResult]:
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
         """Find a title and return its metadata, or None on failure or when nothing matches."""
 
     @abstractmethod
-    def get_by_id(self, provider_id: Union[int, str], kind: str) -> Optional[MetadataResult]:
+    def get_by_id(self, provider_id: int | str, kind: str) -> MetadataResult | None:
         """Fetch metadata by this provider's native ID."""
 
     @abstractmethod
-    def get_external_ids(self, provider_id: Union[int, str], kind: str) -> ExternalIds:
+    def get_external_ids(self, provider_id: int | str, kind: str) -> ExternalIds:
         """Fetch external IDs for a title by this provider's native ID."""
 
 
 def clean(s: str) -> str:
-    return STRIP_RE.sub("", s).lower()
+    """Fold case and Latin accents, and keep the letters, digits and combining marks of any script.
+
+    Marks outside the Latin accent block stay, so kana voicing and Thai or Indic vowel signs still tell titles apart.
+    """
+    s = LATIN_ACCENT_RE.sub("", unicodedata.normalize("NFKD", s).casefold())
+    return unicodedata.normalize("NFC", "".join(c for c in s if c.isalnum() or unicodedata.category(c)[0] == "M"))
 
 
-def strip_year(s: str) -> str:
-    return YEAR_RE.sub("", s).strip()
+def strip_year(s: str, year: int | None = None) -> str:
+    """`s` without a trailing year (only `year`, when given), or `s` itself when it is only a year."""
+    pattern = re.compile(rf"\s*\(?(?<!\d){year}\)?$") if year else YEAR_RE
+    return pattern.sub("", s).strip() or s
+
+
+def title_ratio(a: str, b: str) -> float:
+    """Similarity of two cleaned titles from 0 to 1; a title with no letters or digits scores 0."""
+    a, b = clean(a), clean(b)
+    return SequenceMatcher(None, a, b).ratio() if a and b else 0.0
+
+
+def best_ratio(title: str, names: tuple[str, ...]) -> float:
+    """The highest ``title_ratio`` of ``title`` against one of ``names``; 0 when there is no name."""
+    return max((title_ratio(title, n) for n in names), default=0.0)
 
 
 def fuzzy_match(a: str, b: str, threshold: float = 0.8) -> bool:
     """Return True if ``a`` and ``b`` match closely."""
-    ratio = SequenceMatcher(None, clean(a), clean(b)).ratio()
-    return ratio >= threshold
+    return title_ratio(a, b) >= threshold
+
+
+def result_matches(result: MetadataResult, title: str, year: int | None = None) -> bool:
+    """Return True if ``title``, or ``title`` without its trailing ``year``, matches ``result`` or one of its ``names``.
+
+    A short title loses too much of its score to a year suffix, so "Lost (2010)" must also match "Lost",
+    but only a "Lost" whose year is unknown or is that year. The title without its year must match exactly
+    once cleaned, because a short title is also close to its sequel: "Lost" is not "Lost 2".
+    """
+    names = [name for name in (result.title, *result.names) if name]
+    if any(fuzzy_match(name, title) for name in names):
+        return True
+    short = strip_year(title, year) if year and result.year in (None, year) else title
+    return short != title and any(clean(name) == clean(short) for name in names)

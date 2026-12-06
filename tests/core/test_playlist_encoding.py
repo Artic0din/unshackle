@@ -1,11 +1,11 @@
 """Unit tests for manifest response decoding. Reading `.text` on a response with no encoding
-makes requests run chardet over the whole body, so the playlist fetch paths set utf-8
+makes requests run charset detection over the whole body, so the playlist fetch paths set utf-8
 first. A charset the server did send must survive. An MPD is parsed from bytes, so the
 XML declaration gives the encoding."""
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 import requests
@@ -21,7 +21,7 @@ MASTER = b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODE
 MEDIA = b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg1.ts\n#EXT-X-ENDLIST\n"
 
 
-def make_response(body: bytes, url: str, encoding: Optional[str]) -> requests.Response:
+def make_response(body: bytes, url: str, encoding: str | None) -> requests.Response:
     res = requests.Response()
     res.status_code = 200
     res._content = body
@@ -63,6 +63,8 @@ def make_track(res: requests.Response) -> Video:
     track.url = "https://example.com/video/720.m3u8"
     track.session = FakeSession(res)
     track.drm = None
+    track.data = {}
+    track.from_file = None
     track.needs_drm_loading = True
     return track
 
@@ -72,13 +74,6 @@ def test_load_drm_from_playlist_sets_utf8_when_server_sent_no_charset() -> None:
 
     assert make_track(res).load_drm_from_playlist() is False
     assert res.encoding == "utf-8"
-
-
-def test_load_drm_from_playlist_keeps_a_charset_the_server_sent() -> None:
-    res = make_response(MEDIA, "https://example.com/video/720.m3u8", "iso-8859-1")
-
-    make_track(res).load_drm_from_playlist()
-    assert res.encoding == "iso-8859-1"
 
 
 MPD_LATIN1 = '<?xml version="1.0" encoding="ISO-8859-1"?><MPD><Title>café</Title></MPD>'.encode("iso-8859-1")

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from time import perf_counter
 
 import pytest
@@ -18,7 +18,7 @@ def test_notice_round_trip() -> None:
     assert ApprovalNotice.from_dict(notice.to_dict()) == notice
     assert repr(notice) == "ApprovalNotice(<redacted>)"
     assert ApprovalNotice("Pair").to_dict() == {"message": "Pair"}
-    assert format_approval_expiry(datetime(2030, 1, 1, tzinfo=timezone.utc)) == "2030-01-01T00:00:00Z"
+    assert format_approval_expiry(datetime(2030, 1, 1, tzinfo=UTC)) == "2030-01-01T00:00:00Z"
 
 
 @pytest.mark.parametrize(
@@ -125,3 +125,15 @@ def test_slash_heavy_redaction() -> None:
     start = perf_counter()
     assert redact_text(path + "token=abc") == path + "token=***"
     assert perf_counter() - start < 0.1
+
+
+def test_qr_code_travels_with_the_approval() -> None:
+    notice = ApprovalNotice("Scan", qr="https://tv.example/pair?user_code=AB")
+    assert notice.to_dict() == {"message": "Scan", "qr": "https://tv.example/pair?user_code=AB"}
+    assert ApprovalNotice.from_dict(notice.to_dict()) == notice
+
+
+@pytest.mark.parametrize("qr", ["", "a\nb", "a" * 2049, 42])
+def test_invalid_qr(qr: object) -> None:
+    with pytest.raises(ValueError, match="^Invalid approval qr$"):
+        ApprovalNotice.from_dict({"message": "Scan", "qr": qr})
