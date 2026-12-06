@@ -1494,6 +1494,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#environment" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Environment
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#variables" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2352,6 +2363,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#environment" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Environment
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#variables" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2561,6 +2583,16 @@ is the same as <code>{command: "...", event: success, mode: file}</code>.</p>
 <td><code>false</code></td>
 <td><code>true</code> makes unshackle wait for the script to exit before carrying on. See <a href="#wait">Waiting for a script</a></td>
 </tr>
+<tr>
+<td><code>timeout</code></td>
+<td><code>120</code></td>
+<td>Seconds a <code>wait: true</code> script may run before unshackle stops it. <code>0</code> or <code>null</code> turns the limit off</td>
+</tr>
+<tr>
+<td><code>pass_env</code></td>
+<td><code>[]</code></td>
+<td>Names of environment variables to forward from unshackle to the script. See <a href="#environment">Environment</a></td>
+</tr>
 </tbody>
 </table>
 <p>unshackle skips an entry whose <code>event</code> or <code>mode</code> is not one of the listed values, and logs a
@@ -2612,6 +2644,36 @@ debug log and carries on. Because the <code>file</code> post-script runs between
 script at a time over a season pack instead of starting them all at once. unshackle only
 logs the exit code: a failing script does not fail the download or change unshackle's own
 exit code. <code>--postscript</code> entries never wait.</p>
+<p>A waited script gets <code>timeout</code> seconds, 120 by default. When it runs longer, unshackle stops
+it and every process it started: on Linux and macOS it sends <code>SIGTERM</code> to the script's
+process group, waits five seconds, then sends <code>SIGKILL</code> to whatever is left. On Windows
+it ends the script and the processes it started with <code>taskkill /T</code>. unshackle then logs a warning, writes a
+<code>post_script_timeout</code> entry to the structured debug log, and carries on. The download still
+counts as a success.</p>
+<div class="language-yaml highlight"><span class="filename">unshackle.yaml</span><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nt">post_scripts</span><span class="p">:</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">command</span><span class="p">:</span><span class="w"> </span><span class="s">"python</span><span class="nv"> </span><span class="s">/opt/transcode.py</span><span class="nv"> </span><span class="s">--file={filepath}"</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">    </span><span class="nt">wait</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="w">    </span><span class="nt">timeout</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span><span class="w"> </span><span class="c1"># no limit: this script can take hours</span>
+</span></code></pre></div>
+<h2 id="environment">Environment<a class="headerlink" href="#environment" title="Permanent link">&para;</a></h2>
+<p>A script does not inherit unshackle's environment, so API keys, proxy credentials and
+tokens set for unshackle never reach it. The script gets only:</p>
+<ul>
+<li>These variables, when unshackle has them: <code>PATH</code>, <code>HOME</code>, <code>USERPROFILE</code>, <code>SYSTEMROOT</code>,
+  <code>COMSPEC</code>, <code>TMP</code>, <code>TEMP</code>, <code>TMPDIR</code>, <code>LANG</code>, <code>LC_ALL</code>, <code>LC_CTYPE</code>, <code>LC_MESSAGES</code>,
+  <code>LANGUAGE</code>, <code>TERM</code> and <code>TZ</code>.</li>
+<li>The variables its entry names in <code>pass_env</code>.</li>
+<li>One <code>UNSHACKLE_</code> variable for each <a href="#variables">variable</a>, named in capitals:
+  <code>UNSHACKLE_FILEPATH</code>, <code>UNSHACKLE_TITLE</code>, <code>UNSHACKLE_SEASON</code> and so on. They hold the same
+  values as the <code>{variable}</code> placeholders. <code>UNSHACKLE_EVENT</code> and <code>UNSHACKLE_MODE</code> give the
+  entry's event and mode.</li>
+</ul>
+<div class="language-yaml highlight"><span class="filename">unshackle.yaml</span><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nt">post_scripts</span><span class="p">:</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">command</span><span class="p">:</span><span class="w"> </span><span class="s">"rclone</span><span class="nv"> </span><span class="s">copy</span><span class="nv"> </span><span class="s">{filepath}</span><span class="nv"> </span><span class="s">remote:media"</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">    </span><span class="nt">pass_env</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">RCLONE_CONFIG</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">RCLONE_CONFIG_PASS</span><span class="p p-Indicator">]</span>
+</span></code></pre></div>
+<p>unshackle forwards a <code>pass_env</code> name only when it is set. An <code>UNSHACKLE_</code> variable set in
+unshackle's own environment is not forwarded unless <code>pass_env</code> names it.</p>
 <h2 id="variables">Variables<a class="headerlink" href="#variables" title="Permanent link">&para;</a></h2>
 <p>Metadata comes from the same naming context that produced the file's name, built per output
 file. So <code>{quality}</code> and <code>{hdr}</code> always give the values for the file unshackle passes in. Downloading
@@ -2783,7 +2845,7 @@ argument, so your template needs no quoting.</p>
 <p>When one download writes several outputs (<code>-q 1080,720</code>), each output's folder gets its own
 copy of the sidecar files, and each invocation lists the copies sitting beside its own
 <code>{filepath}</code>.</p>
-<div class="language-python highlight"><span class="filename">Reading {sidecars} in Python</span><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">subs</span> <span class="o">=</span> <span class="p">[</span><span class="n">p</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">argv</span><span class="p">[</span><span class="n">i</span><span class="p">]</span><span class="o">.</span><span class="n">removeprefix</span><span class="p">(</span><span class="s2">"--subs="</span><span class="p">)</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">)</span> <span class="k">if</span> <span class="n">p</span><span class="p">]</span>
+<div class="language-python highlight"><span class="filename">Reading {sidecars} in Python</span><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">subs</span> <span class="o">=</span> <span class="p">[</span><span class="n">p</span> <span class="k">for</span> <span class="n">p</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">argv</span><span class="p">[</span><span class="n">i</span><span class="p">]</span><span class="o">.</span><span class="n">removeprefix</span><span class="p">(</span><span class="s2">"--subs="</span><span class="p">)</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">)</span> <span class="k">if</span> <span class="n">p</span><span class="p">]</span>
 </span></code></pre></div>
 <h2 id="modes">Modes<a class="headerlink" href="#modes" title="Permanent link">&para;</a></h2>
 <table>
@@ -2893,7 +2955,7 @@ its own error handling and logging.</p>
 <h2 id="-postscript"><code>--postscript</code><a class="headerlink" href="#-postscript" title="Permanent link">&para;</a></h2>
 <p><code>dl</code> accepts <code>--postscript "&lt;command&gt;"</code>, repeatable. Every command given this way runs with
 <code>event: success</code> and <code>mode: file</code>.</p>
-<div class="language-console highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="gp">$ </span>unshackle<span class="w"> </span>dl<span class="w"> </span>--postscript<span class="w"> </span><span class="s2">"python /opt/upload.py {filepath}"</span><span class="w"> </span>SERVICE<span class="w"> </span>TITLE_ID
+<div class="language-console highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="gp">$ </span>unshackle<span class="w"> </span>dl<span class="w"> </span>--postscript<span class="w"> </span><span class="s2">"python /opt/upload.py {filepath}"</span><span class="w"> </span>SERVICE<span class="w"> </span>TITLE_ID
 </span></code></pre></div>
 <p>It replaces the <code>post_scripts</code> config for that run rather than adding to it, so no
 configured entry runs while it is in use. That includes your <code>season</code>, <code>run</code> and <code>failure</code>
@@ -2902,7 +2964,7 @@ entries, which have no <code>--postscript</code> equivalent.</p>
 <p><code>dl --no-postscript</code> operates the run with no post-script. It silences every configured entry
 and every <code>--postscript</code> command, for each event and mode. Use it to skip an uploader or a
 notifier for one run without an edit to <code>unshackle.yaml</code>.</p>
-<div class="language-console highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="gp">$ </span>unshackle<span class="w"> </span>dl<span class="w"> </span>--no-postscript<span class="w"> </span>SERVICE<span class="w"> </span>TITLE_ID
+<div class="language-console highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="gp">$ </span>unshackle<span class="w"> </span>dl<span class="w"> </span>--no-postscript<span class="w"> </span>SERVICE<span class="w"> </span>TITLE_ID
 </span></code></pre></div>
 <h2 id="the-rest-api">The REST API<a class="headerlink" href="#the-rest-api" title="Permanent link">&para;</a></h2>
 <p>The API never accepts a post-script command. <code>postscript</code>, <code>post_script</code> and <code>post_scripts</code>
@@ -2923,7 +2985,8 @@ credentials and <code>token=</code> / <code>api_key=</code> query parameters are
 <p class="admonition-title">Do not hardcode secrets in the command</p>
 <p>unshackle cannot recognise an arbitrary secret in the command line, such as
 <code>-H "Authorization: Bearer &lt;key&gt;"</code>, and logs it verbatim. Read the secret from a file or an
-environment variable inside your script rather than putting it in the <code>command</code>.</p>
+environment variable you forward with <a href="#environment"><code>pass_env</code></a> inside your script rather
+than putting it in the <code>command</code>.</p>
 </div>
 <h2 id="limitations">Limitations<a class="headerlink" href="#limitations" title="Permanent link">&para;</a></h2>
 <ul>
