@@ -86,6 +86,8 @@ RANGE_PARALLEL_PART_SIZE = 16 * 1024 * 1024
 # fan a big segment batch across spawned children to reach line rate. Below this count the
 # spawn/rebuild overhead outweighs the win, so keep the in-process path.
 MP_MIN_SEGMENTS = 24
+RATE_SHARE_POLL = 0.1
+"""How often a spawned child reads the share of the speed limit that its parent writes."""
 
 # Tail-end boost (opt-in, adaptive only): when only a few segments remain and workers
 # would otherwise idle, split each remaining segment into intra-segment range parts so
@@ -238,6 +240,31 @@ def set_speed_limit(bytes_per_sec: float | None, *, live: bool = False) -> None:
             speed_limiter.set_rate(bytes_per_sec)
         elif bytes_per_sec or live:
             speed_limiter = TokenBucket(bytes_per_sec)
+
+
+def child_rate_share(children: int) -> float:
+    """The share of the speed limit each of ``children`` running children takes, ``0.0`` for no cap."""
+    limiter = speed_limiter
+    rate = limiter.rate if limiter is not None else None  # one read: a live uncap can clear it meanwhile
+    return rate / children if rate and children else 0.0
+
+
+def follow_rate_share(share: Any, stop: threading.Event) -> None:
+    """Hold this child's limiter at the rate in ``share``, and follow each change the parent writes until ``stop``.
+
+    A live limiter exists from the start, so a cap the parent sends later reaches the transfers already running.
+    """
+    current = share.value
+    set_speed_limit(current or None, live=True)
+
+    def follow() -> None:
+        seen = current
+        while not stop.wait(RATE_SHARE_POLL):
+            if (wanted := share.value) != seen:
+                seen = wanted
+                set_speed_limit(wanted or None, live=True)
+
+    threading.Thread(target=follow, name="rate-share", daemon=True).start()
 
 
 def speed_capped() -> bool:
@@ -1433,7 +1460,9 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
     Rebuilds the HTTP session, iterates ``requests()`` for its url slice, and relays every event
     over the shared queue. Errors travel as a ``__mp_error__`` sentinel with the notes and API error code of the
     error. This child always sends a ``__mp_done__`` sentinel last, so the parent knows that this child is complete.
+    A ``_speed_share`` in ``kwargs`` is the shared value that carries this child's share of a live speed limit.
     """
+    stop_following = threading.Event()
     try:
         # spawn re-imports this module, dropping any timing constants the bench patched in
         # the parent (--fast-timeouts); the bench relays them via env as "NAME=SECONDS,..."
@@ -1447,6 +1476,8 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
                     setattr(sys.modules[__name__], name, float(value))
                 if name == "READ_TIMEOUT":
                     config.network = {**config.network, "read_timeout": float(value)}
+        if (share := kwargs.pop("_speed_share", None)) is not None:
+            follow_rate_share(share, stop_following)
         spec = kwargs.pop("_session_spec")
         kwargs["session"] = rebuild_session(spec, int(kwargs.get("max_workers") or 1))
         for event in requests(**kwargs):
@@ -1463,6 +1494,7 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
             }
         )
     finally:
+        stop_following.set()
         queue.put({"__mp_done__": True})
 
 
@@ -1489,6 +1521,9 @@ def download_multiprocess(
     ``index_stride``, so the file names do not change. The parent owns aggregate progress: it emits
     ``total`` once and computes one speed string from written bytes, dropping the children's
     own ``total`` and speed events.
+
+    With a live speed limiter in this process, as a serve job worker has, the parent writes each running child's
+    share of its rate to a shared value the children follow, so a cap changed mid-batch reaches them.
     """
     n = len(urls)
     processes = max(1, min(processes, n))
@@ -1519,6 +1554,9 @@ def download_multiprocess(
     mp_ctx = multiprocessing.get_context("spawn")
     queue: Any = mp_ctx.Queue()
     procs: list[Any] = []
+    shared_rate = child_rate_share(len(chunks))
+    # one writer and an aligned double: a raw value needs no lock, so no semaphore to leak
+    rate_share = mp_ctx.RawValue("d", shared_rate) if speed_limiter is not None else None
     for offset, chunk in chunks:
         child_kwargs = dict(
             urls=chunk,
@@ -1534,6 +1572,7 @@ def download_multiprocess(
             index_stride=processes,
             skip=skip,
             _session_spec=spec,
+            _speed_share=rate_share,
         )
         p = mp_ctx.Process(target=mp_worker, args=(queue, child_kwargs), daemon=True)
         p.start()
@@ -1553,6 +1592,8 @@ def download_multiprocess(
     dead_ticks = 0
     try:
         while done_count < len(procs):
+            if rate_share is not None and (wanted := child_rate_share(len(procs) - done_count)) != shared_rate:
+                rate_share.value = shared_rate = wanted
             if DOWNLOAD_CANCELLED.is_set():
                 # cross-track cancel (e.g. a sibling track failed): spawned children carry
                 # their own fresh flag and can't see it, so terminate them like KeyboardInterrupt

@@ -756,8 +756,8 @@ without a restart. A later change of the [global speed limit](#post-apispeed-lim
 own limit alone. Needs `admin: true` on the API key or the `api_secret` itself.
 
 `speed_limit` is bytes/sec as a number, or a size such as `500k`, `5M` or `1.5G` (bytes, not bits).
-`0` or `null` removes the job's cap. Every transfer in the job's worker follows the change, except
-segments a multiprocess batch already handed to its child processes, which keep the cap they started with.
+`0` or `null` removes the job's cap. Every transfer in the job's worker follows the change, including the
+child processes of a multiprocess segment batch, which split the cap between them.
 
 === "Request"
 

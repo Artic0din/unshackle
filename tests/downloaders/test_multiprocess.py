@@ -11,6 +11,7 @@ Pins the spawned-child fan-out path in ``requests()``/``download_multiprocess``:
   the generator without hanging.
 - A process-global ``DOWNLOAD_CANCELLED`` set mid-batch terminates the spawned children (which
   carry their own fresh flag and can't see it) and the teardown join reaps them promptly.
+- A live speed limit set, raised or removed mid-batch reaches the spawned children, which split it.
 
 Children are spawned and re-import the module, so monkeypatched module attributes do NOT reach
 them; these tests drive real child processes against a localhost server on 127.0.0.1 (reachable
@@ -24,6 +25,7 @@ import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 from requests import Session
@@ -39,9 +41,9 @@ dl = importlib.import_module("unshackle.core.downloaders.requests")
 SEG_REPEAT = 32  # 8-digit index * 32 = 256-byte body, distinct per index
 
 
-def seg_body(index: int) -> bytes:
+def seg_body(index: int, repeat: int = SEG_REPEAT) -> bytes:
     """Segment body that encodes its own index, so misfiled striding is detectable."""
-    return (f"{index:08d}" * SEG_REPEAT).encode()
+    return (f"{index:08d}" * repeat).encode()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -64,7 +66,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        body = seg_body(index)
+        if server.gate is not None and index not in server.ungated:
+            server.gate.wait(30)
+        body = seg_body(index, server.repeat)
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -86,9 +90,14 @@ def server():
     srv = _Server(("127.0.0.1", 0), _Handler)
     srv.delay = 0.0
     srv.require_query = ""
+    srv.repeat = SEG_REPEAT
+    srv.gate = None  # an Event that holds every segment outside ``ungated`` until it is set
+    srv.ungated = frozenset()
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     yield srv
+    if srv.gate is not None:
+        srv.gate.set()
     srv.shutdown()
     thread.join(timeout=5)
 
@@ -324,3 +333,81 @@ def test_multiprocess_skips_the_held_indices_and_counts_them_done(server, tmp_pa
 
     assert sum(e.get("advance", 0) for e in events) == n
     assert sorted(p.name for p in tmp_path.iterdir()) == [f"seg_{i:04}.bin" for i in range(n) if i not in skip]
+
+
+def test_child_rate_share_splits_the_cap_between_running_children():
+    assert dl.child_rate_share(2) == 0.0  # no limiter: nothing to split
+    dl.set_speed_limit(None, live=True)
+    assert dl.child_rate_share(2) == 0.0  # a live limiter with no cap
+    dl.set_speed_limit(1_000_000, live=True)
+    assert dl.child_rate_share(4) == 250_000.0
+    assert dl.child_rate_share(1) == 1_000_000.0
+    assert dl.child_rate_share(0) == 0.0
+
+
+def test_a_child_follows_each_share_its_parent_writes():
+    share = SimpleNamespace(value=0.0)
+    stop = threading.Event()
+    dl.follow_rate_share(share, stop)
+    try:
+        limiter = dl.speed_limiter
+        assert limiter is not None and limiter.rate is None  # live and uncapped: a later cap reaches it
+        for wanted, rate in [(500_000.0, 500_000.0), (100_000.0, 100_000.0), (2_000_000.0, 2_000_000.0), (0.0, None)]:
+            share.value = wanted
+            deadline = time.monotonic() + 2
+            while limiter.rate != rate and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert dl.speed_limiter is limiter and limiter.rate == rate
+    finally:
+        stop.set()
+
+
+@pytest.mark.parametrize("final", [None, 1_000_000_000.0], ids=["uncap", "raise"])
+def test_a_live_cap_sent_mid_batch_throttles_the_spawned_children(server, tmp_path, final):
+    """The serve worker starts uncapped and fans out; a cap sent mid-batch must slow the children, and a later
+    uncap or raise must free them at once instead of leaving them on the stale low rate."""
+    n = dl.MP_MIN_SEGMENTS
+    seg_size = len(seg_body(0, 32 * 1024))  # 256 KiB
+    cap = 256_000.0  # 128 kB/s per child: about two seconds per segment
+    server.repeat = 32 * 1024
+    server.gate = threading.Event()
+    server.ungated = frozenset({0, 1})  # one segment per child finishes, then the rest wait on the gate
+    urls = [{"url": url(server, f"/seg/{i}.bin")} for i in range(n)]
+    dl.set_speed_limit(None, live=True)  # what the serve job worker does at start
+
+    baseline = len(multiprocessing.active_children())
+    marks: dict[str, float] = {}
+    done_at: list[float] = []
+
+    def control() -> None:
+        time.sleep(0.5)  # the parent loop and the children's poll each take at most 0.1s to pass the cap on
+        marks["release"] = time.monotonic()
+        server.gate.set()
+        time.sleep(1.5)
+        marks["final"] = time.monotonic()
+        dl.set_speed_limit(final, live=True)
+
+    controller = threading.Thread(target=control, daemon=True)
+    start = time.monotonic()
+    for event in dl.requests(urls, output_dir=tmp_path, filename="seg_{i:04}.bin", max_workers=4, processes=2):
+        if "file_downloaded" in event:
+            done_at.append(time.monotonic())
+            if not controller.is_alive() and "release" not in marks:
+                dl.set_speed_limit(cap, live=True)
+                controller.start()
+        assert time.monotonic() - start < 60, "the fan-out hung"
+    controller.join(timeout=5)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"seg_{i:04}.bin" for i in range(n)]
+    for f in tmp_path.iterdir():
+        assert f.read_bytes() == seg_body(int(f.stem.split("_")[1]), server.repeat)
+    capped = [t for t in done_at if marks["release"] <= t < marks["final"]]
+    # under the cap each child holds one second of tokens at most plus 1.5s of rate: about one segment each.
+    # Uncapped, all 22 held segments land within a few milliseconds of the release.
+    assert len(capped) <= 6, f"{len(capped)} segments of {seg_size} bytes finished in 1.5s under a {cap} B/s cap"
+    # the stale cap would need about (n - 2 - len(capped)) * 2s to finish the rest
+    assert done_at[-1] - marks["final"] < 5
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and len(multiprocessing.active_children()) > baseline:
+        time.sleep(0.05)
+    assert len(multiprocessing.active_children()) <= baseline
