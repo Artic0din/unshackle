@@ -40,7 +40,7 @@ class ClearKey:
             key = bytes.fromhex(key.replace("0x", ""))
         if not isinstance(key, bytes):
             raise ValueError(f"Expected AES Key to be bytes, not {key!r}")
-        if not iv:
+        if iv is None:
             iv = b""
         elif isinstance(iv, str):
             if not _HEX_IV_RE.fullmatch(iv):

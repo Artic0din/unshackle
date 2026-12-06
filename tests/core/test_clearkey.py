@@ -241,6 +241,7 @@ def test_explicit_iv_is_a_128_bit_big_endian_integer(iv: str, expected: bytes) -
         pytest.param(" 0x01", id="leading-whitespace"),
         pytest.param("0x01\n", id="trailing-newline"),
         pytest.param("   ", id="whitespace-only"),
+        pytest.param("", id="empty"),
     ],
 )
 def test_explicit_iv_that_is_not_a_128_bit_integer_is_rejected(iv: str) -> None:
@@ -251,7 +252,6 @@ def test_explicit_iv_that_is_not_a_128_bit_integer_is_rejected(iv: str) -> None:
 def test_missing_iv_is_the_zero_default() -> None:
     """HLS then sets each segment's IV from its media sequence number (test_hls_keys covers that download)."""
     assert ClearKey.from_m3u_key(iv_key(None)).iv == bytes(16)
-    assert ClearKey.from_m3u_key(iv_key("")).iv == bytes(16)
 
 
 def test_a_short_bytes_iv_is_zero_extended_on_the_left() -> None:
