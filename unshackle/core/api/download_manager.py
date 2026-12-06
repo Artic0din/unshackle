@@ -26,6 +26,7 @@ from unshackle.core.api.job_channel import (
 from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.authentication import AuthenticationObservation, AuthenticationState, failure_after
 from unshackle.core.credential import Credential
+from unshackle.core.notifications import notify_outcome
 from unshackle.core.utils.redact import REDACTED, URL_USERINFO_RE, redact_all, redact_path, redact_text
 
 if TYPE_CHECKING:
@@ -808,6 +809,11 @@ class DownloadQueueManager:
                     finalize_job_authentication(job)
                     record_job_history(job)
                     self.publish_terminal(job)
+                    if job.status is JobStatus.COMPLETED:
+                        notify_outcome(job.service, job.output_files, subject=job.title_id)
+                    elif job.status is JobStatus.FAILED:
+                        error = _redact_text(job.error_message, job.parameters, job.service) or "unknown error"
+                        notify_outcome(job.service, error=error, subject=job.title_id)
                     if job.job_id in self._active_downloads:
                         del self._active_downloads[job.job_id]
 
