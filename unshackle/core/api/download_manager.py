@@ -788,6 +788,8 @@ class DownloadQueueManager:
                 # Start processing the job
                 job.status = JobStatus.DOWNLOADING
                 job.started_time = datetime.now()
+                if not job.own_speed_limit:  # the downloading event shows the limit its worker starts with
+                    job.speed_limit = self.worker_speed_limit()
                 self.publish(job, "status")
 
                 log.info(f"Worker {worker_name} starting job {job.job_id}")

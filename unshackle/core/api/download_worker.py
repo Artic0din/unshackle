@@ -121,6 +121,7 @@ def main(argv: list[str]) -> int:
 
     try:
         payload = JobPayload.read(Path(argv[1]))
+        set_speed_limit(payload.speed_limit, live=True)
         if payload.speed_limit:
             log.info(f"Job speed limit: {format_speed(payload.speed_limit)} (share of the global speed limit)")
 

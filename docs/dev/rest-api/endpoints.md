@@ -555,7 +555,8 @@ Show download jobs, with optional filtering and sorting.
     ```
 
 `speed_limit` is the cap in bytes/sec that the job's worker runs with, or `null` for none. A queued
-job shows `null` until it starts, unless an admin gave it its own limit.
+job shows `null` until it starts, unless an admin gave it its own limit. The field is an addition, so
+the change is backward compatible: a client that ignores fields it does not know needs no change.
 
 With `full=true`, each job additionally includes `parameters` (with secrets redacted), `started_time`, `completed_time`, `output_files`, `error_message`, `error_details`, and `error_code`. When you start the server with `--debug-api`, each job also includes `error_traceback` and `worker_stderr`.
 
@@ -755,8 +756,8 @@ without a restart. A later change of the [global speed limit](#post-apispeed-lim
 own limit alone. Needs `admin: true` on the API key or the `api_secret` itself.
 
 `speed_limit` is bytes/sec as a number, or a size such as `500k`, `5M` or `1.5G` (bytes, not bits).
-`0` or `null` removes the job's cap. A transfer that started with no cap takes a new cap from its
-next segment or part; a segment already in flight finishes uncapped.
+`0` or `null` removes the job's cap. Every transfer in the job's worker follows the change, except
+segments a multiprocess batch already handed to its child processes, which keep the cap they started with.
 
 === "Request"
 

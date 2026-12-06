@@ -211,7 +211,7 @@ def parse_speed_limit(value: str | int | float | None) -> float | None:
     rate = float(match.group(1)) * SPEED_UNITS[match.group(2) or ""]
     if rate > sys.float_info.max:
         raise ValueError(f"Invalid speed limit {value!r}: too large")
-    return rate
+    return rate or None
 
 
 def format_speed(bytes_per_sec: float) -> str:
@@ -223,8 +223,9 @@ def set_speed_limit(bytes_per_sec: float | None, *, live: bool = False) -> None:
     """Set, change or clear the download speed limit shared by all threads.
 
     A limiter that exists changes in place, so transfers that already hold it follow the new rate at once. A
-    transfer that started with no limiter takes a new one from its next segment or part. ``live`` marks a change
-    that serve's REST API sent to a running job: a later startup call, which the job's dl.result makes, keeps it.
+    transfer that started with no limiter takes a new one from its next segment or part. ``live`` marks a limit
+    serve gave a job worker: it makes a limiter even with no cap, so a cap sent later reaches transfers already
+    running, and a later startup call, which the job's dl.result makes, keeps it.
     """
     global speed_limiter, live_speed_limit
     with SPEED_LIMIT_LOCK:  # the worker's stdin reader and its dl.result can both make the first limiter
@@ -234,8 +235,14 @@ def set_speed_limit(bytes_per_sec: float | None, *, live: bool = False) -> None:
             return
         if speed_limiter is not None:
             speed_limiter.set_rate(bytes_per_sec)
-        elif bytes_per_sec:
+        elif bytes_per_sec or live:
             speed_limiter = TokenBucket(bytes_per_sec)
+
+
+def speed_capped() -> bool:
+    """Whether the shared limiter has a rate: an uncap keeps the limiter for the transfers that hold it."""
+    limiter = speed_limiter
+    return limiter is not None and limiter.rate is not None
 
 
 def adaptive_chunk_size(content_length: int) -> int:
@@ -1090,8 +1097,9 @@ def download(
 
             limiter = speed_limiter
             chunk_size = adaptive_chunk_size(content_length)
-            if limiter is not None and limiter.rate:
-                chunk_size = min(chunk_size, max(8192, int(limiter.rate / 4)))
+            rate = limiter.rate if limiter is not None else None  # one read: a live uncap can clear it meanwhile
+            if rate:
+                chunk_size = min(chunk_size, max(8192, int(rate / 4)))
             secured = written if part_mode else resume_offset
             total_size = (resume_offset + content_length) if resumed and content_length > 0 else content_length
 
@@ -1684,14 +1692,14 @@ def requests(
     # configured cap would silently stop applying; the cap wins over the fan-out, matching
     # the speed_limiter gates on the ranged-parallel paths.
     limiter = speed_limiter
-    if processes > 1 and len(urls) >= MP_MIN_SEGMENTS and limiter is not None:
+    if processes > 1 and len(urls) >= MP_MIN_SEGMENTS and speed_capped():
         processes = 1
         if debug_logger:
             debug_logger.log(
                 level="DEBUG",
                 operation="downloader_mp_fallback",
                 message="Speed limit is set; spawned children cannot share its budget, using a single process",
-                context={"url_count": len(urls), "speed_limit": limiter.rate},
+                context={"url_count": len(urls), "speed_limit": limiter.rate if limiter else None},
             )
 
     # Process fan-out: split a large segment batch across spawned children. Single-URL and small
@@ -1790,7 +1798,7 @@ def requests(
             ranged_used = False
             if (
                 max_workers > 1
-                and speed_limiter is None
+                and not speed_capped()
                 and not has_range_header(url_item)
                 and not url_item["save_path"].exists()
             ):
@@ -2162,7 +2170,7 @@ def requests(
                 if (
                     len(pending) < target
                     and seg_durations
-                    and speed_limiter is None
+                    and not speed_capped()
                     and now - last_hedge_check > 0.5
                     and not DOWNLOAD_CANCELLED.is_set()
                 ):

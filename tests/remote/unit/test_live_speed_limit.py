@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import os
 import sys
@@ -202,6 +203,29 @@ async def test_job_limit_on_an_unknown_job_is_404(client) -> None:
     resp = await client.post("/api/download/jobs/nope/speed-limit", json={"speed_limit": "3M"}, headers=ADMIN)
     assert resp.status == 404
     assert (await resp.json())["error_code"] == "JOB_NOT_FOUND"
+
+
+async def test_the_downloading_event_carries_the_job_share(manager, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An SSE client reads the job's limit from the event that says it started, not from a later one."""
+    events: list[tuple[str, JobStatus, float | None]] = []
+    started = asyncio.Event()
+
+    async def block(job: DownloadJob) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(manager, "publish", lambda job, event: events.append((event, job.status, job.speed_limit)))
+    monkeypatch.setattr(manager, "execute_download", block)
+    monkeypatch.setattr(download_manager, "record_job_history", lambda job: None)
+    worker = asyncio.create_task(manager.download_worker("w"))
+    try:
+        manager.create_job("EXAMPLE", "t1")
+        await asyncio.wait_for(started.wait(), timeout=10)
+        assert ("status", JobStatus.DOWNLOADING, 2_000_000.0) in events
+    finally:
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
 
 
 def test_dashboard_status_shows_the_limits(manager, monkeypatch: pytest.MonkeyPatch) -> None:

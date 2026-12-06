@@ -63,7 +63,8 @@ def test_worker_main_passes_payload_limit_to_the_download(monkeypatch, tmp_path,
     )
     assert download_worker.main(["w", str(payload), str(tmp_path / "result.json")]) == 0
     assert seen["speed_limit"] == limit
-    assert requests_downloader.speed_limiter is None
+    # the worker holds a bucket from the start, even uncapped, so a live cap reaches transfers already running
+    assert requests_downloader.speed_limiter is not None and requests_downloader.speed_limiter.rate == limit
 
 
 @pytest.mark.parametrize("share", [500_000.0, None])

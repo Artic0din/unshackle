@@ -1938,8 +1938,8 @@ async def download_job_speed_limit(request: web.Request) -> web.Response:
     summary: Set a download job's speed limit
     description: >
       Give a queued or running job its own speed limit, which a later change of the global speed limit leaves be.
-      A running job takes it at once, mid-download; a transfer that started with no cap takes a new cap from its
-      next segment or part. The job shows it in `speed_limit`. Needs the admin key.
+      A running job takes it at once, mid-download, except segments a multiprocess batch already handed to its
+      child processes. The job shows it in `speed_limit`. Needs the admin key.
     parameters:
       - name: job_id
         in: path

@@ -37,6 +37,8 @@ def clean_cancel():
         ("unlimited", None),
         ("0", None),
         (0, None),
+        ("0.0", None),
+        ("0B", None),
     ],
 )
 def test_parse_speed_limit(value, expected):
@@ -309,6 +311,15 @@ def test_set_speed_limit_changes_the_live_bucket_in_place():
 def test_set_speed_limit_with_no_limit_and_no_bucket_makes_none():
     requests_downloader.set_speed_limit(None)
     assert requests_downloader.speed_limiter is None
+
+
+def test_a_live_limit_makes_a_bucket_even_uncapped():
+    """A serve worker's transfers must hold the bucket from the start, so a cap sent later reaches them."""
+    requests_downloader.set_speed_limit(None, live=True)
+    bucket = requests_downloader.speed_limiter
+    assert bucket is not None and bucket.rate is None
+    requests_downloader.set_speed_limit(3_000, live=True)
+    assert requests_downloader.speed_limiter is bucket and bucket.rate == 3_000
 
 
 def test_live_speed_limit_outranks_a_later_startup_call():
