@@ -3,19 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import hashlib
 import http.server
 import socket
 import socketserver
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
+from ipaddress import IPv4Address
+from pathlib import Path
 
 import aiohttp
+import certifi
 import click
 import pytest
 import requests
 import responses
 from aiohttp import web
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from multidict import CIMultiDict
 
 from unshackle.core import tunnel
@@ -28,6 +38,7 @@ from unshackle.core.tunnel import (
     ROUTE,
     TUNNELS,
     TunnelClient,
+    ca_bundle,
     connect_proxied,
     connect_public,
     frame,
@@ -61,19 +72,85 @@ def target() -> Iterator[int]:
     server.shutdown()
 
 
+def private_ca(folder: Path) -> ssl.SSLContext:
+    """Write ``ca.pem``, a CA that no trust store has, and ``ca-dir``, the same CA as a hashed CA directory, to
+    ``folder``, and return a server context for 127.0.0.1 with a certificate that CA signed."""
+    now = datetime.datetime.now(datetime.UTC)
+    ca_key, leaf_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "unshackle test ca")])
+    ca = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(  # the strict chain check of Python 3.13 and later wants a CA's key usage
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    leaf = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")]))
+        .issuer_name(ca_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(IPv4Address("127.0.0.1"))]), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_pem = ca.public_bytes(serialization.Encoding.PEM)
+    (folder / "ca.pem").write_bytes(ca_pem)
+    # OpenSSL looks a CA up in a directory by the subject hash: for a lowercase UTF8String name, the first 4 bytes,
+    # little-endian, of the SHA-1 of the name's DER without its outer SEQUENCE header
+    subject_hash = int.from_bytes(
+        hashlib.sha1(ca_name.public_bytes()[2:], usedforsecurity=False).digest()[:4], "little"
+    )
+    (folder / "ca-dir").mkdir()
+    (folder / "ca-dir" / f"{subject_hash:08x}.0").write_bytes(ca_pem)
+    (folder / "leaf.pem").write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    (folder / "leaf.key").write_bytes(
+        leaf_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(folder / "leaf.pem", folder / "leaf.key")
+    return tls
+
+
 @pytest.fixture
-def server() -> Iterator[str]:
+def server(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[str]:
+    """The tunnel routes on a loopback port; with ``server="tls"``, over TLS with a certificate from ``private_ca``."""
+    tls = private_ca(tmp_path) if getattr(request, "param", None) == "tls" else None
     loop = asyncio.new_event_loop()
     app = web.Application()
     app.router.add_get(ROUTE, tunnel_route)
     app.router.add_get(CHECK_ROUTE, tunnel_check)
     runner = web.AppRunner(app)
     loop.run_until_complete(runner.setup())
-    site = web.TCPSite(runner, "127.0.0.1", 0)
+    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=tls)
     loop.run_until_complete(site.start())
     port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
     threading.Thread(target=loop.run_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{port}"
+    yield f"{'https' if tls else 'http'}://127.0.0.1:{port}"
     asyncio.run_coroutine_threadsafe(tunnel.close_tunnels(app), loop).result(5)
     loop.call_soon_threadsafe(loop.stop)
 
@@ -732,3 +809,65 @@ def test_a_proxy_the_tunnel_cannot_dial_through_is_refused_at_start() -> None:
 
     with pytest.raises(click.ClickException, match="cannot use a socks4 proxy"):
         start_tunnel(None, "socks4://127.0.0.1:1080")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("requests_bundle", "curl_bundle"), [("/a.pem", "/b.pem"), (None, "/b"), ("", "/b"), (None, None)]
+)
+def test_the_ca_bundle_is_the_one_requests_verifies_with(
+    monkeypatch: pytest.MonkeyPatch, requests_bundle: str | None, curl_bundle: str | None
+) -> None:
+    for name, value in (("REQUESTS_CA_BUNDLE", requests_bundle), ("CURL_CA_BUNDLE", curl_bundle)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    verify = requests.Session().merge_environment_settings("https://srv.example/", {}, None, None, None)["verify"]
+    assert ca_bundle() == (certifi.where() if verify is True else verify)
+
+
+@pytest.mark.parametrize("server", ["tls"], indirect=True)
+@pytest.mark.parametrize(
+    ("requests_bundle", "curl_bundle", "refused"),
+    [
+        ("ca.pem", "certifi", None),  # REQUESTS_CA_BUNDLE comes first
+        ("certifi", "ca.pem", "certificate verify failed"),
+        ("  ", "ca.pem", None),  # a blank REQUESTS_CA_BUNDLE is unset
+        (None, "ca-dir", None),  # a CA directory, after CURL_CA_BUNDLE
+        (None, None, "certificate verify failed"),  # certifi has no private CA
+        ("missing.pem", None, "No such file"),
+    ],
+)
+def test_the_tunnel_trusts_the_ca_bundle_the_http_calls_trust(
+    server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_bundle: str | None,
+    curl_bundle: str | None,
+    refused: str | None,
+) -> None:
+    for name, value in (("REQUESTS_CA_BUNDLE", requests_bundle), ("CURL_CA_BUNDLE", curl_bundle)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            path = certifi.where() if value == "certifi" else value if value.isspace() else str(tmp_path / value)
+            monkeypatch.setenv(name, path)
+    client = TunnelClient(server, {"X-Secret-Key": "alice"})
+    try:
+        if refused:
+            with pytest.raises(ConnectionError, match=refused):
+                client.start(timeout=5)
+        else:
+            assert client.start(timeout=5)
+    finally:
+        client.stop()
+
+
+def test_a_ws_tunnel_needs_no_ca_bundle(server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A REQUESTS_CA_BUNDLE path that is gone breaks no plain ws:// tunnel, as it breaks no http:// call."""
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "missing.pem"))
+    client = TunnelClient(server, {"X-Secret-Key": "alice"})
+    try:
+        assert client.start(timeout=5)
+    finally:
+        client.stop()

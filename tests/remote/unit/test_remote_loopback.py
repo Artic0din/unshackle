@@ -22,7 +22,7 @@ from aiohttp import web
 from langcodes import Language
 
 from tests.remote.sessions import stub_service_build
-from tests.remote.unit.test_tunnel import wait_until
+from tests.remote.unit.test_tunnel import private_ca, wait_until
 from unshackle.core import console as console_module
 from unshackle.core import remote_channel, remote_service
 from unshackle.core.api import handlers, routes, session_store
@@ -192,7 +192,7 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
     thread.start()
     host, port = runner.addresses[0][:2]
     try:
-        yield SimpleNamespace(url=f"http://{host}:{port}", loop=loop, seen=seen, bodies=bodies)
+        yield SimpleNamespace(url=f"http://{host}:{port}", loop=loop, runner=runner, seen=seen, bodies=bodies)
     finally:
         asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(10)
         loop.call_soon_threadsafe(loop.stop)
@@ -807,6 +807,27 @@ def test_a_proxy_without_a_scheme_carries_the_channel_and_the_tunnel(
         try:
             assert tunnel.id
             assert through(proxy, "GET", TUNNEL_ROUTE)
+        finally:
+            tunnel.stop()
+    finally:
+        service.close()
+
+
+def test_the_channel_and_the_tunnel_trust_the_ca_bundle_the_http_calls_trust(
+    server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A server signed by a CA that only REQUESTS_CA_BUNDLE lists: the WebSockets trust it as the HTTP calls do."""
+    site = web.TCPSite(server.runner, "127.0.0.1", 0, ssl_context=private_ca(tmp_path))
+    on_loop(server, site.start())
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "ca.pem"))
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    service = make_client(f"https://127.0.0.1:{server.runner.addresses[-1][1]}")
+    try:
+        service.authenticate()
+        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
+        tunnel = start_tunnel(service.client)
+        try:
+            assert tunnel.id
         finally:
             tunnel.stop()
     finally:

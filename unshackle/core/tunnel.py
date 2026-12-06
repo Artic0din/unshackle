@@ -16,6 +16,7 @@ import ipaddress
 import itertools
 import json
 import logging
+import os
 import re
 import secrets
 import socket
@@ -464,9 +465,35 @@ async def env_proxy_hop(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandl
     return await handler(req)
 
 
-@functools.cache
+def ca_bundle() -> str:
+    """The CA file or directory requests verifies TLS with: REQUESTS_CA_BUNDLE, then CURL_CA_BUNDLE, then certifi's."""
+    for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        if path := os.environ.get(name, "").strip():
+            return path
+    return certifi.where()
+
+
 def tls_context() -> ssl.SSLContext:
-    return ssl.create_default_context(cafile=certifi.where())
+    """A verified TLS context that trusts what the HTTP calls trust, from ``ca_bundle``."""
+    return bundle_context(ca_bundle())
+
+
+@functools.cache
+def bundle_context(bundle: str) -> ssl.SSLContext:
+    if os.path.isdir(bundle):  # a hashed CA directory, as requests reads one
+        return ssl.create_default_context(capath=bundle)
+    return ssl.create_default_context(cafile=bundle)
+
+
+def ws_tls(url: str) -> ssl.SSLContext | bool:
+    """The TLS check for a WebSocket to ``url``: ``tls_context`` for https:// and wss://, aiohttp's default otherwise.
+
+    The context also checks an https:// proxy on the way to the server. A plain ws:// URL builds no context, so a
+    CA bundle path that is gone breaks it no more than it breaks the http:// calls of requests.
+    """
+    # shortcut: an https:// proxy in front of a ws:// URL keeps aiohttp's default trust; give it tls_context()
+    # too if such a proxy ever needs a private CA
+    return tls_context() if urlsplit(url).scheme.lower() in ("https", "wss") else True
 
 
 async def http_connect(
@@ -610,7 +637,9 @@ class TunnelClient:
             while True:
                 try:
                     url = f"{self.url}?id={self.id}" if self.id else self.url
-                    async with http.ws_connect(url, heartbeat=HEARTBEAT, max_msg_size=MAX_MESSAGE) as ws:
+                    async with http.ws_connect(
+                        url, heartbeat=HEARTBEAT, max_msg_size=MAX_MESSAGE, ssl=ws_tls(url)
+                    ) as ws:
                         hello = await ws.receive_json(timeout=15)
                         self.id = hello["id"]
                         self.ready.set()
@@ -627,8 +656,8 @@ class TunnelClient:
                             log.warning(f"The server closed the tunnel (HTTP {e.status}), so its requests now fail")
                         self.ready.set()
                         return
-                except (TimeoutError, aiohttp.ClientError, ValueError, KeyError, TypeError) as e:
-                    self.error = e
+                except (TimeoutError, aiohttp.ClientError, OSError, ValueError, KeyError, TypeError) as e:
+                    self.error = e  # OSError: a CA bundle that cannot be read
                     if not self.id:
                         self.ready.set()
                         return

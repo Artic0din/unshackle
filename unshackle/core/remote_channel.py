@@ -40,7 +40,7 @@ from unshackle.core.remote_protocol import (
     LogRecord,
 )
 from unshackle.core.remote_service import RemoteError, cancelled, pause, quiet, require_run, ws_headers
-from unshackle.core.tunnel import HEARTBEAT, env_proxy_hop, refusal, retry_after, run_loop
+from unshackle.core.tunnel import HEARTBEAT, env_proxy_hop, refusal, retry_after, run_loop, ws_tls
 from unshackle.core.utils.redact import safe_display_url
 
 if TYPE_CHECKING:
@@ -294,7 +294,7 @@ class WebSocketChannel:
                     + f"?since={self.messages.log_seq}"
                 )
                 try:
-                    async with http.ws_connect(url, heartbeat=HEARTBEAT) as ws:
+                    async with http.ws_connect(url, heartbeat=HEARTBEAT, ssl=ws_tls(url)) as ws:
                         self.ws = ws
                         self.connected.set()
                         self.attempted.set()
