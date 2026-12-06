@@ -147,6 +147,7 @@ nav:
       - Network & Proxy: reference/configuration/network.md
       - Key Vault Options: reference/configuration/vaults.md
       - Post-Scripts: reference/configuration/post-scripts.md
+      - Notifications: reference/configuration/notifications.md
       - Other Settings: reference/configuration/misc.md
       - Annotated Example: reference/configuration/example.md
   - Developer:

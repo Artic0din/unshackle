@@ -47,6 +47,26 @@ def refresh_services() -> None:
             log.info(f"Up to date: {spec}")
 
 
+@util.command(name="notify-test")
+def notify_test() -> None:
+    """Send a test alert to every channel in the notifications config, and exit 1 if one fails."""
+    from unshackle.core import notifications
+
+    log = logging.getLogger("util")
+    channels = notifications.channels()
+    if not channels:
+        log.info("No notification channels configured.")
+        return
+    failed = []
+    for name, settings in channels.items():
+        if notifications.deliver(name, settings, "test", "unshackle can reach this channel."):
+            log.info(f"Sent a test notification to {name}")
+        else:
+            failed.append(name)
+    if failed:
+        raise click.ClickException(f"Could not notify {', '.join(failed)}; the log above says why")
+
+
 @util.command()
 @click.argument("path", type=Path)
 @click.argument("aspect", type=str)
