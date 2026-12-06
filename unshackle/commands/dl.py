@@ -3145,8 +3145,24 @@ class dl:
                             used_names=run_file_names,
                             skipped=skipped_outputs,
                         )
+                        # NFO and artwork go beside a video skip left too, like its subtitles; not in {sidecars},
+                        # which lists subtitle files only
+                        nfo_files = (
+                            write_sidecars(
+                                placed or final_path,
+                                title,
+                                metadata.post_script_ids(),
+                                nfo_config,
+                                existing_file_policy,
+                                self.log,
+                                show_root=placement.root if placement.has_title_folder else None,
+                            )
+                            if isinstance(title, (Movie, Episode)) and not sample
+                            else []
+                        )
                         if not placed:
                             continue
+                        self.completed_files.extend(nfo_files)
                         final_path = placed
                         if beside:
                             sidecar_files.setdefault(muxed_path, []).extend(beside)
@@ -3161,18 +3177,6 @@ class dl:
                             prefer=metadata.provider_hint(title),
                             session=service.session,
                         )
-                        if isinstance(title, (Movie, Episode)) and not sample:
-                            sidecar_files.setdefault(muxed_path, []).extend(
-                                write_sidecars(
-                                    final_path,
-                                    title,
-                                    metadata.post_script_ids(),
-                                    nfo_config,
-                                    existing_file_policy,
-                                    self.log,
-                                    show_root=placement.root if placement.has_title_folder else None,
-                                )
-                            )
                         if include_sample:
                             self.write_sample(
                                 final_path,

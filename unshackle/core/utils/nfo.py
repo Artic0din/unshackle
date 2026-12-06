@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 from collections.abc import Callable, Mapping
 from datetime import date
 from pathlib import Path
@@ -19,6 +20,7 @@ from xml.etree.ElementTree import Element, SubElement, indent, tostring
 
 import requests
 
+from unshackle.core.config import config
 from unshackle.core.placement import place_output
 from unshackle.core.temp import STAGE_PREFIX, note_staged
 from unshackle.core.titles import Episode, Movie
@@ -26,10 +28,11 @@ from unshackle.core.titles import Episode, Movie
 ARTWORK_MAX_BYTES = 12 * 1024 * 1024
 ARTWORK_TIMEOUT = 20
 ARTWORK_MAX_REDIRECTS = 3
+ARTWORK_DEADLINE = 60  # seconds for a whole fetch: the read timeout restarts with every byte a host sends
 IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
-LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
-# characters XML 1.0 cannot hold, even escaped
-XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
+HTTP_HOSTS: set[str] = set()  # hosts plain HTTP may reach; only tests add one
+# characters XML 1.0 cannot hold, even escaped, and lone surrogates UTF-8 cannot encode
+XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
 
 
 class ArtworkError(Exception):
@@ -105,16 +108,39 @@ def image_type(data: bytes) -> str | None:
 
 
 def check_artwork_url(url: str) -> None:
-    """Refuse a URL that is not HTTPS; plain HTTP only reaches a loopback host."""
+    """Refuse a URL that is not HTTPS."""
     parts = urlsplit(url)
     if parts.scheme == "https" and parts.hostname:
         return
-    if parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS:
+    if parts.scheme == "http" and parts.hostname in HTTP_HOSTS:
         return
     raise ArtworkError(f"refused a {parts.scheme or 'schemeless'} artwork URL, only HTTPS is fetched")
 
 
 def fetch_artwork(url: str, max_bytes: int = ARTWORK_MAX_BYTES) -> tuple[bytes, str]:
+    """``get_artwork``, given up with an ``ArtworkError`` after ``ARTWORK_DEADLINE`` seconds.
+
+    A host still sending when the time is up keeps only a daemon thread, which the byte cap ends.
+    """
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append(get_artwork(url, max_bytes))
+        except BaseException as error:  # noqa: BLE001 - raised again in the caller
+            outcome.append(error)
+
+    worker = threading.Thread(target=run, name="artwork", daemon=True)
+    worker.start()
+    worker.join(ARTWORK_DEADLINE)
+    if not outcome:
+        raise ArtworkError(f"artwork took over {ARTWORK_DEADLINE} seconds")
+    if isinstance(outcome[0], BaseException):
+        raise outcome[0]
+    return outcome[0]
+
+
+def get_artwork(url: str, max_bytes: int) -> tuple[bytes, str]:
     """Fetch an image with a new session that holds no cookies or credentials, and return it with its extension.
 
     The service session is never used and the environment is not trusted, so neither service cookies, a
@@ -127,8 +153,10 @@ def fetch_artwork(url: str, max_bytes: int = ARTWORK_MAX_BYTES) -> tuple[bytes, 
         session.headers.update({"User-Agent": "unshackle", "Accept": ", ".join(IMAGE_TYPES)})
         for _ in range(ARTWORK_MAX_REDIRECTS + 1):
             check_artwork_url(url)
-            session.cookies.clear()  # a cookie a redirect set goes nowhere
-            with session.get(url, timeout=ARTWORK_TIMEOUT, stream=True, allow_redirects=False) as response:
+            request = session.prepare_request(requests.Request("GET", url))
+            # the adapter, not Session.send: that reads a whole redirect body to prepare the next hop, and keeps
+            # no cookie a hop sets
+            with session.get_adapter(url).send(request, stream=True, timeout=ARTWORK_TIMEOUT) as response:
                 if response.is_redirect:
                     url = urljoin(url, response.headers["Location"])
                     continue
@@ -152,14 +180,15 @@ def fetch_artwork(url: str, max_bytes: int = ARTWORK_MAX_BYTES) -> tuple[bytes, 
         raise ArtworkError(f"artwork took more than {ARTWORK_MAX_REDIRECTS} redirects")
 
 
-def write_file(data: bytes, target: Path, policy: str) -> Path | None:
-    """Write ``data`` to a temp file beside ``target`` and place it there under ``policy``."""
+def write_file(data: bytes, target: Path, policy: str, video: Path) -> Path | None:
+    """Write ``data`` to a temp file beside ``target`` and place it there under ``policy``, as readable as ``video``."""
     fd, name = tempfile.mkstemp(prefix=STAGE_PREFIX, suffix=".part", dir=target.parent)
     staged = Path(name)
     try:
         with os.fdopen(fd, "wb") as file:
+            note_staged(staged)
             file.write(data)
-        note_staged(staged)
+        os.chmod(staged, video.stat().st_mode & 0o666)  # mkstemp makes it 0600, which a media server may not read
         return place_output(staged, target, policy)
     finally:
         staged.unlink(missing_ok=True)
@@ -196,7 +225,7 @@ def write_sidecars(
             made = make()
             if made is None:
                 return
-            placed = write_file(*made, file_policy)
+            placed = write_file(*made, file_policy, video)
             if placed:
                 written.append(placed)
                 log.info(f"Saved {label} to {placed.name}")
@@ -224,7 +253,7 @@ def write_sidecars(
     attempt("NFO", lambda: (episode_nfo(title), video.with_suffix(".nfo")), policy)
     if settings.get("artwork"):
         attempt("thumb", lambda: artwork("cover_url", video.with_name(f"{video.stem}-thumb")), policy)
-    show = show_folder(video, show_root)
+    show = show_folder(video, show_root, config.get_folder_template(title.folder_kind()))
     if show is None:
         return written
     # one show file for every episode: the first episode writes it, whatever the policy
@@ -235,12 +264,26 @@ def write_sidecars(
     return written
 
 
-def show_folder(video: Path, show_root: Path | None) -> Path | None:
-    """The first folder under ``show_root`` that holds ``video``, or None when ``video`` is not inside one."""
+def show_folder(video: Path, show_root: Path | None, template: str) -> Path | None:
+    """The folder under ``show_root`` holding ``video`` that the folder ``template`` names with ``{title}``.
+
+    None when ``video`` is not that deep, the template names no folder after the show, or a placeholder in a
+    folder above it can render empty, so its depth is unknown. No template makes one folder: the show's.
+    """
     if show_root is None:
         return None
     try:
         parts = video.parent.relative_to(show_root).parts
     except ValueError:
         return None
-    return show_root / parts[0] if parts else None
+    depth = 0
+    for segment in (s for s in re.split(r"[\\/]", template) if s.strip()):
+        if "{title" in segment:
+            break
+        if "{" in segment:
+            return None
+        depth += 1
+    else:
+        if template:
+            return None
+    return show_root.joinpath(*parts[: depth + 1]) if len(parts) > depth else None

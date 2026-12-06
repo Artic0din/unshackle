@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +14,7 @@ from typing import Any
 from xml.etree import ElementTree
 
 import pytest
+import requests
 
 from tests.core import test_mux_switches
 from tests.core.test_mux_switches import Done, OnDiskService
@@ -96,8 +99,9 @@ class ImageServer:
 
 
 @pytest.fixture
-def server() -> Iterator[ImageServer]:
+def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[ImageServer]:
     image_server = ImageServer()
+    monkeypatch.setattr(nfo, "HTTP_HOSTS", {"127.0.0.1"})  # plain HTTP reaches this test server only
     thread = threading.Thread(target=image_server.server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -220,6 +224,50 @@ def test_the_nfo_follows_the_existing_file_policy(video: Path, policy: str, expe
         assert written == [video.with_name("Movie.2026.1080p (1).nfo")] and existing.read_text() == "old"
 
 
+@pytest.mark.parametrize(
+    ("template", "folder", "show"),
+    [
+        ("Shows/{title}/Season {season}", "Shows/Show & Co/Season 00", "Shows/Show & Co"),
+        ("{title}/Season {season}", "Show & Co/Season 00", "Show & Co"),
+        ("{season}/{title}", "Season 00/Show & Co", None),  # the folder above can render empty
+        ("Shows/Season {season}", "Shows/Season 00", None),  # no folder is the show's
+    ],
+)
+def test_show_files_go_in_the_folder_the_template_names_after_the_show(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, template: str, folder: str, show: str | None
+) -> None:
+    monkeypatch.setattr(config, "folder_templates", {"series": template})
+    video = tmp_path / folder / "Show.S00E03.mkv"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"video")
+    written = write_sidecars(video, episode(), {}, {"enabled": True, "tvshow_nfo": True}, "replace", LOG, tmp_path)
+    expected = [video.with_suffix(".nfo")] + ([tmp_path / show / "tvshow.nfo"] if show else [])
+    assert written == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_sidecars_are_as_readable_as_the_video(video: Path, server: ImageServer) -> None:
+    video.chmod(0o644)
+    written = write_sidecars(video, movie(cover_url=server.image("/p.jpg")), {}, ON, "replace", LOG)
+    assert len(written) == 2
+    assert [oct(path.stat().st_mode & 0o777) for path in written] == [oct(0o644)] * 2
+
+
+def test_a_lone_surrogate_does_not_stop_the_nfo(video: Path) -> None:
+    title = movie()
+    title.description = "Plot \ud800 end"
+    (written,) = write_sidecars(video, title, {}, {"enabled": True}, "replace", LOG)
+    assert parse(written).findtext("plot") == "Plot  end"
+
+
+def test_a_staged_sidecar_is_noted_before_it_is_written(video: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A kill mid-write leaves a staged file the dead-task sweep can find."""
+    sizes: list[int] = []
+    monkeypatch.setattr(nfo, "note_staged", lambda path: sizes.append(os.path.getsize(path)))
+    write_sidecars(video, movie(), {}, {"enabled": True}, "replace", LOG)
+    assert sizes == [0]
+
+
 # artwork
 
 
@@ -278,6 +326,8 @@ def test_artwork_fetch_sends_no_cookies_or_credentials(
     "url",
     [
         "http://example.com/poster.jpg",
+        "http://127.0.0.1/poster.jpg",
+        "http://localhost/poster.jpg",
         "ftp://127.0.0.1/poster.jpg",
         "file:///etc/passwd",
         "https:///nohost.jpg",
@@ -293,6 +343,26 @@ def test_artwork_refuses_a_redirect_off_https(server: ImageServer) -> None:
     server.routes["/away"] = (302, {"Location": "http://example.com/x.jpg"}, b"")
     with pytest.raises(ArtworkError, match="refused"):
         fetch_artwork(f"{server.url}/away")
+
+
+def test_a_redirect_body_is_never_read(server: ImageServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requests' Session.send buffers a whole redirect body to prepare the next hop, past the byte cap."""
+    monkeypatch.setattr(requests.Response, "content", property(lambda self: pytest.fail("a body was buffered")))
+    server.routes["/moved"] = (302, {"Location": "/final.jpg"}, b"x" * 4096)
+    server.image("/final.jpg")
+    assert fetch_artwork(f"{server.url}/moved") == (JPEG, ".jpg")
+
+
+def test_artwork_gives_up_after_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A host that trickles bytes inside the read timeout cannot hold the download run."""
+    release = threading.Event()
+    monkeypatch.setattr(nfo, "ARTWORK_DEADLINE", 0.2)
+    monkeypatch.setattr(nfo, "get_artwork", lambda *a, **k: release.wait(10))
+    try:
+        with pytest.raises(ArtworkError, match="took over"):
+            fetch_artwork("https://cdn.example/poster.jpg")
+    finally:
+        release.set()
 
 
 def test_artwork_refuses_an_oversized_image(server: ImageServer) -> None:
@@ -348,7 +418,7 @@ def test_a_write_or_network_failure_only_warns(
     def broken_write(*args: Any, **kwargs: Any) -> Any:
         raise PermissionError("read-only folder")
 
-    monkeypatch.setattr(nfo.requests.Session, "get", broken_get)
+    monkeypatch.setattr(nfo.requests.adapters.HTTPAdapter, "send", broken_get)
     monkeypatch.setattr(nfo, "write_file", broken_write)
     caplog.set_level(logging.WARNING, logger="test_nfo")
     title = movie(cover_url="https://cdn.example/poster.jpg?token=secret123")
@@ -421,3 +491,26 @@ def test_dl_finishes_when_the_nfo_write_fails(
     files = dl_run(tmp_path, monkeypatch, caplog, on_disk)
     assert files[0] == tmp_path / "out" / "Show.mkv" and files[0].read_bytes() == b"mux"
     assert "Skipped NFO for Show.mkv: OSError" in caplog.text
+
+
+def test_dl_lists_the_nfo_as_an_output_file_but_not_a_subtitle_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, on_disk: OnDiskService
+) -> None:
+    contexts: list[dict[str, Any]] = []
+    monkeypatch.setattr("unshackle.commands.dl.build_context", lambda *a, **k: contexts.append(k) or {})
+    monkeypatch.setattr(config, "nfo", {"enabled": True, "tvshow_nfo": False, "artwork": False})
+    files = dl_run(tmp_path, monkeypatch, caplog, on_disk)
+    assert files == [tmp_path / "out" / "Show.mkv", tmp_path / "out" / "Show.nfo"]
+    assert [list(context["sidecars"]) for context in contexts] == [[]]
+
+
+def test_dl_writes_the_nfo_of_a_video_the_skip_policy_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, on_disk: OnDiskService
+) -> None:
+    (tmp_path / "out").mkdir(exist_ok=True)
+    (tmp_path / "out" / "Show.mkv").write_bytes(b"mine")
+    monkeypatch.setattr(config, "nfo", {"enabled": True, "tvshow_nfo": False, "artwork": False})
+    files = dl_run(tmp_path, monkeypatch, caplog, on_disk, existing_file_policy="skip")
+    assert files == []  # a skipped title delivered nothing, so --max-downloads does not count it
+    assert (tmp_path / "out" / "Show.mkv").read_bytes() == b"mine"
+    assert parse(tmp_path / "out" / "Show.nfo").tag == "episodedetails"
