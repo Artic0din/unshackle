@@ -28,6 +28,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Iterator, Sequence
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -309,26 +310,22 @@ def _entries(event: str, mode: str, overrides: Sequence[str] = ()) -> Iterator[E
 def _stop(proc: subprocess.Popen[bytes]) -> None:
     """Stop a timed-out script and everything it started: SIGTERM to its group, then SIGKILL."""
     if os.name == "nt":
+        # /T also ends the processes the script started; proc.kill() alone ends only the script.
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(  # nosec B603 B607
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=KILL_GRACE
+            )
         proc.kill()
         proc.wait()
         return
-    # start_new_session made the script its own group leader, so its pid is the group id.
-    deadline = time.monotonic() + KILL_GRACE
-    try:
+    # start_new_session made the script its own group leader, so its pid is the group id. The script
+    # stays unreaped until the SIGKILL: its zombie pins that id, so no signal can reach a group that
+    # reused the number. The cost is the full grace, as a pinned group always looks occupied.
+    with suppress(OSError):  # the group is already gone
         os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:  # the group is already gone
-        pass
-    while time.monotonic() < deadline:
-        proc.poll()  # reap the script: a zombie leader still counts as a group member
-        try:
-            os.killpg(proc.pid, 0)
-        except OSError:  # every process in the group has exited
-            return
-        time.sleep(0.05)
-    try:
+    time.sleep(KILL_GRACE)
+    with suppress(OSError):
         os.killpg(proc.pid, signal.SIGKILL)  # also reaches children that outlived the script
-    except OSError:
-        pass
     proc.wait()
 
 

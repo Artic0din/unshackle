@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -198,6 +200,32 @@ def test_a_script_that_ignores_sigterm_is_killed(monkeypatch, tmp_path, caplog):
     dispatch("success", "file", {})
     assert time.monotonic() - start < 10
     assert "exceeded its 1s timeout" in caplog.text
+
+
+@posix_only
+def test_the_script_stays_unreaped_until_its_group_is_killed(monkeypatch):
+    monkeypatch.setattr(ps, "KILL_GRACE", 0.2)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    sent, killpg = [], os.killpg
+
+    def record(pgid, sig):
+        sent.append((sig, proc.returncode))  # a reaped leader frees its pid for another group to reuse
+        killpg(pgid, sig)
+
+    monkeypatch.setattr(ps.os, "killpg", record)
+    ps._stop(proc)
+    assert sent == [(signal.SIGTERM, None), (signal.SIGKILL, None)]
+    assert proc.returncode is not None
+
+
+def test_windows_timeout_kills_the_script_tree(monkeypatch):
+    runs, calls = [], []
+    proc = type("P", (), {"pid": 4321, "kill": lambda self: calls.append("kill"), "wait": lambda self: 0})()
+    monkeypatch.setattr(ps.os, "name", "nt")
+    monkeypatch.setattr(ps.subprocess, "run", lambda argv, **kw: runs.append(argv))
+    ps._stop(proc)
+    assert runs == [["taskkill", "/F", "/T", "/PID", "4321"]]
+    assert calls == ["kill"]
 
 
 @pytest.mark.parametrize("disabled", [{"timeout": 0}, {"timeout": None}])
