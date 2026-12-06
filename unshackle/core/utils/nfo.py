@@ -278,7 +278,7 @@ def show_folder(video: Path, show_root: Path | None, template: str) -> Path | No
         return None
     depth = 0
     for segment in (s for s in re.split(r"[\\/]", template) if s.strip()):
-        if "{title" in segment:
+        if re.search(r"\{title\??\}", segment):
             break
         if "{" in segment:
             return None

@@ -230,6 +230,7 @@ def test_the_nfo_follows_the_existing_file_policy(video: Path, policy: str, expe
         ("Shows/{title}/Season {season}", "Shows/Show & Co/Season 00", "Shows/Show & Co"),
         ("{title}/Season {season}", "Show & Co/Season 00", "Show & Co"),
         ("{season}/{title}", "Season 00/Show & Co", None),  # the folder above can render empty
+        ("{title_type}/{title}/Season {season}", "series/Show & Co/Season 00", None),  # not the show's name
         ("Shows/Season {season}", "Shows/Season 00", None),  # no folder is the show's
     ],
 )
