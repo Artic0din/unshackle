@@ -1139,8 +1139,8 @@ def download(
                 raise OSError(answer.reason)
             # after the verdict, not before the request: a sibling part may have claimed the validator meanwhile
             if part_mode and shared_etag is not None and shared_etag.claim(answer.etag) != answer.etag:
-                expected = shared_etag.value if shared_etag.value is not None else "no strong ETag"
-                raise OSError(f"part got ETag {stream.header('ETag')!r}, expected {expected}")
+                expected_etag = shared_etag.value if shared_etag.value is not None else "no strong ETag"
+                raise OSError(f"part got ETag {stream.header('ETag')!r}, expected {expected_etag}")
             validator = answer.etag
             resumed = answer.verdict is Verdict.APPEND
             if not part_mode and not resumed:
