@@ -78,6 +78,7 @@ from unshackle.core.placement import (
     track_file_tail,
     unique_path,
 )
+from unshackle.core.playback import PlaybackScope, playback_outcome, with_playback_scope
 from unshackle.core.providers.tvdb import SEASON_TYPES
 from unshackle.core.proxies.resolve import (
     is_loopback,
@@ -591,6 +592,8 @@ class DiskCheck:
 
 
 class dl:
+    playback: PlaybackScope
+
     def find_custom_font(self, font_name: str) -> Path | None:
         """
         Find font in custom fonts directory.
@@ -1876,6 +1879,7 @@ class dl:
         return RunOutcome(list(self.completed_files), list(self.skipped_subtitles), self.download_error)
 
     @with_task_temp
+    @with_playback_scope
     def result(
         self,
         service: TitleSource,
@@ -2448,6 +2452,7 @@ class dl:
             if max_downloads and downloaded >= max_downloads:
                 self.log.info(f"Reached --max-downloads {max_downloads}: stopping before {title}")
                 break
+            self.playback.begin(title)
             published = len(self.completed_files)
 
             if progress_sink:
@@ -2825,6 +2830,7 @@ class dl:
                         )
 
             except KeyboardInterrupt:
+                self.playback.end("cancelled")
                 console.print(Padding(":x: Download Cancelled...", (0, 5, 1, 5)))
                 log_event(
                     "download_tracks",
@@ -2841,6 +2847,7 @@ class dl:
                 # Reported and swallowed (no re-raise): cli_result exits 1 on it, and the API
                 # worker reads it from the outcome rather than completing with no output.
                 self.download_error = e
+                self.playback.end(playback_outcome(e))
                 console.print(Padding(Group(*self.failure_lines(e)), (1, 5)))
                 if not isinstance(e, click.ClickException) and not retries_exhausted(e):
                     console.print_exception()
@@ -3217,7 +3224,6 @@ class dl:
                     login.save_cookies(cookie_file, service.login_cookies)
 
         self.keys.wait_vault_writes()
-        service.close()
 
         if post_script_folders and post_script_sample:
             run_context = dict.fromkeys(post_script_sample, "")

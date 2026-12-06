@@ -670,6 +670,12 @@ of these hooks and no `track.downloader` of the service, so put what the client 
 `track.data`, or leave it to core. Also override `search()` to yield
 `SearchResult` objects for `unshackle search`.
 
+Override `release_playback(title, outcome)` to let go of what a playback holds, such as a
+stream lease or a heartbeat thread. unshackle calls it once for each title it starts (from
+before `get_tracks`), before the next title starts and before `close()`, with `outcome` set to `"completed"`,
+`"cancelled"` (Ctrl+C or a cancelled download) or `"failed"`. It runs on the server for a
+`--remote` client too. unshackle logs an exception it raises, so release once and do not raise.
+
 !!! warning "Set `ANONYMOUS_SEARCH` only for a search that needs no account"
     With `ANONYMOUS_SEARCH = True`, `search()` operates on an HTTP session with no cookies, and
     `authenticate()` does not run. Set it only when the search results do not depend on the
