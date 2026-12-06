@@ -48,6 +48,7 @@ from unshackle.core.tunnel import (
     is_ip_literal,
     is_local_ip,
     is_public_ip,
+    netrc_auth_for,
     netrc_auth_hop,
     tunnel_proxy,
 )
@@ -991,3 +992,25 @@ def test_a_netrc_that_cannot_be_read_adds_no_credentials_and_no_error(
         path.write_text("machine srv login user password secret bogus-token\n")
     monkeypatch.setenv("NETRC", str(path))
     assert hop_headers("http://srv:8786/api/tunnel", {"X-Secret-Key": "k"}) == {"X-Secret-Key": "k"}
+
+
+def test_netrc_auth_for_preserves_unicode_host_spelling_on_initial_origin_and_not_across_redirects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A configured Unicode host matches its Unicode .netrc entry like requests, without leaking across redirects."""
+    (tmp_path / "netrc").write_text('machine "bücher.example" login uuser password upass\n', encoding="utf8")
+    monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+    expected = requests.Session().prepare_request(requests.Request("GET", "https://bücher.example/api/health")).headers
+
+    middleware = netrc_auth_for("wss://bücher.example/api/tunnel")
+
+    async def handler(r: Any) -> Any:
+        return r.headers
+
+    # aiohttp converts wss://bücher.example -> https://xn--bcher-kva.example before running middleware.
+    initial_req = SimpleNamespace(url=URL("https://bücher.example/api/tunnel"), headers=CIMultiDict())
+    assert asyncio.run(middleware(initial_req, handler)) == {"Authorization": expected["Authorization"]}  # type: ignore[arg-type]
+
+    # A redirect to another origin must NOT receive the Unicode origin's credentials.
+    redirect_req = SimpleNamespace(url=URL("https://other.example/api/tunnel"), headers=CIMultiDict())
+    assert asyncio.run(middleware(redirect_req, handler)) == {}  # type: ignore[arg-type]

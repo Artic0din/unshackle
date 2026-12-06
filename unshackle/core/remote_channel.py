@@ -40,7 +40,7 @@ from unshackle.core.remote_protocol import (
     LogRecord,
 )
 from unshackle.core.remote_service import RemoteError, cancelled, pause, quiet, require_run, ws_headers
-from unshackle.core.tunnel import HEARTBEAT, env_proxy_hop, netrc_auth_hop, refusal, retry_after, run_loop, ws_tls
+from unshackle.core.tunnel import HEARTBEAT, env_proxy_hop, netrc_auth_for, refusal, retry_after, run_loop, ws_tls
 from unshackle.core.utils.redact import safe_display_url
 
 if TYPE_CHECKING:
@@ -285,7 +285,9 @@ class WebSocketChannel:
     async def connect(self) -> None:
         backoff = RECONNECT_DELAY
         retried = False
-        async with aiohttp.ClientSession(headers=self.headers, middlewares=(env_proxy_hop, netrc_auth_hop)) as http:
+        async with aiohttp.ClientSession(
+            headers=self.headers, middlewares=(env_proxy_hop, netrc_auth_for(self.service.client.server_url))
+        ) as http:
             while True:
                 code = None
                 url = (
