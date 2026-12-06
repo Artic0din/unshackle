@@ -196,6 +196,7 @@ class _Service:
         self.cues: list[Cue] = []
         self.shown = ""
         self.since = 0.0
+        self.replaced = False  # a visible window was hidden or cleared since the last settle
 
     def screen(self) -> str:
         visible = sorted((w.anchor, n) for n, w in self.windows.items() if w.visible)
@@ -204,9 +205,10 @@ class _Service:
     def settle(self, time: float) -> None:
         """Turn a change of the visible text at ``time`` into cues; text that only grows extends its cue."""
         text = self.screen()
+        replaced, self.replaced = self.replaced, False
         if text == self.shown:
             return
-        if self.shown and text.startswith(self.shown):
+        if self.shown and not replaced and text.startswith(self.shown):
             self.shown = text
             return
         if self.shown:
@@ -266,8 +268,10 @@ class _Service:
     def _c0(self, code: int, data: bytes, pos: int) -> int:
         window = self._window()
         if code == 0x18:  # P16
-            if pos + 2 <= len(data):
-                self._text(chr(int.from_bytes(data[pos : pos + 2], "big")))
+            char = int.from_bytes(data[pos : pos + 2], "big")
+            # a surrogate is no character (e.g. EUC-KR bytes), and UTF-8 cannot write it
+            if pos + 2 <= len(data) and not 0xD800 <= char <= 0xDFFF:
+                self._text(chr(char))
             return pos + 2
         if code >= 0x18:
             return pos + 2
@@ -279,6 +283,7 @@ class _Service:
             window.col -= 1
             del window.lines[window.row][window.col : window.col + 1]
         elif code == 0x0C:  # FF
+            self.replaced |= window.visible
             window.clear()
         elif code == 0x0D:  # CR
             window.carriage_return()
@@ -293,22 +298,27 @@ class _Service:
                 self.current = code - 0x80
         elif code == 0x88:  # CLW
             for _, window in self._each(params[0]):
+                self.replaced |= window.visible
                 window.clear()
         elif code == 0x89:  # DSW
             for _, window in self._each(params[0]):
                 window.visible = True
         elif code == 0x8A:  # HDW
             for _, window in self._each(params[0]):
+                self.replaced |= window.visible
                 window.visible = False
         elif code == 0x8B:  # TGW
             for _, window in self._each(params[0]):
+                self.replaced |= window.visible
                 window.visible = not window.visible
         elif code == 0x8C:  # DLW
-            for n, _ in self._each(params[0]):
+            for n, window in self._each(params[0]):
+                self.replaced |= window.visible
                 del self.windows[n]
                 if self.current == n:
                     self.current = None
         elif code == 0x8F:  # RST
+            self.replaced |= any(w.visible for w in self.windows.values())
             self.windows.clear()
             self.current = None
         elif code == 0x92:  # SPL

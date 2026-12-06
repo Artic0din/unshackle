@@ -784,6 +784,7 @@ class Video(Track):
                 name=cc.get("name") or None,
                 cc=True,
             )
+            track.sample_start = self.sample_start  # the cues count from the first frame of the sampled video
             track.path = config.directories.temp / config.filenames.subtitle.format(id=track_id, language=language)
             track.path.parent.mkdir(parents=True, exist_ok=True)
             track.path.write_text(cea708.to_srt(cues[n]), encoding="utf8")

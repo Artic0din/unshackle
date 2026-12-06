@@ -202,6 +202,26 @@ def test_decode_ends_a_caption_left_on_screen_at_the_last_frame() -> None:
     assert cea708.decode(stream(10, cc, False, False), False, {1}) == {1: [Cue(0.04, 0.4, "STILLé ♪")]}
 
 
+def test_decode_keeps_a_pop_on_caption_its_replacement_starts_with() -> None:
+    """Hiding NO and showing NOT NOW in one frame replaces the caption; it does not extend NO."""
+    cc = {
+        5: dtvcc([(1, b) for b in show("NO")]),
+        25: dtvcc([(1, b) for b in [*show("NOT NOW", window=1), *hide(0)]]),
+        45: dtvcc([(1, b) for b in hide(1)]),
+    }
+    assert cea708.decode(stream(50, cc, False, False), False, {1}) == {
+        1: [Cue(0.2, 1.0, "NO"), Cue(1.0, 1.8, "NOT NOW")]
+    }
+
+
+def test_decode_skips_a_p16_surrogate_that_srt_cannot_encode() -> None:
+    """P16 D8 A1 (EUC-KR in a Korean service) is no Unicode character; 4E 2D is U+4E2D."""
+    cc = {1: dtvcc([(1, define(0) + bytes([0x89, 0x01, 0x18, 0xD8, 0xA1, 0x18, 0x4E, 0x2D]) + b"OK")])}
+    cues = cea708.decode(stream(5, cc, False, False), False, {1})[1]
+    assert cues == [Cue(0.04, 0.2, "\u4e2dOK")]
+    cea708.to_srt(cues).encode("utf8")
+
+
 def test_to_srt() -> None:
     assert cea708.to_srt([Cue(0.04, 3661.5, "A\nB"), Cue(3661.5, 3662.0, "C")]) == (
         "1\n00:00:00,040 --> 01:01:01,500\nA\nB\n\n2\n01:01:01,500 --> 01:01:02,000\nC\n\n"
@@ -244,6 +264,15 @@ def test_extract_cea708_makes_a_cc_track_per_declared_service(
     ]
     assert tracks[0].path and tracks[0].path.read_text(encoding="utf8") == cea708.to_srt(EXPECTED[1])
     assert "SERVICE3 has no captions" in caplog.text
+
+
+def test_extract_cea708_tracks_share_the_video_sample_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cues count from the first sampled frame, so a --sample mux must shift them as it shifts the video."""
+    monkeypatch.setattr(config.directories, "temp", tmp_path)
+    monkeypatch.setattr(cea708, "extract", lambda *_: {1: EXPECTED[1], 2: EXPECTED[2]})
+    track = video(tmp_path, MANIFEST_CC[:2])
+    track.sample_start = 12.5
+    assert [t.sample_start for t in track.extract_cea708()] == [12.5, 12.5]
 
 
 @pytest.mark.parametrize("error", [OSError("ffmpeg missing"), subprocess.CalledProcessError(1, ["ffmpeg"])])
