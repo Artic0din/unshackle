@@ -2139,6 +2139,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#post-apisessionsession_idrelease" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        POST /api/session/{session_id}/release
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#get-apisessionsession_id" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2719,6 +2730,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#post-apisessionsession_idrelease" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        POST /api/session/{session_id}/release
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#get-apisessionsession_id" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2894,6 +2916,11 @@ in the wire form of <code>unshackle/core/wire.py</code>. To set up <code>dl --re
 <td><a href="#post-apisessionsession_idkeysbad">Report a server-vault content key that did not decrypt</a>.</td>
 </tr>
 <tr>
+<td><code>POST</code></td>
+<td><code>/api/session/{session_id}/release</code></td>
+<td><a href="#post-apisessionsession_idrelease">Release the playback of a title the client ended</a>.</td>
+</tr>
+<tr>
 <td><code>GET</code></td>
 <td><code>/api/session/{session_id}</code></td>
 <td><a href="#get-apisessionsession_id">Remote session info</a>.</td>
@@ -2967,7 +2994,7 @@ the newlines must go out at once.</p>
 </table>
 <p>A prompt or a CDM call that waits for the client does not change the login state: it stays
 <code>authenticating</code> during that time. Each service route
-(<code>titles</code>, <code>tracks</code>, <code>segments</code>, <code>segment_filter</code>, <code>samples</code>, <code>license</code>, <code>keys</code>, <code>keys/bad</code>) answers
+(<code>titles</code>, <code>tracks</code>, <code>segments</code>, <code>segment_filter</code>, <code>samples</code>, <code>license</code>, <code>keys</code>, <code>keys/bad</code>, <code>release</code>) answers
 <code>400 INVALID_INPUT</code> while the login state is <code>authenticating</code>, and <code>401 AUTH_FAILED</code> after a failed
 login.</p>
 <p>A prompt waits up to 600 seconds for its answer. When the time ends, the login fails. A prompt after
@@ -3558,7 +3585,7 @@ It gets the records it missed that the session log buffer still holds, the last 
 life of the remote session. When the channel drops, the client connects again with a backoff from 1 to
 30 seconds. A refused upgrade at the start ends the run with an error that names the host and the
 status. A service route (<code>titles</code>, <code>tracks</code>, <code>segments</code>, <code>segment_filter</code>, <code>samples</code>, <code>license</code>,
-<code>keys</code> and <code>keys/bad</code>) of a remote session whose client never opened the channel gets
+<code>keys</code>, <code>keys/bad</code> and <code>release</code>) of a remote session whose client never opened the channel gets
 <code>426 CLIENT_OUTDATED</code>.</p>
 <table>
 <thead>
@@ -4225,18 +4252,53 @@ client never learns the server vault names.</p>
 </tr>
 </tbody>
 </table>
+<h3 id="post-apisessionsession_idrelease"><code>POST /api/session/{session_id}/release</code><a class="headerlink" href="#post-apisessionsession_idrelease" title="Permanent link">&para;</a></h3>
+<p>Release the playback of a title (<code>PlaybackRelease</code>). The client sends it once for each title it
+started, even when its tracks request failed, when the download of that title ends: <code>completed</code>, <code>cancelled</code> (Ctrl+C or a cancelled
+download) or <code>failed</code>. The server calls the service's <code>release_playback</code>, so a service that holds a
+stream lease or a heartbeat for a playback lets it go before the client starts the next title. A
+client ignores an error of this route and never waits out a rate limit for it, so an older server without
+it changes nothing.</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="p">{</span><span class="w"> </span><span class="nt">"title_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;title_id&gt;"</span><span class="p">,</span><span class="w"> </span><span class="nt">"outcome"</span><span class="p">:</span><span class="w"> </span><span class="s2">"completed"</span><span class="w"> </span><span class="p">}</span>
+</span></code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Error code</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>200</code></td>
+<td>-</td>
+<td><code>{"released": true}</code>. <code>{"released": false}</code>: the service raised, and the server logged the error.</td>
+</tr>
+<tr>
+<td><code>400</code></td>
+<td><code>INVALID_INPUT</code></td>
+<td>An unknown outcome, or a title the remote session does not have.</td>
+</tr>
+<tr>
+<td><code>404</code></td>
+<td><code>SESSION_NOT_FOUND</code></td>
+<td>No such remote session.</td>
+</tr>
+</tbody>
+</table>
 <h3 id="get-apisessionsession_id"><code>GET /api/session/{session_id}</code><a class="headerlink" href="#get-apisessionsession_id" title="Permanent link">&para;</a></h3>
 <p>Remote session info (<code>SessionInfo</code>).</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="10:1"><input checked="checked" id="__tabbed_10_1" name="__tabbed_10" type="radio" /><div class="tabbed-labels"><label for="__tabbed_10_1">Response <code>200</code></label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
-<div class="language-json highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="p">{</span>
-</span><span id="__span-15-2"><a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a><span class="w">  </span><span class="nt">"session_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"d4e5f6a7-..."</span><span class="p">,</span>
-</span><span id="__span-15-3"><a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a><span class="w">  </span><span class="nt">"service"</span><span class="p">:</span><span class="w"> </span><span class="s2">"EXAMPLE"</span><span class="p">,</span>
-</span><span id="__span-15-4"><a id="__codelineno-15-4" name="__codelineno-15-4" href="#__codelineno-15-4"></a><span class="w">  </span><span class="nt">"valid"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span>
-</span><span id="__span-15-5"><a id="__codelineno-15-5" name="__codelineno-15-5" href="#__codelineno-15-5"></a><span class="w">  </span><span class="nt">"track_count"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span>
-</span><span id="__span-15-6"><a id="__codelineno-15-6" name="__codelineno-15-6" href="#__codelineno-15-6"></a><span class="w">  </span><span class="nt">"title_count"</span><span class="p">:</span><span class="w"> </span><span class="mi">10</span>
-</span><span id="__span-15-7"><a id="__codelineno-15-7" name="__codelineno-15-7" href="#__codelineno-15-7"></a><span class="p">}</span>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="p">{</span>
+</span><span id="__span-16-2"><a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a><span class="w">  </span><span class="nt">"session_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"d4e5f6a7-..."</span><span class="p">,</span>
+</span><span id="__span-16-3"><a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a><span class="w">  </span><span class="nt">"service"</span><span class="p">:</span><span class="w"> </span><span class="s2">"EXAMPLE"</span><span class="p">,</span>
+</span><span id="__span-16-4"><a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a><span class="w">  </span><span class="nt">"valid"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span>
+</span><span id="__span-16-5"><a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a><span class="w">  </span><span class="nt">"track_count"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span>
+</span><span id="__span-16-6"><a id="__codelineno-16-6" name="__codelineno-16-6" href="#__codelineno-16-6"></a><span class="w">  </span><span class="nt">"title_count"</span><span class="p">:</span><span class="w"> </span><span class="mi">10</span>
+</span><span id="__span-16-7"><a id="__codelineno-16-7" name="__codelineno-16-7" href="#__codelineno-16-7"></a><span class="p">}</span>
 </span></code></pre></div>
 </div>
 </div>
@@ -4270,10 +4332,10 @@ API key and IP address that still runs under this ID ends too: it makes no remot
 <div class="tabbed-set tabbed-alternate" data-tabs="11:1"><input checked="checked" id="__tabbed_11_1" name="__tabbed_11" type="radio" /><div class="tabbed-labels"><label for="__tabbed_11_1">Response <code>200</code></label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
-<div class="language-json highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="p">{</span>
-</span><span id="__span-16-2"><a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a><span class="w">  </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"ok"</span><span class="p">,</span>
-</span><span id="__span-16-3"><a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a><span class="w">  </span><span class="nt">"cache"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"tokens"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;base64 zlib bytes&gt;"</span><span class="p">,</span><span class="w"> </span><span class="nt">"session_web/&lt;sha1&gt;"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;base64 zlib bytes&gt;"</span><span class="w"> </span><span class="p">}</span>
-</span><span id="__span-16-4"><a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a><span class="p">}</span>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="p">{</span>
+</span><span id="__span-17-2"><a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a><span class="w">  </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"ok"</span><span class="p">,</span>
+</span><span id="__span-17-3"><a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a><span class="w">  </span><span class="nt">"cache"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"tokens"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;base64 zlib bytes&gt;"</span><span class="p">,</span><span class="w"> </span><span class="nt">"session_web/&lt;sha1&gt;"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;base64 zlib bytes&gt;"</span><span class="w"> </span><span class="p">}</span>
+</span><span id="__span-17-4"><a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a><span class="p">}</span>
 </span></code></pre></div>
 </div>
 </div>

@@ -2940,6 +2940,8 @@ Two kinds of members matter: <strong>class variables</strong> that give the deta
 <li><strong>Event callbacks</strong>: <code>on_segment_downloaded</code>, <code>on_track_downloaded</code>,
   <code>on_track_decrypted</code>, <code>on_track_repacked</code>, <code>on_track_multiplex</code> let a service react to
   pipeline events.</li>
+<li><strong><code>release_playback(title, outcome)</code></strong>: releases the stream lease or heartbeat of one title,
+  once per title, with <code>completed</code>, <code>cancelled</code> or <code>failed</code>, before the next title and <code>close()</code>.</li>
 </ul>
 <h3 id="what-__init__-wires-up-for-you">What <code>__init__</code> wires up for you<a class="headerlink" href="#what-__init__-wires-up-for-you" title="Permanent link">&para;</a></h3>
 <p>You rarely override <code>__init__</code>. The base constructor takes the Click context and sets

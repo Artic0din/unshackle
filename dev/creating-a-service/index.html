@@ -3192,6 +3192,11 @@ unshackle decrypted the track and after <code>on_track_decrypted</code>. A <code
 of these hooks and no <code>track.downloader</code> of the service, so put what the client needs in
 <code>track.data</code>, or leave it to core. Also override <code>search()</code> to yield
 <code>SearchResult</code> objects for <code>unshackle search</code>.</p>
+<p>Override <code>release_playback(title, outcome)</code> to let go of what a playback holds, such as a
+stream lease or a heartbeat thread. unshackle calls it once for each title it starts (from
+before <code>get_tracks</code>), before the next title starts and before <code>close()</code>, with <code>outcome</code> set to <code>"completed"</code>,
+<code>"cancelled"</code> (Ctrl+C or a cancelled download) or <code>"failed"</code>. It runs on the server for a
+<code>--remote</code> client too. unshackle logs an exception it raises, so release once and do not raise.</p>
 <div class="admonition warning">
 <p class="admonition-title">Set <code>ANONYMOUS_SEARCH</code> only for a search that needs no account</p>
 <p>With <code>ANONYMOUS_SEARCH = True</code>, <code>search()</code> operates on an HTTP session with no cookies, and
