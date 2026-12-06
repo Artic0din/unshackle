@@ -1687,9 +1687,12 @@ class HLS:
         """
         Convert HLS EXT-X-KEY data to initialized DRM objects.
 
+        An AES-128 or identity SAMPLE-AES key gets no DRM object here: its URI can need the service cookies, so the
+        key plan of the media playlist fetches it with the download session.
+
         Parameters:
             keys: The m3u8 `EXT-X-KEY` objects.
-            proxy: Optional proxy string used for requesting AES-128 URIs.
+            proxy: Optional proxy string for the session that `get_drm` gets.
 
         Raises a NotImplementedError when unshackle can use none of the DRM systems.
         """
@@ -1705,7 +1708,7 @@ class HLS:
             run_proxy.pin(session)
 
         for key in keys:
-            if key.method == "SAMPLE-AES" and uri_key(key):
+            if uri_key(key):
                 continue  # the key plan of the media playlist fetches it with the download session and its cookies
             try:
                 drm = HLS.get_drm(key, session)

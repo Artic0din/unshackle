@@ -21,6 +21,7 @@ from pywidevine.pssh import PSSH
 
 from tests.core.test_clearkey import encrypt as aes_cbc
 from tests.core.test_hls_licence_only_key_rotation import key_tag
+from tests.core.test_resume_hls_integration import _Handler
 from tests.core.test_resume_hls_integration import server as server  # noqa: F401
 from unshackle.core import binaries
 from unshackle.core.cdm.detect import cdm_type_stub
@@ -335,6 +336,53 @@ def test_aes_128_fmp4_is_decrypted_past_the_tag(server: Any, tmp_path: Path, mon
     )
 
     assert output == INIT + PLAIN[2] + PLAIN[3]
+
+
+class ServiceCookieKeys(_Handler):
+    """Refuses a key request with no service cookie, as a cookie-protected key URI does."""
+
+    def do_GET(self) -> None:
+        if self.path[1:] in KEYS and self.headers.get("Cookie") != "auth=ok":
+            with self.server.lock:  # type: ignore[attr-defined]
+                self.server.requests.append(f"{self.path} refused")  # type: ignore[attr-defined]
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        super().do_GET()
+
+
+def test_a_master_aes_128_session_key_is_fetched_by_the_download_with_the_service_cookies(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #176: track discovery requests no key, and the download fetches it with the session that holds the cookie."""
+    server.RequestHandlerClass = ServiceCookieKeys
+    server.routes |= {"/k1": KEYS["k1"], "/media.m3u8": playlist({0: [K1]}).encode()}
+    server.routes |= {f"/s{i}.ts": encrypt(i, "k1") for i in range(len(PLAIN))}
+    master = (
+        '#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI="k1"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="mp4a.40.2"\n'
+    )
+    url = f"http://127.0.0.1:{server.server_address[1]}/master.m3u8"
+
+    track = HLS.from_text(master + "media.m3u8\n", url).to_tracks("en").audio[0]
+
+    assert server.requests == []
+    session = requests.Session()
+    session.cookies.set("auth", "ok")
+    monkeypatch.setattr(config, "sample", None)
+    ctx = DownloadContext(
+        save_path=tmp_path / "audio.ts",
+        save_dir=tmp_path / "audio_segments",
+        progress=lambda **_: None,
+        session=session,
+        license_widevine=lambda drm, track_kid=None: pytest.fail("a licence was requested"),
+        cdm=None,
+        max_workers=2,
+    )
+    HLS.download_track(track, ctx)
+
+    assert ctx.save_path.read_bytes() == b"".join(PLAIN)
+    assert [path for path in server.requests if "k1" in path] == ["/k1"]
 
 
 TWO_WV = {0: [WV_A], 3: [WV_B]}
