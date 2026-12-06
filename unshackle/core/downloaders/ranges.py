@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -42,6 +42,7 @@ class Answer:
     """A verdict with the complete length known after it, the body length to expect, and the error line.
 
     ``content_range`` is the response's Content-Range only when the verdict proved that it answers the request.
+    ``etag`` is the response's strong ETag, the validator the transfer holds once a WRITE or APPEND body is on disk.
     """
 
     verdict: Verdict
@@ -49,11 +50,20 @@ class Answer:
     length: int
     content_range: ContentRange | None = None
     reason: str = ""
+    etag: str | None = None
 
 
 def _range_value(headers: Mapping[str, Any] | None) -> str | None:
     """The value of a Range header in ``headers``, any case. Gives None when there is none."""
     return next((str(v) for k, v in (headers or {}).items() if str(k).lower() == "range"), None)
+
+
+def strong_etag(value: str | bytes | None) -> str | None:
+    """``value`` when it is one strong entity-tag (RFC 9110 8.8.3): quoted, non-empty, no ``W/``. Else None."""
+    if isinstance(value, bytes):
+        value = value.decode("latin1", "replace")
+    tag = (value or "").strip()
+    return tag if re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]+"', tag) else None
 
 
 def has_range_header(item: dict[str, Any]) -> bool:
@@ -76,24 +86,50 @@ def range_answer(
     encoded: bool = False,
     total: int | None = None,
     part: tuple[int, int] | None = None,
+    etag: str | bytes | None = None,
+    validator: str | None = None,
 ) -> Answer:
-    """Judge a response to a request with ``headers`` from its status and Content-Range header.
+    """Judge a response to a request with ``headers`` from its status and Content-Range and ETag headers.
 
     ``length`` is the declared body length (0 when unknown), ``total`` the complete length known before this
     response, and ``part`` the inclusive ``(offset, end)`` of the part a PART request belongs to. A 416 to a
     resume gets FINISHED or RESTART; the caller raises any other HTTP error status before it acts on the verdict.
+    ``validator`` is the strong ETag the transfer holds: an appended body or a part must carry it in ``etag``.
     """
     value = _range_value(headers) or ""
     if isinstance(content_range, bytes):
         content_range = content_range.decode("latin1", "replace")
     header = str(content_range or "").strip()
+    if mode is Mode.ITEM:
+        return _item_answer(value, status, header, length, encoded, total)
     if mode is Mode.PART:
         if part is None:
             raise ValueError("a PART answer needs the part's (offset, end)")
-        return _part_answer(value, status, header, length, total, part)
-    if mode is Mode.ITEM:
-        return _item_answer(value, status, header, length, encoded, total)
-    return _resume_answer(value, status, header, length, encoded, total)
+        answer = _part_answer(value, status, header, length, total, part)
+    else:
+        answer = _resume_answer(value, status, header, length, encoded, total)
+    return _validated(mode, status, answer, etag, validator)
+
+
+def _validated(mode: Mode, status: int, answer: Answer, etag: str | bytes | None, validator: str | None) -> Answer:
+    """Refuse to add a body from another version of the resource to bytes the transfer already holds.
+
+    An appended body or a part must carry the transfer's strong ETag once it has one, so a changed, weak or missing
+    ETag discards a resume's partial (RESTART) or fails a part (REJECT). A 412 is the server refusing the resume's
+    If-Match. A body written from byte 0 starts the file over, and a transfer that never saw a strong ETag has only
+    the Content-Range checks.
+    """
+    served = strong_etag(etag)
+    adds = answer.verdict is Verdict.APPEND or (mode is Mode.PART and answer.verdict is Verdict.WRITE)
+    if validator is not None and ((mode is Mode.RESUME and status == 412) or (adds and served != validator)):
+        if mode is Mode.PART:
+            return Answer(
+                Verdict.REJECT, answer.total, answer.length, reason=f"part got ETag {etag!r}, expected {validator}"
+            )
+        return Answer(
+            Verdict.RESTART, None, answer.length, reason=f"resume got {status} ETag {etag!r}, expected {validator}"
+        )
+    return replace(answer, etag=served)
 
 
 def _resume_answer(value: str, status: int, header: str, length: int, encoded: bool, total: int | None) -> Answer:

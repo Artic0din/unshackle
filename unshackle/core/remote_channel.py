@@ -28,6 +28,7 @@ from unshackle.core.authentication import (
     failure_after,
 )
 from unshackle.core.console import prompt_user, show_approval, show_notice, show_qr
+from unshackle.core.notifications import notify_needs_auth
 from unshackle.core.remote_protocol import (
     CHANNEL_ROUTE,
     CHANNEL_SESSION_GONE,
@@ -117,6 +118,7 @@ class ServerMessages:
 
         prompt = sanitize_log(prompt, keep_lines=True)
         code = server_qr(qr)
+        notify_needs_auth(getattr(self.service, "service_tag", ""), "login input")
         bridge = self.service._input_bridge
         try:
             return str(bridge.request_input(prompt, qr=code) if bridge else prompt_user(prompt, code))
@@ -137,6 +139,8 @@ class ServerMessages:
             if approval == self.approval:
                 return
             previous, self.approval = self.approval, approval
+            if previous is None and approval is not None:  # a refreshed code is the same wait
+                notify_needs_auth(getattr(self.service, "service_tag", ""), "a login approval")
             bridge = self.service._input_bridge
             if bridge is not None:
                 # auth_qr is what /api/remote/logins shows its owner; elsewhere it is a notice's public qr, so

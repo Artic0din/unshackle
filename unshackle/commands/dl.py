@@ -28,7 +28,7 @@ from rich.rule import Rule
 from rich.spinner import Spinner
 from rich.table import Table
 
-from unshackle.core import binaries, login, plugins, process_exit
+from unshackle.core import binaries, login, notifications, plugins, process_exit
 from unshackle.core.cdm.choice import choose_cdm
 from unshackle.core.cdm.detect import cdm_label, cdm_system, cdm_type_stub, is_remote_cdm
 from unshackle.core.cdm.loader import default_device
@@ -1866,7 +1866,14 @@ class dl:
 
     def cli_result(self, *args: Any, **kwargs: Any) -> RunOutcome:
         """Run :meth:`result` for the CLI and exit 1 when a download failed, unless a signal already stops the run."""
-        outcome = self.result(*args, **kwargs)
+        try:
+            outcome = self.result(*args, **kwargs)
+        except Exception as e:
+            if not process_exit.stopping():
+                notifications.notify_outcome(self.service, error=e)
+            raise
+        if not process_exit.stopping():
+            notifications.notify_outcome(self.service, outcome.files, outcome.error)
         if outcome.error is not None and not process_exit.stopping():
             sys.exit(1)
         return outcome
@@ -2130,6 +2137,9 @@ class dl:
         ):
             try:
                 cookies = login.get_cookie_jar(self.service, self.profile)
+                # the cookie file's cookies before authenticate, so each save writes only the cookies this run changed;
+                # none for Firefox cookies, which the file never held
+                cookie_baseline = login.snapshot_login_cookies(cookies) if getattr(cookies, "filename", None) else None
                 credential = login.get_credentials(self.service, self.profile)
                 service.authenticate(cookies, credential)
                 service.cookie_file = getattr(cookies, "filename", None)
@@ -3214,7 +3224,7 @@ class dl:
             if service.login_cookies is not None:
                 cookie_file = login.get_cookie_path(self.service, self.profile)
                 if cookie_file:
-                    login.save_cookies(cookie_file, service.login_cookies)
+                    cookie_baseline = login.save_cookies(cookie_file, service.login_cookies, cookie_baseline)
 
         self.keys.wait_vault_writes()
         service.close()
