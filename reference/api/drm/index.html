@@ -3786,8 +3786,9 @@ For configuring DRM as a user, see <a href="../../../guide/drm-and-cdm/">DRM &am
 
         <p>AES-128 ClearKey (HLS) DRM system.</p>
 
-        <p>Give the IV where possible. If you do not give an IV, unshackle sets it to
-  of the same bit-size as the content key.</p>
+        <p>Give the IV where possible. If you do not give an IV, unshackle uses 16 zero bytes.</p>
+<p>The IV is a 128-bit unsigned integer (RFC 8216 §4.3.2.4): a str is its hexadecimal form with or
+without a 0x or 0X prefix, and bytes are big-endian. A shorter IV is zero-extended on the left.</p>
 
 
 
