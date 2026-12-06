@@ -351,3 +351,53 @@ def test_missing_ffmpeg_removes_preexisting_stale_output_before_raising(
         HLS.merge_segments(segments=spans, save_path=save_path)
 
     assert not save_path.exists()
+
+
+def fmp4_full_init(
+    path: Path,
+    profile: bytes,
+    avg_bitrate: int,
+    sample: bytes,
+    *,
+    track_id: int = 1,
+    default_duration: int = 1000,
+) -> Path:
+    """An fMP4 span with tkhd track ID, mdhd timescale, visual stsd+btrt, and mvex/trex defaults."""
+    tkhd = box(b"tkhd", b"\x00" * 12 + struct.pack(">I", track_id) + b"\x00" * 68)
+    mdhd = box(b"mdhd", b"\x00" * 12 + struct.pack(">I", 90_000) + b"\x00" * 8)
+    visual_header = b"\x00" * 78
+    avcc = box(b"avcC", b"\x01" + profile)
+    btrt = box(b"btrt", struct.pack(">III", 0, avg_bitrate, avg_bitrate))
+    stsd = box(b"stsd", struct.pack(">II", 0, 1) + box(b"avc1", visual_header + avcc + btrt))
+    trex = box(b"trex", struct.pack(">IIIIII", 0, track_id, 1, default_duration, 0, 0))
+    moov = box(b"moov", box(b"trak", tkhd + box(b"mdia", mdhd + stsd)) + box(b"mvex", trex))
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(box(b"ftyp", b"isom") + moov + box(b"mdat", sample))
+    return path
+
+
+def test_spans_with_different_track_ids_or_trex_defaults_refuse_byte_concatenation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even when btrt differs and avcC matches, differing track IDs or trex defaults require FFmpeg."""
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+
+    store_tid = tmp_path / "tid_segments"
+    tid_spans = [
+        fmp4_full_init(store_tid / "0.mp4", b"\x64", 100_000, b"one", track_id=1),
+        fmp4_full_init(store_tid / "1.mp4", b"\x64", 120_000, b"two", track_id=2),
+    ]
+    out_tid = tmp_path / "tid.mp4"
+    with pytest.raises(OSError, match="FFmpeg"):
+        HLS.merge_segments(segments=tid_spans, save_path=out_tid)
+    assert not out_tid.exists()
+
+    store_trex = tmp_path / "trex_segments"
+    trex_spans = [
+        fmp4_full_init(store_trex / "0.mp4", b"\x64", 100_000, b"one", default_duration=9_000),
+        fmp4_full_init(store_trex / "1.mp4", b"\x64", 120_000, b"two", default_duration=18_000),
+    ]
+    out_trex = tmp_path / "trex.mp4"
+    with pytest.raises(OSError, match="FFmpeg"):
+        HLS.merge_segments(segments=trex_spans, save_path=out_trex)
+    assert not out_trex.exists()

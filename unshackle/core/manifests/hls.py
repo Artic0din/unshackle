@@ -1257,15 +1257,54 @@ class HLS:
         return bytes(out)
 
     @staticmethod
+    def _tkhd_track_id(payload: bytes) -> int | None:
+        if not payload:
+            return None
+        offset = 20 if payload[0] == 1 else 12
+        if len(payload) < offset + 4:
+            return None
+        return struct.unpack_from(">I", payload, offset)[0]
+
+    @staticmethod
+    def _mdhd_timescale(payload: bytes) -> int | None:
+        if not payload:
+            return None
+        offset = 20 if payload[0] == 1 else 12
+        if len(payload) < offset + 4:
+            return None
+        return struct.unpack_from(">I", payload, offset)[0]
+
+    @staticmethod
+    def _merge_fallback_config(
+        path: Path,
+    ) -> tuple[list[int | None], list[bytes], list[int | None], list[bytes]] | None:
+        """Byte-copy compatibility fingerprint for ``merge_segments``: timescales, normalized stsd, track IDs, trex."""
+        moov = read_top_level_box(path, b"moov")
+        if moov is None:
+            return None
+        timescales: list[int | None] = []
+        stsds: list[bytes] = []
+        track_ids: list[int | None] = []
+        trexs: list[bytes] = []
+        for kind, body, end in walk(moov):
+            if kind == b"mdhd":
+                timescales.append(HLS._mdhd_timescale(moov[body:end]))
+            elif kind == b"stsd":
+                stsds.append(HLS._normalize_stsd(moov[body:end]))
+            elif kind == b"tkhd":
+                track_ids.append(HLS._tkhd_track_id(moov[body:end]))
+            elif kind == b"trex":
+                trexs.append(moov[body + 4 : end] if end - body >= 4 else moov[body:end])
+        return timescales, stsds, track_ids, trexs
+
+    @staticmethod
     def codec_config(path: Path) -> tuple[int | None, list[bytes]] | None:
-        """The media timescale and normalized sample descriptions of the moov in `path`, or None when it has no moov."""
+        """The media timescale and sample descriptions of the moov in `path`, or None when it has no moov."""
         # shortcut: a change of track ID or trex defaults alone still byte-concatenates; compare them if a stream needs it
         moov = read_top_level_box(path, b"moov")
         if moov is None:
             return None
-        return mdhd_timescale(moov), [
-            HLS._normalize_stsd(moov[body:end]) for kind, body, end in walk(moov) if kind == b"stsd"
-        ]
+        return mdhd_timescale(moov), [moov[body:end] for kind, body, end in walk(moov) if kind == b"stsd"]
 
     @staticmethod
     def merge_segments(
@@ -1375,7 +1414,7 @@ class HLS:
 
         # a byte copy keeps one moov per input and players read the first, so inputs that change codec
         # (or mix fMP4 with non-fMP4 / unparsed inputs) need FFmpeg
-        configs = [HLS.codec_config(segment) for segment in segments]
+        configs = [HLS._merge_fallback_config(segment) for segment in segments]
         if any(codec is not None for codec in configs) and any(codec != configs[0] for codec in configs):
             with suppress(OSError):
                 save_path.unlink(missing_ok=True)
