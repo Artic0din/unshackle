@@ -34,6 +34,20 @@ def get_cookie_path(service: str, profile: str | None) -> Path | None:
     return None
 
 
+def _cookie_save_path(service: str, profile: str | None) -> Path:
+    """Return the cookie file path for saving, reusing an existing (even dangling) profile symlink."""
+    if existing := get_cookie_path(service, profile):
+        return existing
+    candidates = [config.directories.cookies / f"{service}.txt"]
+    if profile:
+        candidates.append(config.directories.cookies / service / f"{profile}.txt")
+    candidates.append(config.directories.cookies / service / "default.txt")
+    for candidate in candidates:
+        if candidate.is_symlink():
+            return candidate
+    return config.directories.cookies / service / f"{profile or 'default'}.txt"
+
+
 def get_cookie_jar(service: str, profile: str | None) -> CookieJar | None:
     """
     Get Service Cookies for Profile.
@@ -253,9 +267,8 @@ def save_login_cookies(
     if not held and not expired:
         return
     baseline = baseline or {}
-    cookie_file = (
-        get_cookie_path(service, profile) or config.directories.cookies / service / f"{profile or 'default'}.txt"
-    )
+    cookie_file = _cookie_save_path(service, profile)
+    cookie_file.resolve().parent.mkdir(parents=True, exist_ok=True)
     with cookie_file_lock(cookie_file):
         target = drop_local_storage(load_cookie_file(cookie_file)) if cookie_file.exists() else None
         target_keys = {cookie_key(c) for c in target or ()}
@@ -286,7 +299,7 @@ def save_login_cookies(
         for cookie in updates:
             target.set_cookie(cookie)
         if not len(target):
-            cookie_file.unlink(missing_ok=True)
+            cookie_file.resolve().unlink(missing_ok=True)
             return
         write_cookie_file(target, cookie_file)
 

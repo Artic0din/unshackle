@@ -590,3 +590,39 @@ def test_a_sign_in_never_saves_a_local_storage_value(monkeypatch: pytest.MonkeyP
     login.save_login_cookies("EXAMPLE", None, _with_local_storage(_jar(session="NEW"), token="fresh"))
 
     assert _rows(file) == {(".example.com", "a"): "1", (".example.com", "session"): "NEW"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+def test_expiring_last_http_cookie_in_shared_symlink_preserves_profile_links(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Removing an emptied shared cookie file unlinks the resolved target and keeps profile symlinks intact."""
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    shared = tmp_path / "shared.txt"
+    shared.write_text(
+        HEADER + _row("sid", "old") + ".localstorage\tTRUE\t/\tFALSE\t0\tauth\tleaked\n",
+        "utf8",
+    )
+    (tmp_path / "EXAMPLE").mkdir()
+    home_link = tmp_path / "EXAMPLE" / "home.txt"
+    work_link = tmp_path / "EXAMPLE" / "work.txt"
+    home_link.symlink_to(shared)
+    work_link.symlink_to(shared)
+
+    class _ExpiredJar:
+        jar = CookieJar()
+        server_expired = {(".example.com", "/", "sid")}
+
+    login.save_login_cookies("EXAMPLE", "work", _ExpiredJar())
+
+    assert not shared.exists()
+    assert home_link.is_symlink()
+    assert work_link.is_symlink()
+    assert login.get_cookie_path("EXAMPLE", "home") is None
+    assert login.get_cookie_path("EXAMPLE", "work") is None
+
+    # A later sign-in reuses the preserved dangling symlink and recreates the shared target for both profiles.
+    login.save_login_cookies("EXAMPLE", "work", _jar(sid="FRESH"))
+    assert shared.exists()
+    assert _names(login.load_cookie_file(home_link)) == {"sid": "FRESH"}
+    assert _names(login.load_cookie_file(work_link)) == {"sid": "FRESH"}
