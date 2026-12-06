@@ -380,7 +380,7 @@ def test_each_key_decrypts_behind_its_own_init_segment(
     monkeypatch.setattr(
         hls_module, "decrypt_track", lambda drm, path, *args, **kwargs: heads.append(path.read_bytes()[:5])
     )
-    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress: save_path.touch())
+    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress, durations: save_path.touch())
 
     download(
         server,
@@ -460,7 +460,9 @@ def test_a_clear_span_has_its_own_init_segment_unless_the_span_before_ends_on_th
     monkeypatch.setattr(
         HLS,
         "merge_segments",
-        lambda segments, save_path, progress: save_path.write_bytes(b"".join(s.read_bytes() for s in segments)),
+        lambda segments, save_path, progress, durations: save_path.write_bytes(
+            b"".join(s.read_bytes() for s in segments)
+        ),
     )
 
     result = download(
@@ -550,7 +552,7 @@ def test_each_init_segment_under_one_key_tag_decrypts_with_the_key_of_its_own_ke
         "decrypt_track",
         lambda drm, path, *args, **kwargs: decrypted.append((path.read_bytes()[:5], set(drm.content_keys))),
     )
-    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress: save_path.touch())
+    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress, durations: save_path.touch())
 
     download(
         server,
