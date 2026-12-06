@@ -40,7 +40,7 @@ def test_run_download_async_sends_share_in_payload(monkeypatch, tmp_path):
         raise Stop
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
-    job = SimpleNamespace(job_id="j1", service="SVC", title_id="t", parameters={})
+    job = SimpleNamespace(job_id="j1", service="SVC", title_id="t", parameters={}, own_speed_limit=False)
     with pytest.raises(Stop):
         asyncio.run(DownloadQueueManager(max_concurrent_downloads=4).run_download_async(job))
     assert seen["payload"]["speed_limit"] == 2_000_000.0

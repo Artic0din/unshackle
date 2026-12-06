@@ -235,7 +235,13 @@ def encode_answer(text: str) -> bytes:
     return (json.dumps(text) + "\n").encode("utf-8")
 
 
-def decode_answer(line: bytes) -> str:
+def encode_speed_limit(rate: float | None) -> bytes:
+    """A live speed limit for the worker, as one JSON object line; an answer line is always a JSON string."""
+    return (json.dumps({"speed_limit": rate}) + "\n").encode("utf-8")
+
+
+def decode_answer(line: bytes) -> Any:
+    """A prompt answer (a string) or a live speed limit (an object) that the parent wrote to the worker's stdin."""
     return json.loads(line.decode("utf-8", errors="replace"))
 
 
@@ -374,6 +380,13 @@ class WorkerProcess:
         if self.process.stdin is None:
             return False
         self.process.stdin.write(encode_answer(text))
+        return True
+
+    def set_speed_limit(self, rate: float | None) -> bool:
+        """Send the worker a new speed limit in bytes/sec, ``None`` to uncap; False when the worker has no stdin."""
+        if self.process.stdin is None or self.process.stdin.is_closing():
+            return False
+        self.process.stdin.write(encode_speed_limit(rate))
         return True
 
     def terminate(self) -> bool:

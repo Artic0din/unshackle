@@ -776,6 +776,20 @@
   },
   "status": 403
  },
+ "GET /api/speed-limit no key": {
+  "body": {
+   "message": "Secret Key is Empty.",
+   "status": 401
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 401
+ },
  "GET /api/tunnel no key": {
   "body": {
    "message": "Secret Key is Empty.",
@@ -1013,6 +1027,66 @@
    "late_status": null
   },
   "status": 401
+ },
+ "POST /api/download/jobs/{job_id}/speed-limit no key": {
+  "body": {
+   "message": "Secret Key is Empty.",
+   "status": 401
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 401
+ },
+ "POST /api/download/jobs/{job_id}/speed-limit not an object": {
+  "body": {
+   "error_code": "FORBIDDEN",
+   "message": "This API key may not run server maintenance. (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: FORBIDDEN 403 POST /api/download/jobs/no-such-job/speed-limit service=- user=test\u2026: This API key may not run server maintenance."
+  ],
+  "stats": {
+   "error": {
+    "code": "FORBIDDEN",
+    "message": "This API key may not run server maintenance.",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 403
+ },
+ "POST /api/download/jobs/{job_id}/speed-limit not json": {
+  "body": {
+   "error_code": "FORBIDDEN",
+   "message": "This API key may not run server maintenance. (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: FORBIDDEN 403 POST /api/download/jobs/no-such-job/speed-limit service=- user=test\u2026: This API key may not run server maintenance."
+  ],
+  "stats": {
+   "error": {
+    "code": "FORBIDDEN",
+    "message": "This API key may not run server maintenance.",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 403
  },
  "POST /api/list-titles no key": {
   "body": {
@@ -2578,6 +2652,66 @@
    "error": {
     "code": "FORBIDDEN",
     "message": "Session access denied",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 403
+ },
+ "POST /api/speed-limit no key": {
+  "body": {
+   "message": "Secret Key is Empty.",
+   "status": 401
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 401
+ },
+ "POST /api/speed-limit not an object": {
+  "body": {
+   "error_code": "FORBIDDEN",
+   "message": "This API key may not run server maintenance. (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: FORBIDDEN 403 POST /api/speed-limit service=- user=test\u2026: This API key may not run server maintenance."
+  ],
+  "stats": {
+   "error": {
+    "code": "FORBIDDEN",
+    "message": "This API key may not run server maintenance.",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 403
+ },
+ "POST /api/speed-limit not json": {
+  "body": {
+   "error_code": "FORBIDDEN",
+   "message": "This API key may not run server maintenance. (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: FORBIDDEN 403 POST /api/speed-limit service=- user=test\u2026: This API key may not run server maintenance."
+  ],
+  "stats": {
+   "error": {
+    "code": "FORBIDDEN",
+    "message": "This API key may not run server maintenance.",
     "ref": "REF"
    },
    "late_status": null
