@@ -25,6 +25,7 @@ from unshackle.core.vaults import Vaults
 class EXAMPLE(TitleSource):
     NO_SUBTITLES = True
     release_error: Exception | None = None
+    close_error: Exception | None = None
 
     def __init__(self, height=720, count=1):
         self.height = height
@@ -77,6 +78,8 @@ class EXAMPLE(TitleSource):
     def close(self):
         self.calls.append(("close",))
         self.session.close()
+        if self.close_error:
+            raise self.close_error
 
     def __getattr__(self, name):
         if name.startswith(("on_", "get_")):
@@ -154,7 +157,7 @@ def run(monkeypatch, tmp_path):
         source = EXAMPLE(height, count)
         invoke.sources.append(source)
         try:
-            cmd.result(source, **kwargs)
+            cmd.returned = cmd.result(source, **kwargs)
         finally:
             DOWNLOAD_CANCELLED.clear()
             DOWNLOAD_LICENCE_ONLY.clear()
@@ -486,3 +489,59 @@ def test_the_last_title_is_released_completed_before_a_run_level_step_raises(mon
         ("release", 2, "completed"),
         ("close",),
     ]
+
+
+@pytest.mark.parametrize(
+    "error,outcome", [(RuntimeError("download failed"), "failed"), (DownloadCancelled(), "cancelled")]
+)
+def test_a_close_error_after_a_reported_download_error_is_logged_and_the_outcome_returned(
+    monkeypatch, run, caplog, error, outcome
+):
+    import unshackle.commands.dl as module
+
+    def fail(*a, **k):
+        raise error
+
+    monkeypatch.setattr(module, "download_tracks_in_passes", fail)
+    monkeypatch.setattr(EXAMPLE, "close_error", OSError("socket gone"))
+    result = run(count=2)
+    assert result.returned.error is error
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, outcome), ("close",)]
+    assert "Could not close EXAMPLE: socket gone" in caplog.text
+
+
+def test_a_close_error_after_a_reported_ctrl_c_is_logged_and_the_outcome_returned(monkeypatch, run, caplog):
+    import unshackle.commands.dl as module
+
+    def cancel(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(module, "download_tracks_in_passes", cancel)
+    monkeypatch.setattr(EXAMPLE, "close_error", OSError("socket gone"))
+    result = run(count=2)
+    assert result.returned.error is None and result.returned.files == []
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, "cancelled"), ("close",)]
+    assert "Could not close EXAMPLE: socket gone" in caplog.text
+
+
+def test_a_close_error_of_a_clean_run_still_raises(monkeypatch, run):
+    monkeypatch.setattr(EXAMPLE, "close_error", OSError("socket gone"))
+    with pytest.raises(OSError, match="socket gone"):
+        run(count=2)
+    assert [c for c in run.sources[-1].calls if c[0] != "tracks"] == [
+        ("release", 1, "completed"),
+        ("release", 2, "completed"),
+        ("close",),
+    ]
+
+
+def test_a_close_error_never_hides_an_error_that_leaves_the_run(monkeypatch, run, caplog):
+    import unshackle.core.placement as module
+
+    monkeypatch.setattr(module.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
+    monkeypatch.setattr(module.shutil, "move", lambda *a: (_ for _ in ()).throw(OSError("publication failed")))
+    monkeypatch.setattr(EXAMPLE, "close_error", OSError("socket gone"))
+    with pytest.raises(OSError, match="publication failed"):
+        run(count=2)
+    assert run.sources[-1].calls == [("tracks", 1), ("release", 1, "failed"), ("close",)]
+    assert "Could not close EXAMPLE: socket gone" in caplog.text

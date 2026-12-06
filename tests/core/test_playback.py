@@ -78,6 +78,35 @@ def test_a_close_error_of_a_run_without_error_still_raises():
         pass
 
 
+def test_a_close_error_of_a_run_whose_titles_all_completed_still_raises():
+    source = Source(close_error=OSError("socket gone"))
+    with pytest.raises(OSError, match="socket gone"), PlaybackScope(source, LOG) as scope:
+        scope.begin("t1")
+        scope.end("completed")
+    assert source.calls == [("t1", "completed"), "close"]
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_a_close_error_after_a_reported_failure_or_cancel_is_logged_not_raised(caplog, outcome):
+    source = Source(close_error=OSError("socket gone"))
+    with PlaybackScope(source, LOG) as scope:
+        scope.begin("t1")
+        scope.end(outcome)
+        scope.begin("t2")
+    assert source.calls == [("t1", outcome), ("t2", "completed"), "close"]
+    assert "Could not close Source: socket gone" in caplog.text
+
+
+def test_a_reported_failure_never_swallows_an_error_that_leaves_the_scope(caplog):
+    source = Source(close_error=OSError("socket gone"))
+    with pytest.raises(ValueError, match="bad mux"), PlaybackScope(source, LOG) as scope:
+        scope.begin("t1")
+        scope.end("failed")
+        raise ValueError("bad mux")
+    assert source.calls == [("t1", "failed"), "close"]
+    assert "socket gone" in caplog.text
+
+
 @pytest.mark.parametrize("by_keyword", [False, True])
 def test_the_decorator_scopes_the_service_it_is_given(by_keyword):
     class Command:
@@ -93,6 +122,22 @@ def test_the_decorator_scopes_the_service_it_is_given(by_keyword):
     reply = command.result(service=source, title="t1") if by_keyword else command.result(source, "t1")
     assert reply == "outcome"
     assert source.calls == [("t1", "completed"), "close"]
+
+
+def test_the_decorator_returns_a_reported_failure_when_close_raises(caplog):
+    class Command:
+        log = LOG
+
+        @with_playback_scope
+        def result(self, service, title):
+            self.playback.begin(title)
+            self.playback.end("failed")
+            return "failed outcome"
+
+    source = Source(close_error=OSError("socket gone"))
+    assert Command().result(source, "t1") == "failed outcome"
+    assert source.calls == [("t1", "failed"), "close"]
+    assert "Could not close Source: socket gone" in caplog.text
 
 
 def test_a_service_exit_in_release_or_close_is_logged_and_keeps_the_error(caplog):
