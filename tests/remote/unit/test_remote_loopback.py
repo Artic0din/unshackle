@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import threading
@@ -127,11 +128,15 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
     """The real route table and API key middleware on a loopback port, with the stub as the only service.
 
     A test parametrized with ``server=False`` gets a gateway in front of it that answers the channel upgrade with 502.
+    A gateway records the path and Authorization header of each request in ``auths``; when a test puts a value in
+    ``basic``, it answers 401 to any request without that Authorization, as a reverse proxy with Basic auth does.
     """
     refuse = not getattr(request, "param", True)
     beats = Semaphore(0)
     seen: list[tuple[str, str, int]] = []
     bodies: list[tuple[str, bytes]] = []
+    basic: list[str] = []
+    auths: list[tuple[str, str | None]] = []
 
     class CountedHeartbeat(web.StreamResponse):
         """Count the first heartbeat of each tracks request; aiohttp calls prepare again when the handler returns."""
@@ -158,6 +163,13 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
             bodies.append((request.path, bytes(response.body)))  # type: ignore[arg-type]
         return response
 
+    @web.middleware
+    async def gateway(request: web.Request, handler: Any) -> web.StreamResponse:
+        auths.append((request.path, request.headers.get("Authorization")))
+        if basic and request.headers.get("Authorization") != basic[0]:
+            return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="gateway"'})
+        return await handler(request)
+
     StubService.logins = 0
     monkeypatch.setattr(StubService, "hooks", {})
     monkeypatch.setattr(routes, "HEARTBEAT_INTERVAL", 0.02)
@@ -175,7 +187,7 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setattr(handlers.Services, "load", lambda service: StubService)
     stub_service_build(monkeypatch, lambda: StubService(beats))
 
-    app = web.Application(middlewares=[record, cors_middleware, no_5xx_middleware, api_key_authentication])
+    app = web.Application(middlewares=[record, gateway, cors_middleware, no_5xx_middleware, api_key_authentication])
     app["config"] = {"users": [KEY, OTHER_KEY]}
     setup_routes(app, remote_only=True)
 
@@ -192,7 +204,9 @@ def server(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_
     thread.start()
     host, port = runner.addresses[0][:2]
     try:
-        yield SimpleNamespace(url=f"http://{host}:{port}", loop=loop, runner=runner, seen=seen, bodies=bodies)
+        yield SimpleNamespace(
+            url=f"http://{host}:{port}", loop=loop, runner=runner, seen=seen, bodies=bodies, basic=basic, auths=auths
+        )
     finally:
         asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(10)
         loop.call_soon_threadsafe(loop.stop)
@@ -684,10 +698,12 @@ PROXY_ONLY_HOST = "remote-only.invalid"  # never resolves (RFC 6761), so only th
 def proxy(server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     """A forwarding HTTP proxy in the environment, the only route to the server under ``PROXY_ONLY_HOST``.
 
-    It answers 502 for any other host, and records the method and target of the first request on each connection.
+    It answers 502 for any other host, and records the method and target, and the head, of the first request on each
+    connection.
     """
     upstream = urlsplit(server.url)
     seen: list[tuple[str, str]] = []
+    heads: list[str] = []
     writers: list[asyncio.StreamWriter] = []
 
     async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -704,6 +720,7 @@ def proxy(server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator[
             head = await reader.readuntil(b"\r\n\r\n")
             method, target = head.decode("latin-1").split(" ", 2)[:2]
             seen.append((method, target))
+            heads.append(head.decode("latin-1"))
             if urlsplit(target).hostname != PROXY_ONLY_HOST:
                 writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
@@ -724,7 +741,7 @@ def proxy(server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     url = f"http://127.0.0.1:{port}"
     monkeypatch.setenv("HTTP_PROXY", url)
     try:
-        yield SimpleNamespace(url=url, server_url=f"http://{PROXY_ONLY_HOST}:{upstream.port}", seen=seen)
+        yield SimpleNamespace(url=url, server_url=f"http://{PROXY_ONLY_HOST}:{upstream.port}", seen=seen, heads=heads)
     finally:
 
         async def stop() -> None:
@@ -935,3 +952,104 @@ def test_env_proxy_hop_keeps_an_explicit_default_port_for_no_proxy(monkeypatch: 
 
     assert asyncio.run(env_proxy_hop(FakeReq(), handler)) == "ok"  # type: ignore[arg-type]
     assert updated == [None]
+
+
+NETRC_AUTH = "Basic " + base64.b64encode(b"netrc-user:netrc-pass").decode()
+
+
+def use_netrc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str) -> Path:
+    """Point NETRC at a file holding ``text``, as requests and this client read it."""
+    path = tmp_path / "netrc"
+    path.write_text(text)
+    monkeypatch.setenv("NETRC", str(path))
+    return path
+
+
+def test_netrc_basic_auth_carries_the_http_calls_the_channel_and_the_tunnel(
+    server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A gateway wants the .netrc Basic auth on every route, and the server behind it wants the API key."""
+    netrc = use_netrc(monkeypatch, tmp_path, "machine 127.0.0.1 login netrc-user password netrc-pass\n")
+    server.basic.append(NETRC_AUTH)
+    service = make_client(server.url)
+    try:
+        service.authenticate()
+        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
+        tunnel = start_tunnel(service.client)
+        try:
+            assert tunnel.id
+        finally:
+            tunnel.stop()
+        channel = CHANNEL_ROUTE.format(session_id=service._session_id)
+        sent = {path for path, auth in server.auths if auth == NETRC_AUTH}
+        assert {SESSION_CREATE_ROUTE, channel, TUNNEL_ROUTE} <= sent
+
+        # the gateway refuses both WebSockets without the .netrc entry
+        monkeypatch.setenv("NETRC", str(tmp_path / "missing"))
+        service.channel.close()
+        with pytest.raises(RemoteError, match="refused the session channel: .*401"):
+            open_channel(service)
+        with pytest.raises(click.ClickException, match="could not open a tunnel"):
+            start_tunnel(service.client)
+        monkeypatch.setenv("NETRC", str(netrc))
+    finally:
+        service.close()
+
+
+def test_netrc_basic_auth_reaches_the_server_through_the_proxy_and_never_the_proxy(
+    server: SimpleNamespace, proxy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The credentials of the server's host go to the server; those of the proxy's host never become Proxy-Authorization."""
+    use_netrc(
+        monkeypatch,
+        tmp_path,
+        f"machine {PROXY_ONLY_HOST} login netrc-user password netrc-pass\n"
+        "machine 127.0.0.1 login proxy-user password proxy-pass\n",
+    )
+    server.basic.append(NETRC_AUTH)
+    service = make_client(proxy.server_url)
+    try:
+        service.authenticate()
+        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
+        tunnel = start_tunnel(service.client)
+        try:
+            assert tunnel.id
+        finally:
+            tunnel.stop()
+        assert through(proxy, "GET", CHANNEL_ROUTE.format(session_id=service._session_id))
+        assert through(proxy, "GET", TUNNEL_ROUTE)
+    finally:
+        service.close()
+    assert not [head for head in proxy.heads if "proxy-authorization:" in head.lower()]
+
+
+def test_netrc_basic_auth_never_follows_a_redirect_to_another_host(
+    server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The .netrc host redirects every request to another host, which gets no credentials, from any call."""
+    target = server.url.replace("127.0.0.1", "localhost")
+
+    async def hop(request: web.Request) -> web.StreamResponse:
+        raise web.HTTPPermanentRedirect(f"{target}{request.rel_url}")
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", hop)
+    runner = web.AppRunner(app)
+    on_loop(server, runner.setup())
+    on_loop(server, web.TCPSite(runner, "127.0.0.1", 0).start())
+    use_netrc(monkeypatch, tmp_path, "machine 127.0.0.1 login netrc-user password netrc-pass\n")
+    service = make_client(f"http://127.0.0.1:{runner.addresses[0][1]}")
+    try:
+        service.authenticate()
+        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
+        tunnel = start_tunnel(service.client)
+        try:
+            assert tunnel.id
+        finally:
+            tunnel.stop()
+        channel = CHANNEL_ROUTE.format(session_id=service._session_id)
+    finally:
+        service.close()
+        on_loop(server, runner.cleanup())
+    assert {SESSION_CREATE_ROUTE, channel, TUNNEL_ROUTE} <= {path for path, _ in server.auths}
+    assert [auth for _, auth in server.auths if auth] == []

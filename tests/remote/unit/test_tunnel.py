@@ -14,6 +14,8 @@ import time
 from collections.abc import Callable, Iterator
 from ipaddress import IPv4Address
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import aiohttp
 import certifi
@@ -27,6 +29,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from multidict import CIMultiDict
+from yarl import URL
 
 from unshackle.core import tunnel
 from unshackle.core.api.routes import tunnel as tunnel_route
@@ -45,6 +48,7 @@ from unshackle.core.tunnel import (
     is_ip_literal,
     is_local_ip,
     is_public_ip,
+    netrc_auth_hop,
     tunnel_proxy,
 )
 
@@ -929,3 +933,61 @@ def test_ws_tls_preserves_default_system_trust_for_https_proxy_without_bundle_ov
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
     assert tunnel.ws_tls("ws://target.example/ws") is True
+
+
+def hop_headers(url: str, headers: dict[str, str] | None = None) -> CIMultiDict[str]:
+    """The headers ``netrc_auth_hop`` sends on a request to ``url`` that carries ``headers``."""
+    req = SimpleNamespace(url=URL(url), headers=CIMultiDict(headers or {}))
+
+    async def handler(r: Any) -> Any:
+        return r.headers
+
+    return asyncio.run(netrc_auth_hop(req, handler))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "machine srv login user password secret",
+        "machine srv login user",
+        "machine srv account acct password secret",
+        "default login user password secret",
+    ],
+    ids=["login-password", "no-password", "account-only", "default"],
+)
+def test_netrc_auth_hop_sends_the_basic_auth_requests_sends(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entry: str
+) -> None:
+    (tmp_path / "netrc").write_text(entry + "\n")
+    monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+    sent = requests.Session().prepare_request(requests.Request("GET", "http://srv:8786/api/health")).headers
+    for url in ("http://srv:8786/api/session/1/channel", "wss://srv/api/tunnel"):
+        assert hop_headers(url, {"X-Secret-Key": "k"}) == {"X-Secret-Key": "k", "Authorization": sent["Authorization"]}
+
+
+def test_netrc_auth_hop_sends_no_credentials_of_another_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "netrc").write_text("machine other login user password secret\n")
+    monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+    assert hop_headers("http://srv:8786/api/tunnel") == {}
+
+
+@pytest.mark.parametrize("name", ["Authorization", "authorization"])
+def test_an_explicit_authorization_header_wins_over_netrc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    (tmp_path / "netrc").write_text("machine srv login user password secret\n")
+    monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+    assert list(hop_headers("http://srv:8786/api/tunnel", {name: "Bearer key"}).items()) == [(name, "Bearer key")]
+
+
+@pytest.mark.parametrize("netrc", ["missing", "directory", "malformed"])
+def test_a_netrc_that_cannot_be_read_adds_no_credentials_and_no_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, netrc: str
+) -> None:
+    path = tmp_path / "netrc"
+    if netrc == "directory":
+        path.mkdir()
+    elif netrc == "malformed":
+        path.write_text("machine srv login user password secret bogus-token\n")
+    monkeypatch.setenv("NETRC", str(path))
+    assert hop_headers("http://srv:8786/api/tunnel", {"X-Secret-Key": "k"}) == {"X-Secret-Key": "k"}
