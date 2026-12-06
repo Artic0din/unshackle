@@ -20,7 +20,7 @@ def test_dockerfile_builds_the_locked_venv_without_dev_dependencies() -> None:
 
 def test_runtime_stage_has_media_tools_and_runs_serve_as_non_root() -> None:
     runtime = _runtime_stage()
-    for package in ("ffmpeg", "mkvtoolnix", "ca-certificates", "tzdata"):
+    for package in ("ffmpeg", "mkvtoolnix", "ca-certificates", "tzdata", "openssh-client"):
         assert re.search(rf"apt-get install .*\b{package}\b", runtime), package
     assert "ARG UID=1000" in runtime and "ARG GID=1000" in runtime
     assert "USER ${UID}:${GID}" in runtime
@@ -43,5 +43,15 @@ def test_compose_runs_with_init_no_new_privileges_and_persistent_mounts() -> Non
 
 def test_dockerignore_keeps_secrets_and_local_state_out_of_the_build() -> None:
     ignored = set((ROOT / ".dockerignore").read_text().split())
-    for pattern in ("**/.git", "**/.venv", "**/.env", "**/.env.*", "tests", "unshackle/unshackle.yaml", "**/*.wvd"):
+    for pattern in (
+        "**/.git",
+        "**/.venv",
+        "**/.env",
+        "**/.env.*",
+        "tests",
+        "unshackle/unshackle.yaml",
+        "**/*.wvd",
+        "config",
+        "data",
+    ):
         assert pattern in ignored, pattern

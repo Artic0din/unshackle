@@ -24,9 +24,10 @@ COPY unshackle ./unshackle
 RUN uv sync --locked --no-dev --no-editable
 
 FROM ${PYTHON_IMAGE}
-# git clones the service repos listed under directories.services; libmediainfo backs pymediainfo
+# git clones the service repos listed under directories.services, over SSH with openssh-client;
+# libmediainfo backs pymediainfo
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg git libmediainfo0v5 mkvtoolnix tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg git libmediainfo0v5 mkvtoolnix openssh-client tzdata \
     && rm -rf /var/lib/apt/lists/*
 ARG UID=1000
 ARG GID=1000

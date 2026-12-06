@@ -33,7 +33,9 @@ which the container user cannot write, so point every data directory at `/data` 
 
     ```yaml title="config/unshackle/unshackle.yaml"
     serve:
-      api_secret: change-me-to-a-long-random-string
+      # paste a long random key between the quotes, such as the output of `openssl rand -hex 32`.
+      # The server does not start while it is empty.
+      api_secret: ""
 
     directories:
       downloads: /downloads
@@ -71,7 +73,7 @@ which the container user cannot write, so point every data directory at `/data` 
 5. Check it answers:
 
     ```shell
-    curl -H "X-Secret-Key: change-me-to-a-long-random-string" http://127.0.0.1:8786/api/health
+    curl -H "X-Secret-Key: <your api_secret>" http://127.0.0.1:8786/api/health
     ```
 
 `docker compose logs -f` shows the server log. `docker compose run --rm unshackle env check`
@@ -112,15 +114,26 @@ Use a Linux build for the container's CPU (`amd64` or `arm64`), and add it one o
 
 Run `docker compose run --rm unshackle env check` afterwards to confirm unshackle finds them.
 
+The image's FFmpeg is Debian's 5.1 build. Muxing H.266 needs FFmpeg 8.0 or later, so for H.266
+put a Linux build of `ffmpeg` and `ffprobe` 8.0 or later in `data/unshackle/binaries/` the same way.
+
+The image includes `git` and an SSH client for service repositories. For an `ssh://` or `git@`
+URL, put the key and a `known_hosts` file in `data/.ssh/`, since the container's home is `/data`.
+SSH also needs the server to run as `1000:1000`, the only user the image creates. With other
+`PUID`/`PGID` values, use an HTTPS URL.
+
 ## Authentication on a LAN
 
 The server refuses to start without `serve.api_secret`, and every request, `/api/health`
 included, must send it in the `X-Secret-Key` header. Give each person or client their own key
 under `serve.users` (see [Authentication](../dev/rest-api/authentication.md)).
 
-`--no-key` turns authentication off. Only use it on a network where you trust every device,
-and keep `UNSHACKLE_BIND=127.0.0.1` unless you mean the whole LAN to reach it. To pass it,
-override the command in `compose.yaml`:
+The server speaks plain HTTP, so keys cross the network unencrypted. On a network where you do not
+trust every device, set `UNSHACKLE_BIND=127.0.0.1` and reach the server through an HTTPS reverse
+proxy.
+
+`--no-key` turns authentication off, so anyone who can reach the port can submit downloads.
+Use it only with `UNSHACKLE_BIND=127.0.0.1`. To pass it, override the command in `compose.yaml`:
 
 ```yaml
     command: ["serve", "--host", "0.0.0.0", "--port", "8786", "--no-key"]

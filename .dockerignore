@@ -19,6 +19,8 @@ scripts
 site
 build
 dist
+config
+data
 downloads
 temp
 logs
