@@ -5,11 +5,17 @@ Provides a secure, read-only mechanism to extract authentication tokens from Fir
 
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import tempfile
+from contextlib import closing
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
+
+# Ordinary http(s) LSNG origin directories, e.g. https+++www.example.com or http+++localhost+8080.
+# Container and partitioned origins carry a ^ suffix (^userContextId=1, ^partitionKey=...), which this rejects.
+LSNG_ORIGIN_DIR = re.compile(r"https?\+\+\+([^+^]+)(?:\+\d+)?")
 
 
 def get_firefox_root() -> Path:
@@ -48,44 +54,154 @@ def get_latest_profile_path(ff_root: Path) -> Path:
     return max(valid_profiles, key=lambda p: (p / "cookies.sqlite").stat().st_mtime)
 
 
-def get_local_storage_data(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, str]:
-    """
-    Extracts LocalStorage tokens from webappsstore.sqlite with strict origin matching.
-    Operates within a secure temporary directory.
-    """
+def _snapshot_sqlite(source: Path, dest: Path) -> None:
+    """Copy a SQLite database and any -wal and -shm sidecars, owner-only, so the copy holds unflushed writes."""
+    for suffix in ("", "-wal", "-shm"):
+        target = dest.with_name(dest.name + suffix)
+        try:
+            shutil.copyfile(source.with_name(source.name + suffix), target)
+        except FileNotFoundError:
+            # Sidecars exist only while Firefox has the database open, and can go at any moment.
+            if not suffix:
+                raise
+            continue
+        os.chmod(target, 0o600)
+
+
+def _ordinary_only(conn: sqlite3.Connection, table: str) -> str:
+    """SQL condition that drops container and partitioned rows, whose originAttributes is set (^userContextId=1)."""
+    has_column = conn.execute("SELECT 1 FROM pragma_table_info(?) WHERE name = 'originAttributes'", (table,)).fetchone()
+    return " AND COALESCE(originAttributes, '') = ''" if has_column else ""
+
+
+def _snappy_decompress(data: bytes) -> bytes:
+    """Decode a raw (unframed) Snappy block, the format Firefox LSNG compresses LocalStorage values with."""
+    expected, pos = 0, 0
+    for shift in range(0, 35, 7):
+        if pos >= len(data):
+            raise ValueError("Snappy length is truncated")
+        expected |= (data[pos] & 0x7F) << shift
+        pos += 1
+        if not data[pos - 1] & 0x80:
+            break
+    else:
+        raise ValueError("Snappy length is over 32 bits")
+
+    out = bytearray()
+    while pos < len(data):
+        tag = data[pos]
+        pos += 1
+        if tag & 0x03 == 0:  # literal: the length is in the tag, or in the 1-4 bytes after it
+            length, width = tag >> 2, max((tag >> 2) - 59, 0)
+            if pos + width > len(data):
+                raise ValueError("Snappy literal runs past the input")
+            if width:
+                length = int.from_bytes(data[pos : pos + width], "little")
+                pos += width
+            length += 1
+            if pos + length > len(data):
+                raise ValueError("Snappy literal runs past the input")
+            out += data[pos : pos + length]
+            pos += length
+        else:  # copy of earlier output, with a 1, 2 or 4 byte offset
+            width = (1, 2, 4)[(tag & 0x03) - 1]
+            if pos + width > len(data):
+                raise ValueError("Snappy copy runs past the input")
+            offset = int.from_bytes(data[pos : pos + width], "little")
+            pos += width
+            if width == 1:
+                length, offset = 4 + ((tag >> 2) & 0x07), offset | (tag >> 5) << 8
+            else:
+                length = 1 + (tag >> 2)
+            if not 0 < offset <= len(out):
+                raise ValueError("Snappy copy offset is out of range")
+            # A copy may overlap its own output, which repeats the bytes it has copied so far.
+            chunk = out[len(out) - offset : len(out) - offset + length]
+            out += (chunk * (length // len(chunk) + 1))[:length]
+        if len(out) > expected:
+            raise ValueError("Snappy output is longer than its declared length")
+    if len(out) != expected:
+        raise ValueError("Snappy output is shorter than its declared length")
+    return bytes(out)
+
+
+def _decode_lsng_value(value: bytes | str, conversion_type: int, compression_type: int) -> str:
+    """Decode an LSNG value: Snappy when compression_type is 1, UTF-8 when conversion_type is 1, else raw UTF-16."""
+    if conversion_type not in (0, 1) or compression_type not in (0, 1):
+        raise ValueError(f"Unknown LSNG value types {conversion_type}/{compression_type}")
+    if isinstance(value, str):
+        # Firefox stores an empty value as TEXT, because an empty BLOB would become NULL.
+        value = value.encode()
+    raw = _snappy_decompress(value) if compression_type == 1 else bytes(value)
+    # Firefox keeps raw UTF-16 only for strings with a lone surrogate; surrogatepass keeps them as stored.
+    return raw.decode("utf-8") if conversion_type == 1 else raw.decode("utf-16-le", "surrogatepass")
+
+
+def _legacy_local_storage(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, str]:
+    """Read ordinary origins from the legacy webappsstore.sqlite."""
     ls_db = profile_path / "webappsstore.sqlite"
     if not ls_db.exists():
         return {}
 
     temp_ls = tmp_dir_path / "webappsstore.sqlite"
-    extracted_storage = {}
-
-    try:
-        shutil.copy2(ls_db, temp_ls)
-        conn = sqlite3.connect(temp_ls)
-        cursor = conn.cursor()
-
+    extracted_storage: dict[str, str] = {}
+    _snapshot_sqlite(ls_db, temp_ls)
+    with closing(sqlite3.connect(temp_ls)) as conn:
+        query = "SELECT key, value FROM webappsstore2 WHERE originKey LIKE ?" + _ordinary_only(conn, "webappsstore2")
         for host in hosts:
-            # Firefox stores LocalStorage as reversed host (e.g., moc.example.:https:443)
+            # Firefox stores LocalStorage as reversed host (e.g., moc.elpmaxe.:https:443)
             # Use strict prefix matching to prevent over-broad harvesting
-            reversed_host = host[::-1]
-            query = "SELECT key, value FROM webappsstore2 WHERE originKey LIKE ?"
-            cursor.execute(query, (f"{reversed_host}.%",))
+            extracted_storage.update(conn.execute(query, (f"{host[::-1]}.%",)).fetchall())
+    return extracted_storage
 
-            for key, value in cursor.fetchall():
-                extracted_storage[key] = value
 
-        conn.close()
-    except Exception:
-        pass
+def _lsng_local_storage(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, str]:
+    """Read ordinary origins from modern Firefox LocalStorage, storage/default/<origin>/ls/data.sqlite."""
+    origins = profile_path / "storage" / "default"
+    if not origins.is_dir():
+        return {}
 
+    extracted_storage: dict[str, str] = {}
+    for index, origin in enumerate(sorted(origins.iterdir())):
+        match = LSNG_ORIGIN_DIR.fullmatch(origin.name)
+        host = match[1] if match else ""
+        ls_db = origin / "ls" / "data.sqlite"
+        if not any(host == h or host.endswith(f".{h}") for h in hosts) or not ls_db.exists():
+            continue
+        temp_ls = tmp_dir_path / f"ls-{index}.sqlite"
+        try:
+            _snapshot_sqlite(ls_db, temp_ls)
+            with closing(sqlite3.connect(temp_ls)) as conn:
+                rows = conn.execute("SELECT key, value, conversion_type, compression_type FROM data").fetchall()
+        except (sqlite3.Error, OSError):
+            continue
+        for key, value, conversion_type, compression_type in rows:
+            try:
+                extracted_storage[key] = _decode_lsng_value(value, conversion_type, compression_type)
+            except ValueError:
+                continue
+    return extracted_storage
+
+
+def get_local_storage_data(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, str]:
+    """
+    Extracts LocalStorage tokens of ordinary (not container or partitioned) origins with strict origin matching.
+    Reads the legacy webappsstore.sqlite, then modern LSNG stores, whose values win on a shared key.
+    Operates within a secure temporary directory.
+    """
+    extracted_storage: dict[str, str] = {}
+    for read in (_legacy_local_storage, _lsng_local_storage):
+        try:
+            extracted_storage.update(read(profile_path, hosts, tmp_dir_path))
+        except Exception:
+            pass
     return extracted_storage
 
 
 def get_firefox_cookies(service_settings: dict) -> CookieJar | None:
     """
     Extracts cookies and optionally localStorage from Firefox based on provided host patterns.
-    Implements security hardening and data consistency (it can copy the WAL log) as per PR review.
+    Implements security hardening and data consistency (it copies the WAL and SHM sidecars) as per PR review.
     """
     raw_hosts = service_settings.get("hosts", [])
     # Filter empty or dangerously short hosts to prevent full store dumps (Finding #3)
@@ -107,25 +223,21 @@ def get_firefox_cookies(service_settings: dict) -> CookieJar | None:
         os.chmod(tmp_dir, 0o700)
 
         temp_db = tmp_dir_path / "cookies.sqlite"
-        temp_wal = tmp_dir_path / "cookies.sqlite-wal"
 
         try:
-            # Copy main DB and its WAL log to ensure fresh data capture (Finding #5)
-            shutil.copy2(profile_path / "cookies.sqlite", temp_db)
-            wal_path = profile_path / "cookies.sqlite-wal"
-            if wal_path.exists():
-                shutil.copy2(wal_path, temp_wal)
+            # Copy main DB with its WAL and SHM sidecars to ensure fresh data capture (Finding #5)
+            _snapshot_sqlite(profile_path / "cookies.sqlite", temp_db)
 
             conn = sqlite3.connect(temp_db)
             cursor = conn.cursor()
+            # Precise matching: exact host or dot-prefixed domain suffix (Finding #2)
+            query = """
+                SELECT host, name, value, path, expiry, isSecure, isHttpOnly
+                FROM moz_cookies
+                WHERE (host = ? OR host LIKE ?)
+            """ + _ordinary_only(conn, "moz_cookies")
 
             for host in priority_hosts:
-                # Precise matching: exact host or dot-prefixed domain suffix (Finding #2)
-                query = """
-                    SELECT host, name, value, path, expiry, isSecure, isHttpOnly
-                    FROM moz_cookies
-                    WHERE host = ? OR host LIKE ?
-                """
                 cursor.execute(query, (host, f"%.{host}"))
                 rows = cursor.fetchall()
 

@@ -150,7 +150,7 @@ def test_probe_reuses_the_pooled_connection(server):
     session = Session()
 
     for _ in range(PROBES):
-        assert dl.probe_ranged(url(server), session) == (len(PAYLOAD), True)
+        assert dl.probe_ranged(url(server), session) == (len(PAYLOAD), True, None)
 
     assert server.connections == 1
 
@@ -159,7 +159,7 @@ def test_probe_does_not_drain_a_200_body(server):
     server.mode = "ignores_range"
     session = Session()
 
-    assert dl.probe_ranged(url(server), session) == (0, False)
+    assert dl.probe_ranged(url(server), session) == (0, False, None)
 
     for _ in range(50):
         with server.lock:
@@ -174,11 +174,11 @@ def test_probe_asks_for_identity_encoding(server):
     server.mode = "encode_unless_identity"
     session = Session()
 
-    assert dl.probe_ranged(url(server), session) == (len(PAYLOAD), True)
+    assert dl.probe_ranged(url(server), session) == (len(PAYLOAD), True, None)
     assert server.requests[-1][1] == "identity"
 
     # a caller that names its own encoding still wins
-    assert dl.probe_ranged(url(server), session, headers={"Accept-Encoding": "gzip"}) == (0, False)
+    assert dl.probe_ranged(url(server), session, headers={"Accept-Encoding": "gzip"}) == (0, False, None)
     assert server.requests[-1][1] == "gzip"
 
 
@@ -203,7 +203,7 @@ def test_probe_does_not_drain_a_fat_206_body(server):
     server.mode = "fat_206"
     session = Session()
 
-    assert dl.probe_ranged(url(server), session) == (len(BIG), True)
+    assert dl.probe_ranged(url(server), session) == (len(BIG), True, None)
 
     for _ in range(50):
         with server.lock:
