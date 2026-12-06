@@ -13,6 +13,7 @@ import builtins
 import contextlib
 import hmac
 import logging
+import threading
 import time
 import uuid
 from collections import Counter, deque
@@ -78,7 +79,6 @@ class SessionEntry:
     auth_only: bool = False  # a sign-in-only session: it has no title, and refuses title and track lookups
     policy: KeyPolicy | None = field(default=None, repr=False)  # the API key policy the session was created with
     input_bridge: InputBridge | None = None
-    login: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)  # the create's authenticate task
     log_buffer: Any | None = None  # SessionLogBuffer mirroring the service's self.log
     channel: SessionChannel = field(default_factory=SessionChannel, repr=False, compare=False)
     presence: ClientPresence = field(default_factory=ClientPresence, repr=False, compare=False)
@@ -89,6 +89,10 @@ class SessionEntry:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_accessed: datetime = field(default_factory=lambda: datetime.now(UTC))
     idle_since: float = field(default_factory=time.monotonic)  # expiry reads no wall clock, which can step
+    login: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)  # the create's authenticate task
+    retired: bool = field(default=False, init=False, repr=False, compare=False)
+    _close_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _service_closed: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.input_bridge is not None:
@@ -145,12 +149,17 @@ class SessionEntry:
 
     def end(self) -> None:
         """Unblock the service threads that wait on the client, and close the remote session channel."""
+        self.retired = True
         if self.input_bridge:
             self.input_bridge.cancel()
         self.channel.end()
 
     def close_service(self) -> None:
-        """Close the service of the ended remote session. An error is logged: the remote session is gone either way."""
+        """Close the service of the ended remote session at most once. An error is logged: the session is gone either way."""
+        with self._close_lock:
+            if self._service_closed or self.service_instance is None:
+                return
+            self._service_closed = True
         try:
             self.service_instance.close()
         except (Exception, SystemExit) as e:
@@ -434,7 +443,7 @@ class SessionStore:
         """
         del self._sessions[entry.session_id]
         entry.end()
-        if entry.service_instance is not None or (entry.cache_tag and entry.lock.locked()):
+        if entry.service_instance is not None or entry.login is not None or (entry.cache_tag and entry.lock.locked()):
             self.track_login(asyncio.create_task(self._end_after_work(entry, busy=entry.lock.locked())))
         if reason is not None:
             _publish("delete", entry, reason)
@@ -488,7 +497,11 @@ class SessionStore:
             log.info(f"Closed {len(cache_tags)} remote session(s) at shutdown")
         await self.remove_cache_dirs(cache_tags)
         if self._logins:
-            await asyncio.wait(set(self._logins), timeout=LOGIN_WAIT)
+            _, pending = await asyncio.wait(set(self._logins), timeout=LOGIN_WAIT)
+            if pending:
+                log.warning(
+                    f"Timed out waiting {LOGIN_WAIT:.1f}s for {len(pending)} session teardown task(s) to finish"
+                )
         if self._cleanup_task is not None:
             self._cleanup_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

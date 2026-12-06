@@ -150,3 +150,42 @@ async def test_a_close_that_fails_is_logged_and_the_teardown_goes_on(
     assert len(broken.closes) == 1 and len(other.closes) == 1
     assert store.session_count == 0 and first.channel.ended
     assert "Could not close the service of session a: lease gone" in caplog.text
+
+
+@pytest.mark.usefixtures("example_service")
+async def test_slow_login_outlasting_shutdown_still_closes_service(
+    store: SessionStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from unshackle.core.api import session_store as store_mod
+
+    service = Service()
+    monkeypatch.setattr(store_mod, "LOGIN_WAIT", 0.05)
+    monkeypatch.setattr(handlers, "launch_served", lambda *args, **kwargs: handlers.Launched(service, None, None))
+
+    await handlers.session_create_handler({"service": "EXAMPLE", "title_id": "movie-0001", "session_id": SESSION_ID})
+    with caplog.at_level(logging.WARNING, logger="api.session"):
+        await store.close()
+    assert "Timed out waiting" in caplog.text
+
+    # Simulate aiohttp.web.run_app cancelling pending tasks when closing the loop.
+    pending = list(store._logins)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    assert service.closes == []
+
+    # When the worker thread finishes authenticate() later, it still closes the retired service once.
+    service.authenticated.set()
+    for _ in range(100):
+        if service.closes:
+            break
+        await asyncio.sleep(0.02)
+    assert len(service.closes) == 1
+
+
+async def test_close_service_is_idempotent(store: SessionStore) -> None:
+    service = Service()
+    entry = await store.create("EXAMPLE", service, session_id="idem")
+    entry.close_service()
+    entry.close_service()
+    assert len(service.closes) == 1
