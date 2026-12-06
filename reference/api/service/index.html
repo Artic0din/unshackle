@@ -2219,6 +2219,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#unshackle.core.service.Service.renew_tracks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;renew_tracks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#unshackle.core.service.Service.get_chapters" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2820,6 +2831,17 @@
     <span class="md-ellipsis">
       
         <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;get_tracks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#unshackle.core.service.Service.renew_tracks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        <code class="doc-symbol doc-symbol-toc doc-symbol-method"></code>&nbsp;renew_tracks
       
     </span>
   </a>
@@ -5220,6 +5242,54 @@ the Track's media data, then do.</p>
 <div class="doc doc-object doc-function">
 
 
+<h3 id="unshackle.core.service.Service.renew_tracks" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">renew_tracks</span>
+
+
+<a href="#unshackle.core.service.Service.renew_tracks" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">renew_tracks</span><span class="p">(</span><span class="n">title</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Fresh tracks of <code>title</code> for a download whose signed segment URLs expired part-way, or None.</p>
+<p>dl calls it only when a segment answers 401, 403 or 410 after the track already holds a segment, at most
+<code>vod_renewal.MAX_RENEWALS</code> times per track, and possibly from several track threads at once. The one
+renewed track with the shape of the downloaded track gives it its URLs; no such track, or more than one,
+ends the download. Override it only when a new playback request costs nothing the download needs, such
+as a one-time token or a stream lease; <code>return self.get_tracks(title)</code> is often enough. None declines.</p>
+
+
+            <details class="mkdocstrings-source">
+              <summary>Source code in <code>unshackle/core/service.py</code></summary>
+              <div class="language-python highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-734">734</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-735">735</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-736">736</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-737">737</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-738">738</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-739">739</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-740">740</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-741">741</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-742">742</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.renew_tracks--source--__codelineno-0-743">743</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-734"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-734" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-734"></a><span class="k">def</span><span class="w"> </span><span class="nf">renew_tracks</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">title</span><span class="p">:</span> <span class="n">Title_T</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tracks</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-735"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-735" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-735"></a><span class="w">    </span><span class="sd">"""Fresh tracks of `title` for a download whose signed segment URLs expired part-way, or None.</span>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-736"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-736" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-736"></a>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-737"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-737" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-737"></a><span class="sd">    dl calls it only when a segment answers 401, 403 or 410 after the track already holds a segment, at most</span>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-738"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-738" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-738"></a><span class="sd">    ``vod_renewal.MAX_RENEWALS`` times per track, and possibly from several track threads at once. The one</span>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-739"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-739" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-739"></a><span class="sd">    renewed track with the shape of the downloaded track gives it its URLs; no such track, or more than one,</span>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-740"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-740" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-740"></a><span class="sd">    ends the download. Override it only when a new playback request costs nothing the download needs, such</span>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-741"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-741" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-741"></a><span class="sd">    as a one-time token or a stream lease; ``return self.get_tracks(title)`` is often enough. None declines.</span>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-742"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-742" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-742"></a><span class="sd">    """</span>
+</span><span id="unshackle.core.service.Service.renew_tracks--source--__span-0-743"><a id="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-743" name="unshackle.core.service.Service.renew_tracks--source--__codelineno-0-743"></a>    <span class="k">return</span> <span class="kc">None</span>
+</span></code></pre></div></td></tr></table></div>
+            </details>
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
 <h3 id="unshackle.core.service.Service.get_chapters" class="doc doc-heading">
 <code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <span class="doc doc-object-name doc-function-name">get_chapters</span>
 
@@ -5277,41 +5347,41 @@ option <code>chapter_fallback_name</code>. For example, <code>"Chapter {i:02}"</
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>unshackle/core/service.py</code></summary>
-              <div class="language-python highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-734">734</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-735">735</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-736">736</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-737">737</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-738">738</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-739">739</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-740">740</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-741">741</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-742">742</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-743">743</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-744">744</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-745">745</a></span>
+              <div class="language-python highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-745">745</a></span>
 <span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-746">746</a></span>
 <span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-747">747</a></span>
 <span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-748">748</a></span>
 <span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-749">749</a></span>
 <span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-750">750</a></span>
-<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-751">751</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="unshackle.core.service.Service.get_chapters--source--__span-0-734"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-734" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-734"></a><span class="nd">@abstractmethod</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-735"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-735" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-735"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_chapters</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">title</span><span class="p">:</span> <span class="n">Title_T</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Chapters</span><span class="p">:</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-736"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-736" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-736"></a><span class="w">    </span><span class="sd">"""</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-737"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-737" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-737"></a><span class="sd">    Get Chapters for the Title.</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-738"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-738" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-738"></a>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-739"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-739" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-739"></a><span class="sd">    Parameters:</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-740"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-740" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-740"></a><span class="sd">        title: The current Title from `get_titles` that unshackle processes now.</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-741"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-741" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-741"></a>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-742"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-742" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-742"></a><span class="sd">    You must return a Chapters object containing 0 or more Chapter objects.</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-743"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-743" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-743"></a>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-744"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-744" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-744"></a><span class="sd">    You do not need to set a Chapter number or sort/order the chapters in any way as</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-745"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-745" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-745"></a><span class="sd">    the Chapters class automatically handles all of that for you. If there is no</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-746"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-746" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-746"></a><span class="sd">    descriptive name for a Chapter then do not set a name at all.</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-747"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-747" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-747"></a>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-748"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-748" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-748"></a><span class="sd">    You must not set Chapter names to "Chapter {n}" or such. If you (or the user)</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-749"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-749" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-749"></a><span class="sd">    wants "Chapter {n}" style Chapter names (or similar) then they can use the config</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-750"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-750" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-750"></a><span class="sd">    option `chapter_fallback_name`. For example, `"Chapter {i:02}"` for "Chapter 01".</span>
-</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-751"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-751" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-751"></a><span class="sd">    """</span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-751">751</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-752">752</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-753">753</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-754">754</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-755">755</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-756">756</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-757">757</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-758">758</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-759">759</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-760">760</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-761">761</a></span>
+<span class="normal"><a href="#unshackle.core.service.Service.get_chapters--source--__codelineno-0-762">762</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="unshackle.core.service.Service.get_chapters--source--__span-0-745"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-745" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-745"></a><span class="nd">@abstractmethod</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-746"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-746" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-746"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_chapters</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">title</span><span class="p">:</span> <span class="n">Title_T</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Chapters</span><span class="p">:</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-747"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-747" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-747"></a><span class="w">    </span><span class="sd">"""</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-748"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-748" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-748"></a><span class="sd">    Get Chapters for the Title.</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-749"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-749" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-749"></a>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-750"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-750" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-750"></a><span class="sd">    Parameters:</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-751"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-751" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-751"></a><span class="sd">        title: The current Title from `get_titles` that unshackle processes now.</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-752"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-752" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-752"></a>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-753"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-753" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-753"></a><span class="sd">    You must return a Chapters object containing 0 or more Chapter objects.</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-754"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-754" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-754"></a>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-755"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-755" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-755"></a><span class="sd">    You do not need to set a Chapter number or sort/order the chapters in any way as</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-756"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-756" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-756"></a><span class="sd">    the Chapters class automatically handles all of that for you. If there is no</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-757"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-757" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-757"></a><span class="sd">    descriptive name for a Chapter then do not set a name at all.</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-758"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-758" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-758"></a>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-759"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-759" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-759"></a><span class="sd">    You must not set Chapter names to "Chapter {n}" or such. If you (or the user)</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-760"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-760" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-760"></a><span class="sd">    wants "Chapter {n}" style Chapter names (or similar) then they can use the config</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-761"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-761" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-761"></a><span class="sd">    option `chapter_fallback_name`. For example, `"Chapter {i:02}"` for "Chapter 01".</span>
+</span><span id="unshackle.core.service.Service.get_chapters--source--__span-0-762"><a id="unshackle.core.service.Service.get_chapters--source--__codelineno-0-762" name="unshackle.core.service.Service.get_chapters--source--__codelineno-0-762"></a><span class="sd">    """</span>
 </span></code></pre></div></td></tr></table></div>
             </details>
     </div>

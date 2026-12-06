@@ -1459,6 +1459,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#verify_keys_before_download" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        verify_keys_before_download
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2307,6 +2318,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#verify_keys_before_download" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        verify_keys_before_download
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2647,6 +2669,22 @@ fix on the merged file once.</p>
 <p>With <a href="../download/#continue_downloads"><code>continue_downloads</code></a> on, a failed track keeps its
 decrypted segments, and the next download reuses them when it has the same content key.</p>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nt">decrypt_segments</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span></code></pre></div>
+<h2 id="verify_keys_before_download"><code>verify_keys_before_download</code><a class="headerlink" href="#verify_keys_before_download" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Type:</strong> <code>bool</code> &nbsp;·&nbsp; <strong>Default:</strong> <code>false</code></li>
+</ul>
+<p>Checks a content key that a key vault gave on one encrypted fragment before the rest of the
+track downloads. After the licence step, a DASH track, or an HLS track with one init segment
+and one key, downloads its init segment and up to 4 of its first media segments, all from the
+first period of a DASH track. unshackle decrypts the first one that holds encrypted samples and FFmpeg decodes it. A segment of a clear lead never counts as a pass:
+when none of those segments is encrypted, the check gives no verdict and the download goes on.</p>
+<p>A content key that fails is flagged as in the <a href="../../../guide/vaults/">decode check</a>, and the
+remaining vaults and then the CDM are asked for the content key before the download starts. This
+also protects <a href="#decrypt_segments"><code>decrypt_segments</code></a>, which keeps no ciphertext to retry with.
+Content keys from a licence are not checked here. The check after the download still runs.
+The check needs FFmpeg; without it, or when a segment cannot be fetched or decrypted, nothing is checked.</p>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="nt">verify_keys_before_download</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span></code></pre></div>
 
 
