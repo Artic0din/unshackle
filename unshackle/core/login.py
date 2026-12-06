@@ -118,17 +118,34 @@ def write_cookie_file(cookie_jar: MozillaCookieJar, path: Path) -> None:
         raise
 
 
-def save_cookies(path: Path, cookies: CookieJar) -> None:
+def save_cookies(
+    path: Path, cookies: CookieJar, baseline: dict[CookieKey, tuple] | None = None
+) -> dict[CookieKey, tuple]:
+    """Merge a session's cookies into the cookie file at ``path``; return their state, the next save's ``baseline``.
+
+    With ``baseline`` (:func:`snapshot_login_cookies` of the jar the session loaded, or this function's last return), a
+    cookie is written only when the session added it or changed what a file row holds of it (:func:`row_state`), so a
+    newer value a sign-in saved to the file stays. With none, every cookie is written. A save that writes no cookie
+    leaves the file alone, so it never recreates one a sign-in removed as an empty file that fails to load.
+    """
     if hasattr(cookies, "jar"):
         cookies = cookies.jar
 
+    state: dict[CookieKey, tuple] = {}
     with cookie_file_lock(path):
         cookie_jar = load_cookie_file(path) if path.exists() else MozillaCookieJar(path)
+        changed = False
         for cookie in cookies:
             if not cookie.name or not cookie.domain:
                 continue
-            cookie_jar.set_cookie(cookie)
-        write_cookie_file(cookie_jar, path)
+            key = cookie_key(cookie)
+            state[key] = cookie_state(cookie)
+            if baseline is None or key not in baseline or row_state(baseline[key]) != row_state(state[key]):
+                cookie_jar.set_cookie(cookie)
+                changed = True
+        if changed:
+            write_cookie_file(cookie_jar, path)
+    return state
 
 
 CookieKey = tuple[str, str, str]
@@ -155,6 +172,16 @@ def cookie_state(cookie: Cookie) -> tuple:
         cookie.domain_initial_dot,
         tuple(sorted(cookie._rest.items())),  # type: ignore[attr-defined]
     )
+
+
+def row_state(state: tuple) -> tuple:
+    """What a cookie file row keeps of a :func:`cookie_state`: value, Secure and HttpOnly.
+
+    Loading the file blanks expiry, and a response re-setting a cookie spells its domain dot, HttpOnly and SameSite
+    differently from the file, so comparing those would count an unchanged cookie as changed.
+    """
+    _, value, _, secure, _, _, rest = state
+    return value, secure, any(name.lower() == "httponly" for name, _ in rest)
 
 
 def login_jar(cookies: Any) -> Iterable[Cookie]:

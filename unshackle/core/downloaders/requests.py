@@ -34,7 +34,7 @@ from rich import filesize
 
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
-from unshackle.core.downloaders.ranges import Mode, Verdict, has_range_header, range_answer
+from unshackle.core.downloaders.ranges import Mode, Verdict, has_range_header, range_answer, strong_etag
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import get_debug_logger, get_extension, log_event
 from unshackle.core.utils import run_proxy
@@ -668,7 +668,11 @@ def is_content_encoded(value: str | None) -> bool:
     return any(coding.strip() not in ("", "identity") for coding in (value or "").lower().split(","))
 
 
-def probe_ranged(url: str, session: Any, **kwargs: Any) -> tuple[int, bool]:
+def probe_ranged(url: str, session: Any, **kwargs: Any) -> tuple[int, bool, str | None]:
+    """The complete length, whether a ``bytes=0-0`` probe proved ranges work, and the probe's strong ETag.
+
+    The ETag is the validator every ranged part must carry, so parts of two versions never share one file.
+    """
     headers = {**(kwargs.get("headers") or {}), "Range": "bytes=0-0"}
     if not any(str(k).lower() == "accept-encoding" for k in headers):
         headers["Accept-Encoding"] = "identity"
@@ -676,15 +680,15 @@ def probe_ranged(url: str, session: Any, **kwargs: Any) -> tuple[int, bool]:
     try:
         resp = transport_for(session).get(url, headers=headers, **rest)
     except Exception:
-        return 0, False
+        return 0, False, None
     try:
         if resp.status_code != 206:
-            return 0, False
+            return 0, False, None
         if resp.content_encoded:
-            return 0, False
+            return 0, False, None
         content_range = resp.header("Content-Range") or ""
         total = content_range.rsplit("/", 1)[-1].strip()
-        return (int(total), True) if total.isdigit() else (0, False)
+        return (int(total), True, strong_etag(resp.header("ETag"))) if total.isdigit() else (0, False, None)
     finally:
         try:
             declared = int(resp.header("Content-Length") or 0)
@@ -755,6 +759,7 @@ def dispatch_parts(
     session: Any,
     total_size: int,
     max_workers: int,
+    etag: str | None = None,
     **kwargs: Any,
 ) -> Generator[dict[str, Any], None, None]:
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -780,6 +785,7 @@ def dispatch_parts(
             part_offset=start,
             part_end=end,
             abort=abort,
+            etag=etag,
             **kwargs,
         ):
             events.put(ev)
@@ -873,6 +879,7 @@ def download(
     abort: threading.Event | None = None,
     on_retry: Callable[[Exception], None] | None = None,
     register: Callable[[Body, bool], None] | None = None,
+    etag: str | None = None,
     **kwargs: Any,
 ) -> Generator[dict[str, Any], None, None]:
     """
@@ -921,6 +928,9 @@ def download(
             downloader reads a response, and with active=False when that read ends. Lets the batch reach
             a superseded loser's socket to unblock its in-flight read at teardown (see Body.unblock) instead of
             waiting the slow read out.
+        etag: Strong ETag the transfer already holds, such as a ranged probe's. Every part response must carry
+            it. Without one, the first strong ETag a response carries becomes the validator: a resumed body must
+            carry it before it is appended, else the partial is discarded and the file restarts from byte 0.
         kwargs: Any extra keyword arguments to pass to the session.get() call. Use this
             for one-time request changes like a header, cookie, or proxy. For example,
             to request Byte-ranges use e.g., `headers={"Range": "bytes=0-128"}`.
@@ -956,6 +966,7 @@ def download(
     started = _time()
     written = 0
     known_total: int | None = None
+    validator = etag
     progress_seeded = False
     while True:
         if claimed is not None and claimed():
@@ -994,6 +1005,8 @@ def download(
                     req_headers["Range"] = f"bytes={resume_offset}-{chunk_end}"
                 else:
                     req_headers["Range"] = f"bytes={resume_offset}-"
+                if validator is not None:
+                    req_headers["If-Match"] = validator
             request_kwargs["headers"] = req_headers
 
             stream = transport.get(url, **request_kwargs)
@@ -1007,6 +1020,8 @@ def download(
                 encoded=stream.content_encoded,
                 total=known_total,
                 part=part,
+                etag=stream.header("ETag"),
+                validator=validator,
             )
             known_total = answer.total
             if answer.verdict is Verdict.FINISHED:
@@ -1031,6 +1046,7 @@ def download(
             stream.raise_for_status()
             if answer.verdict is Verdict.REJECT:
                 raise OSError(answer.reason)
+            validator = answer.etag
             resumed = answer.verdict is Verdict.APPEND
             if not part_mode and not resumed:
                 resume_offset = 0
@@ -1743,13 +1759,14 @@ def requests(
                 and not url_item["save_path"].exists()
             ):
                 probe_kwargs = {k: v for k, v in url_item.items() if k not in ("url", "save_path")}
-                total_size, supports_ranges = probe_ranged(url_item["url"], session, **probe_kwargs)
+                total_size, supports_ranges, etag = probe_ranged(url_item["url"], session, **probe_kwargs)
                 if supports_ranges and total_size >= RANGE_PARALLEL_MIN_SIZE:
                     try:
                         yield from dispatch_parts(
                             session=session,
                             total_size=total_size,
                             max_workers=max_workers,
+                            etag=etag,
                             **url_item,
                         )
                         ranged_used = True
@@ -1924,6 +1941,7 @@ def requests(
             parts_left: list[int],
             part_lock: threading.Lock,
             req_kwargs: dict[str, Any],
+            etag: str | None,
         ) -> None:
             failure: Exception | None = None
             try:
@@ -1938,6 +1956,7 @@ def requests(
                     part_end=end,
                     abort=abort,
                     on_retry=on_retry_cb,
+                    etag=etag,
                     **req_kwargs,
                 ):
                     pass
@@ -2004,7 +2023,7 @@ def requests(
                     tail_skipped.add(index)
                     continue
                 req_kwargs = {k: v for k, v in item.items() if k != "url"}
-                size, supports_ranges = probe_ranged(item["url"], session, **req_kwargs)
+                size, supports_ranges, etag = probe_ranged(item["url"], session, **req_kwargs)
                 parts = plan_tail_parts(size, spare) if supports_ranges else []
                 if not parts:
                     tail_skipped.add(index)  # no ranges / too small / no capacity -> normal path
@@ -2040,6 +2059,7 @@ def requests(
                             parts_left,
                             part_lock,
                             req_kwargs,
+                            etag,
                         )
                     )
                 boosted += 1

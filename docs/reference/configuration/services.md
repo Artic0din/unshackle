@@ -98,14 +98,20 @@ credentials:
 Settings for extracting cookies directly from a local Firefox profile. A service block must give
 `hosts`, a list of cookie hostnames. unshackle ignores an entry shorter than 3 characters, to
 prevent a broad match dumping most of the profile. With an optional `local_storage` boolean,
-unshackle also pulls matching entries from `webappsstore.sqlite`, which only services that keep
-auth tokens in localStorage rather than in HTTP cookies need. Extraction is read-only.
+unshackle also pulls matching LocalStorage entries from the legacy `webappsstore.sqlite` and from
+the per-site `storage/default/<origin>/ls/data.sqlite` stores current Firefox writes, which only
+services that keep auth tokens in localStorage rather than in HTTP cookies need. Where both hold a
+key, the per-site store wins. Extraction is read-only.
+
+Only the ordinary browsing session is read. Cookies and LocalStorage that belong to a
+Multi-Account Container or to partitioned third-party storage are left out, so they cannot
+replace the session you signed in with.
 
 !!! note "Firefox does not need to be closed"
-    The extractor copies **both** `cookies.sqlite` **and** its WAL file into a `0700` temp
-    directory, so the copy holds the writes Firefox has not yet flushed to the main DB. Extraction
-    fails only if Firefox holds an exclusive write lock at the instant of the copy. The live
-    profile is not modified.
+    The extractor copies each database **with** its `-wal` and `-shm` files into a `0700` temp
+    directory, owner-only, so the copy holds the writes Firefox has not yet flushed to the main DB.
+    Extraction can still fail, for example if Firefox holds an exclusive write lock at the instant
+    of the copy or a database is unreadable. The live profile is not modified.
 
 !!! warning "Extraction falls back silently to file cookies"
     If extraction yields no cookies or fails for **any** reason, unshackle silently falls back
