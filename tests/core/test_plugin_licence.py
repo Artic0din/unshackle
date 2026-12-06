@@ -74,7 +74,7 @@ def test_a_vault_miss_licenses_with_the_plugin_device_and_holds_the_key_for_the_
     drm = run_licence(plugin_track(), vault, device, loads)
 
     assert drm.content_keys == {KID: KEY} and loads == [("example", None)]
-    assert vault.asked == [KID] and vault.added == {}
+    assert vault.asked == [KID, KID] and vault.added == {}  # its service table, then its generic table
 
 
 def test_vaults_only_stops_a_miss_before_the_device(example_plugins: None, device: Any) -> None:

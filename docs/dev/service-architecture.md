@@ -95,6 +95,8 @@ These are abstract. A service will not load unless it defines all three:
 - **Event callbacks**: `on_segment_downloaded`, `on_track_downloaded`,
   `on_track_decrypted`, `on_track_repacked`, `on_track_multiplex` let a service react to
   pipeline events.
+- **`release_playback(title, outcome)`**: releases the stream lease or heartbeat of one title,
+  once per title, with `completed`, `cancelled` or `failed`, before the next title and `close()`.
 
 ### What `__init__` wires up for you
 

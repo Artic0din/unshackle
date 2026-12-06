@@ -2061,6 +2061,160 @@
   },
   "status": 400
  },
+ "POST /api/session/{session_id}/release no key": {
+  "body": {
+   "message": "Secret Key is Empty.",
+   "status": 401
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 401
+ },
+ "POST /api/session/{session_id}/release not an object": {
+  "body": {
+   "error_code": "INVALID_INPUT",
+   "message": "The request body must be a JSON object (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: INVALID_INPUT 400 POST /api/session/pinned-session/release service=- user=test\u2026: The request body must be a JSON object"
+  ],
+  "stats": {
+   "error": {
+    "code": "INVALID_INPUT",
+    "message": "The request body must be a JSON object",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 400
+ },
+ "POST /api/session/{session_id}/release not authenticated": {
+  "body": {
+   "details": {
+    "auth_status": "authenticating"
+   },
+   "error_code": "INVALID_INPUT",
+   "message": "Session authentication not complete (status: authenticating) (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: INVALID_INPUT 400 POST /api/session/pinned-session/release service=EXAMPLE user=test\u2026: Session authentication not complete (status: authenticating)"
+  ],
+  "stats": {
+   "error": {
+    "code": "INVALID_INPUT",
+    "message": "Session authentication not complete (status: authenticating)",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 400
+ },
+ "POST /api/session/{session_id}/release not json": {
+  "body": {
+   "details": {
+    "error": "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+   },
+   "error_code": "INVALID_INPUT",
+   "message": "Invalid JSON request body (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: INVALID_INPUT 400 POST /api/session/pinned-session/release service=- user=test\u2026: Invalid JSON request body"
+  ],
+  "stats": {
+   "error": {
+    "code": "INVALID_INPUT",
+    "message": "Invalid JSON request body",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 400
+ },
+ "POST /api/session/{session_id}/release plain before the handler's try": {
+  "body": {
+   "error_code": "INTERNAL_ERROR",
+   "message": "Internal server error (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "raised": true
+  },
+  "status": 422
+ },
+ "POST /api/session/{session_id}/release unknown session": {
+  "body": {
+   "details": {
+    "session_id": "pinned-session"
+   },
+   "error_code": "SESSION_NOT_FOUND",
+   "message": "Session not found or expired: pinned-session (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: SESSION_NOT_FOUND 404 POST /api/session/pinned-session/release service=- user=test\u2026: Session not found or expired: pinned-session"
+  ],
+  "stats": {
+   "error": {
+    "code": "SESSION_NOT_FOUND",
+    "message": "Session not found or expired: pinned-session",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 404
+ },
+ "POST /api/session/{session_id}/release wrong owner": {
+  "body": {
+   "error_code": "FORBIDDEN",
+   "message": "Session access denied (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: FORBIDDEN 403 POST /api/session/pinned-session/release service=EXAMPLE user=test\u2026: Session access denied"
+  ],
+  "stats": {
+   "error": {
+    "code": "FORBIDDEN",
+    "message": "Session access denied",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 403
+ },
  "POST /api/session/{session_id}/samples no key": {
   "body": {
    "message": "Secret Key is Empty.",
@@ -3065,6 +3219,91 @@
    "late_status": null
   },
   "status": 422
+ },
+ "release api": {
+  "body": {
+   "released": false
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 200
+ },
+ "release exit": {
+  "body": {
+   "released": false
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 200
+ },
+ "release plain": {
+  "body": {
+   "released": false
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [],
+  "stats": {
+   "error": null,
+   "late_status": null
+  },
+  "status": 200
+ },
+ "release unknown outcome": {
+  "body": {
+   "error_code": "INVALID_INPUT",
+   "message": "outcome must be completed, cancelled or failed (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: INVALID_INPUT 400 POST /api/session/pinned-session/release service=EXAMPLE user=test\u2026: outcome must be completed, cancelled or failed"
+  ],
+  "stats": {
+   "error": {
+    "code": "INVALID_INPUT",
+    "message": "outcome must be completed, cancelled or failed",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 400
+ },
+ "release unknown title": {
+  "body": {
+   "error_code": "INVALID_INPUT",
+   "message": "Title not found in session: no-such-title (ref REF)",
+   "ref": "REF",
+   "status": "error",
+   "timestamp": "TIMESTAMP"
+  },
+  "content_type": "application/json",
+  "leading_newlines": false,
+  "log": [
+   "Error ref REF: INVALID_INPUT 400 POST /api/session/pinned-session/release service=EXAMPLE user=test\u2026: Title not found in session: no-such-title"
+  ],
+  "stats": {
+   "error": {
+    "code": "INVALID_INPUT",
+    "message": "Title not found in session: no-such-title",
+    "ref": "REF"
+   },
+   "late_status": null
+  },
+  "status": 400
  },
  "samples api": {
   "body": {

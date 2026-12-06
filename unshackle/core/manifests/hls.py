@@ -31,7 +31,7 @@ from unshackle.core import binaries
 from unshackle.core.cdm.detect import cdm_type_stub, is_playready_cdm, is_widevine_cdm
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY, AnyTrack
-from unshackle.core.drm import DRM_T, ClearKey, CustomDRM, PlayReady, Widevine
+from unshackle.core.drm import DRM_T, ClearKey, CustomDRM, PlayReady, SampleAES, Widevine
 from unshackle.core.drm.cenc import (
     PLACEHOLDER_KIDS,
     PLAYREADY_ID,
@@ -48,7 +48,7 @@ from unshackle.core.drm.segment_decrypt import SegmentPool, can_use, make_decryp
 from unshackle.core.drm.verify import decrypt_track, read_top_level_box, walk
 from unshackle.core.events import events
 from unshackle.core.manifests.dash import PeriodRebase, mdhd_timescale, missing_language, rebase_webvtt_files
-from unshackle.core.manifests.hls_keys import ReadInit, key_spans, keyformat
+from unshackle.core.manifests.hls_keys import ReadInit, key_spans, keyformat, uri_key
 from unshackle.core.manifests.segment_pipeline import (
     append_segment,
     check_decrypted,
@@ -767,7 +767,7 @@ class HLS:
                 segment_keys=segment_decrypter.track_keys if segment_decrypter else (),
                 rolling_merge=use_rolling_merge,
                 drm=session_drm,
-                aes128=any(key and key.method == "AES-128" for key in (master.keys or [])),
+                aes128=any(key and uri_key(key) for key in (master.keys or [])),
             ),
         )
         segment_save_dir.mkdir(exist_ok=True)
@@ -1457,7 +1457,7 @@ class HLS:
         return None
 
     @staticmethod
-    def get_supported_key(keys: list[m3u8.model.SessionKey | m3u8.model.Key]) -> m3u8.Key | None:
+    def get_supported_key(keys: list[m3u8.model.SessionKey | m3u8.model.Key], fmp4: bool = False) -> m3u8.Key | None:
         """
         Get the first DRM system unshackle can use from the given `EXT-X-KEY` entries.
 
@@ -1466,6 +1466,9 @@ class HLS:
         Returns None if one of the DRM systems is method=NONE. Then every segment from
         that point on is plain text, until another DRM system that is not method=NONE
         comes in the playlist.
+
+        `fmp4` is true for segments with an init segment (EXT-X-MAP): their SAMPLE-AES is CENC cbcs,
+        which an identity key does not decrypt here, so it counts as unsupported.
 
         Raises NotImplementedError when unshackle can use none of the DRM systems.
         """
@@ -1477,8 +1480,8 @@ class HLS:
             if not key:
                 continue
             # TODO: Add a way to specify which supported key system to use
-            # TODO: Add support for 'SAMPLE-AES', 'AES-CTR', 'AES-CBC', 'ClearKey'
-            elif key.method == "AES-128":
+            # TODO: Add support for 'AES-CTR', 'AES-CBC', 'ClearKey'
+            elif uri_key(key) and not (fmp4 and key.method == "SAMPLE-AES"):
                 return key
             elif cenc_key(key):
                 return key
@@ -1618,7 +1621,7 @@ class HLS:
 
         Parameters:
             key: The m3u8 `EXT-X-KEY` object.
-            session: Optional HTTP session used to request AES-128 URIs.
+            session: Optional HTTP session used to request AES-128 and SAMPLE-AES key URIs.
                 Useful to set headers, proxies, cookies, and so forth.
             kid: The Key ID from the init segment. Widevine uses it only when the tag
                 and the PSSH both carry no real Key ID.
@@ -1631,9 +1634,11 @@ class HLS:
             session = run_proxy.fallback_session()
 
         drm: DRM_T
-        # TODO: Add support for 'SAMPLE-AES', 'AES-CTR', 'AES-CBC', 'ClearKey'
+        # TODO: Add support for 'AES-CTR', 'AES-CBC', 'ClearKey'
         if key.method == "AES-128":
             drm = ClearKey.from_m3u_key(key, session)
+        elif uri_key(key):
+            drm = SampleAES.from_m3u_key(key, session)
         elif key.method == "ISO-23001-7":
             drm = Widevine(pssh=WV_PSSH.new(key_ids=[key_data(key)], system_id=WV_PSSH.SystemId.Widevine))
         elif cenc_drm := hls_key_drm(key, kid):
@@ -1690,6 +1695,8 @@ class HLS:
             run_proxy.pin(session)
 
         for key in keys:
+            if key.method == "SAMPLE-AES" and uri_key(key):
+                continue  # the key plan of the media playlist fetches it with the download session and its cookies
             try:
                 drm = HLS.get_drm(key, session)
                 drm_objects.append(drm)

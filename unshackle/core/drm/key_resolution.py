@@ -315,10 +315,11 @@ class ContentKeyResolver:
             return failed
 
         def passes_left(done: int) -> bool:
-            """One pass per source that can still answer: every loaded vault, the server's vaults as
-            one source that walks them itself over --remote, and one for the CDM."""
+            """One pass per answer a source can still give: every loaded vault and the server's vaults,
+            one source that walks them itself over --remote, once for each table a lookup reads, and
+            one for the CDM."""
             remote = 1 if self.source and self.source.key_arrival.needs_no_cdm else 0
-            return done < len(self.vaults) + remote + 1
+            return done < (len(self.vaults) + remote) * len(self.vaults.tags) + 1
 
         try:
             done = 0

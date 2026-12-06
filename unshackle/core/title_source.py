@@ -10,7 +10,7 @@ from enum import Enum
 from functools import partial
 from http.cookiejar import CookieJar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 from uuid import UUID
 
 import click
@@ -28,6 +28,9 @@ from unshackle.core.utilities import declared_kwargs
 if TYPE_CHECKING:
     from unshackle.core.drm.cbcs import SampleDecrypter
     from unshackle.core.remote_service import ServerVault
+
+PlaybackOutcome = Literal["completed", "cancelled", "failed"]
+"""How the playback of one title ended, as ``release_playback`` gets it."""
 
 
 class KeyArrival(Enum):
@@ -275,6 +278,14 @@ class TitleSource(metaclass=ABCMeta):
     def get_chapters(self, title: Title_T) -> Chapters:
         """The chapters of ``title``."""
 
+    def release_playback(self, title: Title_T, outcome: PlaybackOutcome) -> None:
+        """Release what the source holds for the playback of ``title``, such as a stream lease or a heartbeat.
+
+        dl calls it once per title it starts, from before ``get_tracks``, ahead of the next title and of ``close``:
+        ``completed`` when the title ended without error (a listing, a skip or ``--skip-dl`` too), ``cancelled``
+        on Ctrl+C or a cancelled download, ``failed`` on any other error. dl logs an exception it raises.
+        """
+
     def close(self) -> None:
         """Release what the source holds open once dl has finished every title."""
 
@@ -360,4 +371,4 @@ def service_licence(source: TitleSource, drm_system: str, **kwargs: Any) -> Any:
     return fn(**declared_kwargs(fn, {**kwargs, "drm_system": drm_system} if hook else kwargs))
 
 
-__all__ = ("CacheIdentity", "KeyArrival", "ServerKeySource", "TitleSource", "service_licence")
+__all__ = ("CacheIdentity", "KeyArrival", "PlaybackOutcome", "ServerKeySource", "TitleSource", "service_licence")

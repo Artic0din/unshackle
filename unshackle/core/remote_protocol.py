@@ -25,6 +25,7 @@ SAMPLES_ROUTE = SESSION_ROUTE + "/samples"
 LICENSE_ROUTE = SESSION_ROUTE + "/license"
 KEYS_ROUTE = SESSION_ROUTE + "/keys"
 BAD_KEY_ROUTE = SESSION_ROUTE + "/keys/bad"
+RELEASE_ROUTE = SESSION_ROUTE + "/release"
 PROMPT_ROUTE = SESSION_ROUTE + "/prompt"
 CHANNEL_ROUTE = SESSION_ROUTE + "/channel"
 
@@ -352,6 +353,13 @@ class LicenseReply(TypedDict, total=False):
 class BadKeyReport(TypedDict):
     kid: str
     key: str
+
+
+class PlaybackRelease(TypedDict):
+    """The title whose playback the client ended, and how: ``completed``, ``cancelled`` or ``failed``."""
+
+    title_id: str
+    outcome: str
 
 
 class TrackKeys(TypedDict):

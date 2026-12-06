@@ -253,6 +253,27 @@ def test_kv_copy_never_moves_the_flag_table(tmp_path: Path) -> None:
     assert list(dst.get_keys("SVC")) == [(KID.hex, GOOD)]
 
 
+def test_kv_copy_reads_a_read_only_source_without_a_flag_table(tmp_path: Path) -> None:
+    import logging
+    import sqlite3
+
+    from unshackle.commands.kv import copy_service_data
+
+    path = tmp_path / "backup.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE SVC (id INTEGER PRIMARY KEY, kid TEXT, key_ TEXT)")
+        conn.execute("INSERT INTO SVC (kid, key_) VALUES (?, ?)", (KID.hex, GOOD))
+    conn.close()
+    src = SQLite("src", path)
+    src.conn_factory.get().execute("PRAGMA query_only=ON")  # every write on the source now fails
+    dst = SQLite("dst", tmp_path / "dst.db")
+
+    assert copy_service_data(dst, src, "SVC", logging.getLogger("t")) == 1
+    assert list(dst.get_keys("SVC")) == [(KID.hex, GOOD)]
+    assert list(src.get_services()) == ["SVC"]
+    assert not src.conn_factory.get().execute("SELECT 1 FROM sqlite_master WHERE name='bad_keys'").fetchone()
+
+
 def test_retry_takes_the_next_parallel_answer_without_a_new_request(tmp_path: Path) -> None:
     from tests.core.test_vaults_lookup import FakeVault
 
@@ -477,7 +498,8 @@ def test_flag_on_a_read_only_vault_keeps_its_rows(tmp_path: Path) -> None:
     ro.flag_bad_key("SVC", KID, BAD, "poisoned")
     assert ro.is_bad_key(KID, BAD)
     assert ro.get_key(KID, "SVC") is None  # the lookup still skips the flagged pair
-    assert list(ro.get_keys("SVC")) == [(KID.hex, BAD)]  # but the row itself is untouched
+    assert list(ro.get_keys("SVC")) == []  # nor does kv copy or export
+    assert ro.conn_factory.get().execute("SELECT kid, key_ FROM SVC").fetchall() == [(KID.hex, BAD)]  # the row stays
 
 
 def test_flag_moves_the_row_and_blocks_it_coming_back(tmp_path: Path) -> None:
@@ -924,7 +946,7 @@ def test_prefer_vault_keys_queries_each_named_kid_once() -> None:
     keys = resolver(vaults_of(remote), source=SERVER)
     keys.take_server_keys(batch_title({KID: GOOD, SIBLING: BAD}, {KID: GOOD, SIBLING: BAD}, kids=[KID]))
 
-    assert remote.asked == [KID]
+    assert remote.asked == [KID, KID]  # its service table, then its generic table
 
 
 def test_cache_resolved_keys_skips_a_key_a_local_vault_holds(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from http.cookiejar import CookieJar
 from pathlib import Path
-from typing import Any, Final, Literal, NamedTuple, Optional
+from typing import Any, Final, Literal, NamedTuple, Optional, get_args
 
 import click
 from aiohttp import web
@@ -78,6 +78,7 @@ from unshackle.core.remote_protocol import (
     LicenseRequest,
     LicensingMode,
     Licensor,
+    PlaybackRelease,
     PromptAnswer,
     PromptReply,
     SegmentFilterReply,
@@ -96,7 +97,7 @@ from unshackle.core.run_plan import SESSION_DL_KEYS, PlanError, served_plan
 from unshackle.core.service import AUTH_ONLY_TITLE
 from unshackle.core.services import Services
 from unshackle.core.session import RnetSession
-from unshackle.core.title_source import service_licence
+from unshackle.core.title_source import PlaybackOutcome, service_licence
 from unshackle.core.titles import Episode, Song
 from unshackle.core.tracks import Tracks
 from unshackle.core.tunnel import (
@@ -4187,6 +4188,36 @@ async def session_bad_key_handler(
         f"Client proved {kid}:{served_key} from vault {sanitize_log(source)} wrong, flagged in the server vaults"
     )
     return web.json_response({"flagged": True})
+
+
+async def session_release_handler(
+    data: PlaybackRelease, session_id: str, request: web.Request | None = None
+) -> web.Response:
+    """Have the service of a remote session release the playback of a title the client ended.
+
+    The client sends it once per title it started. An error of the service's ``release_playback`` is
+    logged and answered with ``released`` false: the client has nothing left to do for that title.
+    """
+    session = await get_validated_session(session_id, request)
+    require_authenticated(session)
+
+    outcome = data.get("outcome")
+    if outcome not in get_args(PlaybackOutcome):
+        raise APIError(APIErrorCode.INVALID_INPUT, "outcome must be completed, cancelled or failed")
+    title_id = str(data.get("title_id") or "")
+    title = session.title_map.get(title_id)
+    if not title:
+        raise APIError(APIErrorCode.INVALID_INPUT, f"Title not found in session: {title_id}")
+
+    async with session.work():
+        try:
+            await asyncio.to_thread(session.service_instance.release_playback, title, outcome)
+        except (Exception, SystemExit) as e:
+            log.warning(f"The service could not release the playback of {sanitize_log(title_id)}: {redact_all(str(e))}")
+            return web.json_response({"released": False})
+        finally:
+            session.touch()
+    return web.json_response({"released": True})
 
 
 async def session_keys_handler(data: TrackKeys, session_id: str, request: web.Request | None = None) -> web.Response:

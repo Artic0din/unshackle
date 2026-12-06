@@ -15,16 +15,19 @@ from unshackle.core.cdm.detect import cdm_system
 from unshackle.core.constants import DOWNLOAD_ALL_DRM, AnyTrack
 from unshackle.core.drm import DRM_T, CustomDRM, PlayReady, Widevine, own_cipher
 from unshackle.core.manifests.hls import HLS
-from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, key_spans
+from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, key_spans, uri_key
 from unshackle.core.manifests.segment_pipeline import license_drm, licensing
 from unshackle.core.tracks.track import DownloadContext
 
 
-def segment_key(keys: list[m3u8.model.Key], cdm: object, drm_preference: str | None = None) -> m3u8.Key | None:
-    """The EXT-X-KEY of a span that unshackle uses, one the CDM can license first; None for METHOD=NONE."""
+def segment_key(keys: list[m3u8.model.Key], cdm: object, drm_preference: str | None, fmp4: bool) -> m3u8.Key | None:
+    """The EXT-X-KEY of a span that unshackle uses, one the CDM can license first; None for METHOD=NONE.
+
+    `fmp4` is true for a span with an init segment (see `HLS.get_supported_key`).
+    """
     if cdm and (cdm_keys := HLS.filter_keys_for_cdm(keys, cdm, drm_preference)):
-        return HLS.get_supported_key(cdm_keys)
-    return HLS.get_supported_key(keys)
+        return HLS.get_supported_key(cdm_keys, fmp4)
+    return HLS.get_supported_key(keys, fmp4)
 
 
 @dataclass
@@ -85,7 +88,10 @@ class HlsKeyPlan:
         keys: dict[int, m3u8.model.Key | None] = {}
         if any(span.keys for span in spans):
             keys = {
-                span.start: segment_key(span.keys, cdm, track.drm_preference) if span.keys else None for span in spans
+                span.start: segment_key(span.keys, cdm, track.drm_preference, bool(span.init_section))
+                if span.keys
+                else None
+                for span in spans
             }
         elif any(manifest.keys) and not isinstance(drm, CustomDRM):
             # every wanted segment comes before the first EXT-X-KEY, so it is clear, as in a download of all of them
@@ -158,11 +164,11 @@ class HlsKeyPlan:
     def license_later(self, ctx: DownloadContext) -> None:
         """License each later pair of EXT-X-KEY tag and init Key ID once.
 
-        It fetches no AES-128 key: a licence-only run needs none.
+        It fetches no AES-128 or SAMPLE-AES key: a licence-only run needs none.
         """
         for span in self.spans:
             key = self.keys.get(span.start)
-            if key is None or key.method == "AES-128":
+            if key is None or uri_key(key):
                 continue
             kid = self.kid(key, span.init_section)
             drm, new = self.key_drm(key, kid)
