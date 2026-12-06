@@ -28,8 +28,10 @@ from urllib.parse import unquote, urlsplit
 
 import aiohttp
 import certifi
+import requests
 from aiohttp import WSCloseCode, WSMsgType, web
 from multidict import CIMultiDict
+from yarl import URL
 
 log = logging.getLogger("tunnel")
 
@@ -440,6 +442,28 @@ async def connect_proxied(proxy: str, host: str, port: int) -> tuple[asyncio.Str
     return reader, writer
 
 
+def env_proxy(url: str) -> str | None:
+    """The environment proxy for a WebSocket to ``url``, as requests picks it for the HTTP calls to the same server.
+
+    requests matches NO_PROXY by host and port and by IPv4 network, and reads a bare host:port proxy as http://,
+    where aiohttp's own environment lookup does neither.
+    """
+    proxy = requests.utils.select_proxy(url, requests.utils.get_environ_proxies(url))
+    return requests.utils.prepend_scheme_if_needed(proxy, "http") if proxy else None
+
+
+async def env_proxy_hop(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType) -> aiohttp.ClientResponse:
+    """Session middleware that gives each request, and each redirect hop of it, the proxy ``env_proxy`` picks.
+
+    aiohttp keeps an explicit ``proxy=`` for every redirect hop, where requests picks the proxy again for each one.
+    Looked up on every attempt too, as a network or VPN change can change the system proxy.
+    """
+    url = req.url
+    proxy = await asyncio.to_thread(env_proxy, f"{url.scheme}://{url.raw_authority}{url.raw_path_qs}")
+    req.update_proxy(URL(proxy) if proxy else None, None, None)
+    return await handler(req)
+
+
 @functools.cache
 def tls_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
@@ -582,7 +606,7 @@ class TunnelClient:
 
     async def connect(self) -> None:
         backoff = 1
-        async with aiohttp.ClientSession(headers=self.headers) as http:
+        async with aiohttp.ClientSession(headers=self.headers, middlewares=(env_proxy_hop,)) as http:
             while True:
                 try:
                     url = f"{self.url}?id={self.id}" if self.id else self.url

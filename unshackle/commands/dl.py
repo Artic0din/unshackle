@@ -3002,6 +3002,19 @@ class dl:
                             continue
 
                         with console.status(f"Checking Video track {video_track_n + 1} for Closed Captions..."):
+                            # CEA-708 services the manifest declares take the place of the single CCExtractor track
+                            cea708_tracks = video_track.extract_cea708() if has_manifest_cc else []
+                            for cc in cea708_tracks:
+                                if sdh_mode == "instead" and selection.rejects_caption(cc, title):
+                                    cc.delete()
+                                else:
+                                    title.tracks.add(cc)
+                            if cea708_tracks:
+                                self.log.info(
+                                    f"Extracted {len(cea708_tracks)} CEA-708 Closed Caption(s) "
+                                    f"from Video track {video_track_n + 1}"
+                                )
+                                continue
                             try:
                                 cc_lang = (
                                     Language.get(video_track.closed_captions[0]["language"])
