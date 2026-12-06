@@ -132,6 +132,8 @@ class TrackSelection:
         if not self.s_lang or "all" in self.s_lang:
             return False
         s_lang = resolve_sort_langs(self.s_lang, title.language, exact=self.exact_lang)
+        if not s_lang:
+            return False
         return str(caption.language) not in plain_subtitle_tags(
             s_lang, [*title.tracks.subtitles, caption], self.exact_lang
         )

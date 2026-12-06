@@ -3020,7 +3020,10 @@ class dl:
                             cea708_tracks = video_track.extract_cea708() if has_manifest_cc else []
                             for cc in cea708_tracks:
                                 if selection.rejects_caption(cc, title):
-                                    cc.delete()
+                                    try:
+                                        cc.delete()
+                                    except OSError as e:
+                                        self.log.debug(f"Could not delete rejected Closed Caption temp file: {e}")
                                 else:
                                     title.tracks.add(cc)
                             if cea708_tracks:
@@ -3046,7 +3049,10 @@ class dl:
                                 if cc:
                                     cc.cc = True
                                     if selection.rejects_caption(cc, title):
-                                        cc.delete()
+                                        try:
+                                            cc.delete()
+                                        except OSError as e:
+                                            self.log.debug(f"Could not delete rejected Closed Caption temp file: {e}")
                                     else:
                                         title.tracks.add(cc)
                                         self.log.info(

@@ -306,3 +306,76 @@ def test_instead_rejects_a_caption_the_subtitle_selection_leaves_out(flags: dict
     title = episode(subtitle("en"), subtitle("es"))
     caption = subtitle("cc", "es", cc=True)
     assert selection(sdh_mode="instead", **flags).rejects_caption(caption, title) is rejected
+
+
+def test_in_addition_keeps_extracted_caption_for_orig_when_title_language_is_missing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    """With -sl orig and no title language, the inclusion filter is inactive and keeps extracted captions."""
+
+    class UntypedLangCaptionService(CaptionService):
+        def get_titles(self) -> Any:
+            titles = super().get_titles()
+            for t in titles:
+                t.language = None
+            return titles
+
+    def ccextractor(self: Video, track_id: str, **_: Any) -> Subtitle:
+        cc = Subtitle(id_="cc", url="https://x/cc", language="en", codec=Subtitle.Codec.SubRip)
+        cc.path = tmp_path / "cc.srt"
+        cc.path.write_text("", encoding="utf8")
+        return cc
+
+    def after_captions(title: Episode, *_: Any) -> None:
+        raise Selected(title.tracks)
+
+    monkeypatch.setattr(config, "subtitle", {})
+    monkeypatch.setattr(Video, "ccextractor", ccextractor)
+    monkeypatch.setattr("unshackle.commands.dl.remux_music_tracks", after_captions)
+    ids = run(
+        monkeypatch,
+        caplog,
+        {1: {}},
+        service=UntypedLangCaptionService({1: {}}),
+        to_end=True,
+        sdh_mode="in_addition",
+        v_lang=["all"],
+        a_lang=["all"],
+        s_lang=["orig"],
+    )
+    assert "cc" in ids["subs"]
+
+
+def test_rejected_caption_delete_oserror_does_not_abort_download(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    """A filesystem error unlinking a rejected caption omits the caption without aborting the title."""
+
+    def ccextractor(self: Video, track_id: str, **_: Any) -> Subtitle:
+        cc = Subtitle(id_="cc", url="https://x/cc", language="es", codec=Subtitle.Codec.SubRip)
+        cc.path = tmp_path / "cc.srt"
+        cc.path.write_text("", encoding="utf8")
+
+        def fail_delete() -> None:
+            raise OSError("permission denied")
+
+        monkeypatch.setattr(cc, "delete", fail_delete)
+        return cc
+
+    def after_captions(title: Episode, *_: Any) -> None:
+        raise Selected(title.tracks)
+
+    monkeypatch.setattr(config, "subtitle", {})
+    monkeypatch.setattr(Video, "ccextractor", ccextractor)
+    monkeypatch.setattr("unshackle.commands.dl.remux_music_tracks", after_captions)
+    ids = run(
+        monkeypatch,
+        caplog,
+        {1: {}},
+        service=CaptionService({1: {}}),
+        to_end=True,
+        sdh_mode="in_addition",
+        s_lang=["en"],
+    )
+    assert "cc" not in ids["subs"]
+    assert "en" in ids["subs"]
