@@ -1655,6 +1655,8 @@ class HLS:
             run_proxy.pin(session)
 
         for key in keys:
+            if key.method == "SAMPLE-AES" and uri_key(key):
+                continue  # the key plan of the media playlist fetches it with the download session and its cookies
             try:
                 drm = HLS.get_drm(key, session)
                 drm_objects.append(drm)

@@ -31,6 +31,7 @@ from unshackle.core.drm.sample_aes import (
     CLEAR_STREAM_TYPES,
     TS_PACKET_SIZE,
     VIDEO,
+    audio_chains,
     audio_frames,
     crc32_mpeg2,
     decrypt_nal,
@@ -50,6 +51,7 @@ from unshackle.core.import_service import hls_playlist_kids
 from unshackle.core.manifests.hls import HLS
 from unshackle.core.tracks import Audio, Video
 from unshackle.core.tracks.track import DownloadContext, Track
+from unshackle.core.wire import reconstruct_drm, serialize_drm
 
 # NIST SP 800-38A F.2.1 CBC-AES128.Encrypt
 NIST_KEY = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
@@ -101,8 +103,8 @@ def encrypt_nal(nal: bytes, key: bytes, iv: bytes) -> bytes:
 
 def encrypt_audio(es: bytes, key: bytes, iv: bytes) -> bytes:
     out = bytearray(es)
-    for start, length, leader in audio_frames(out):
-        cbc_encrypt_blocks(out, [start + leader + n * 16 for n in range((length - leader) // 16)], key, iv)
+    for offsets in audio_chains(out):
+        cbc_encrypt_blocks(out, offsets, key, iv)
     return bytes(out)
 
 
@@ -257,6 +259,7 @@ def ac3_frame(payload: bytes) -> bytes:
 
 def eac3_frame(payload: bytes) -> bytes:
     length = 16 + len(payload)
+    assert length % 2 == 0  # frmsiz counts 16-bit words
     frmsiz = length // 2 - 1
     return b"\x0b\x77" + bytes([frmsiz >> 8, frmsiz & 0xFF, 0x30, 16 << 3]) + b"\x00" * 10 + payload
 
@@ -266,7 +269,7 @@ def eac3_frame(payload: bytes) -> bytes:
     [
         pytest.param(lambda p: adts_frame(b"\x33" * 16 + p + b"\x44" * 5), 7 + 16, id="adts-aac"),
         pytest.param(lambda p: ac3_frame(b"\x33" * 9 + p + b"\x44" * 48), 16, id="ac-3"),
-        pytest.param(lambda p: eac3_frame(p + b"\x44" * 9), 16, id="e-ac-3"),
+        pytest.param(lambda p: eac3_frame(p + b"\x44" * 8), 16, id="e-ac-3"),
     ],
 )
 def test_packed_audio_decrypts_the_nist_vector_with_the_iv_reset_per_frame(frame: Any, leader: int) -> None:
@@ -285,6 +288,31 @@ def test_packed_audio_decrypts_the_nist_vector_with_the_iv_reset_per_frame(frame
     if leader == 16 and len(one) == 128:  # AC-3: three more whole blocks continue the chain past the vector
         tail = AES.new(NIST_KEY, AES.MODE_CBC, NIST_IV).decrypt(one[16:128])
         assert decrypted[head + 16 : head + 128] == tail
+
+
+def test_an_e_ac_3_audio_frame_of_several_syncframes_is_one_cbc_chain() -> None:
+    """Apple 2.3.1.3: in an E-AC-3 audio frame the IV is not reset at syncframe boundaries, only at the next frame."""
+    independent = eac3_frame(bytes(range(64)))
+    dependent = bytearray(eac3_frame(bytes(range(64, 128))))
+    dependent[2] |= 0x40  # strmtyp 1: a dependent substream of the same audio frame
+    chain = AES.new(NIST_KEY, AES.MODE_CBC, NIST_IV).encrypt(independent[16:] + dependent[16:])
+    again = AES.new(NIST_KEY, AES.MODE_CBC, NIST_IV).encrypt(independent[16:])
+    segment = independent[:16] + chain[:64] + dependent[:16] + chain[64:] + independent[:16] + again
+
+    assert decrypt_segment(segment, NIST_KEY, NIST_IV) == independent + dependent + independent
+
+
+@pytest.mark.parametrize(
+    "packet, read",
+    [
+        pytest.param(b"\x47\x40\x00\x10\x00\x00\xb1\x00", pat_pmt_pids, id="pat"),
+        pytest.param(b"\x47\x50\x00\x10\x00\x02\xb1\x00", partial(read_pmt, stream_types=CLEAR_STREAM_TYPES), id="pmt"),
+    ],
+)
+def test_a_psi_section_that_runs_past_its_packet_is_refused(packet: bytes, read: Any) -> None:
+    """A section of 256 bytes spans TS packets; unshackle does not join them, so it fails rather than keep ciphertext."""
+    with pytest.raises(ValueError, match="spans TS packets"):
+        read(bytearray(packet) + b"\xff" * (TS_PACKET_SIZE - len(packet)))
 
 
 def test_a_segment_that_is_neither_ts_nor_packed_audio_is_refused() -> None:
@@ -340,6 +368,24 @@ def test_get_drm_gives_sample_aes_for_an_identity_key_and_keeps_aes_128() -> Non
     fairplay = m3u8.model.Key("SAMPLE-AES", "", "skd://a", keyformat="com.apple.streamingkeydelivery")
     with pytest.raises(NotImplementedError):
         HLS.get_drm(fairplay)
+
+
+def test_a_remote_client_takes_the_sample_aes_entry_of_a_track() -> None:
+    """Like AES-128, the client reads the key from the playlist again, so the entry neither stops the title nor rebuilds."""
+    assert reconstruct_drm(serialize_drm([SampleAES(bytes(16), EXPLICIT_IV)])) == []
+
+
+def test_the_master_identity_sample_aes_session_key_is_not_fetched_before_track_selection(monkeypatch: Any) -> None:
+    """The key plan of the media playlist fetches it with the download session, which holds the service cookies."""
+
+    class NoFetch(requests.Session):
+        def get(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("fetched the SAMPLE-AES key with a session that has no service cookies")
+
+    monkeypatch.setattr("unshackle.core.manifests.hls.run_proxy.fallback_session", NoFetch)
+    key = m3u8.model.SessionKey("SAMPLE-AES", "https://keys.example/", "key", keyformat="identity")
+
+    assert HLS.get_all_drm([key]) == []
 
 
 def test_an_import_takes_no_exported_key_for_an_identity_sample_aes_playlist() -> None:

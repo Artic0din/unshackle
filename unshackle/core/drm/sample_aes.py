@@ -7,7 +7,8 @@ AES-128-CBC and the segment IV, reset at each NAL unit and each audio frame:
   block of each 160 bytes (1 encrypted, 9 clear) as one CBC chain. A last block of 16 bytes or fewer stays clear.
   Emulation prevention bytes are added after encryption, so they are removed before decryption.
 - ADTS AAC: the ADTS header and the next 16 bytes stay clear, then every whole 16-byte block is encrypted.
-- AC-3 and E-AC-3: the first 16 bytes of the frame stay clear, then every whole 16-byte block is encrypted.
+- AC-3 and E-AC-3: the first 16 bytes of the syncframe stay clear, then every whole 16-byte block is encrypted. The
+  syncframes of one E-AC-3 audio frame are one CBC chain: the IV is reset only at the next audio frame.
 
 In MPEG-TS the encrypted elementary streams carry their own stream types (0xDB, 0xCF, 0xC1, 0xC2); the decrypted
 segment gets the clear stream types back so muxers read it as plain H.264, AAC, AC-3 or E-AC-3.
@@ -152,13 +153,41 @@ def audio_frames(data: bytes | bytearray, at: int = 0) -> Iterator[tuple[int, in
         at += length
 
 
+def eac3_syncframe(data: bytes | bytearray, at: int) -> tuple[bool, int] | None:
+    """Whether the E-AC-3 syncframe at `at` is of independent substream 0, and its audio blocks; None for no E-AC-3."""
+    b = data[at : at + 6]
+    if b[:2] != b"\x0b\x77" or not 10 < b[5] >> 3 <= 16:
+        return None
+    first = b[2] >> 6 != 1 and not (b[2] >> 3) & 0x07
+    return first, 6 if b[4] >> 6 == 3 else (1, 2, 3, 6)[(b[4] >> 4) & 0x03]
+
+
+def audio_chains(data: bytes | bytearray) -> list[list[int]]:
+    """The offsets of the encrypted 16-byte blocks of each audio frame of `data`, each frame one CBC chain.
+
+    An E-AC-3 audio frame is six audio blocks of independent substream 0 with the syncframes of the other substreams,
+    so the next one starts at a syncframe of independent substream 0 once six blocks have passed.
+    """
+    chains: list[list[int]] = []
+    blocks = 0
+    for start, length, leader in audio_frames(data):
+        offsets = [start + leader + n * AES.block_size for n in range((length - leader) // AES.block_size)]
+        eac3 = eac3_syncframe(data, start)
+        if eac3 and chains and not (eac3[0] and blocks >= 6):
+            chains[-1] += offsets
+        else:
+            chains.append(offsets)
+            blocks = 0
+        if eac3 and eac3[0]:
+            blocks += eac3[1]
+    return chains
+
+
 def decrypt_audio(es: bytes, key: bytes, iv: bytes) -> bytes:
-    """An ADTS AAC, AC-3 or E-AC-3 stream with each SAMPLE-AES frame decrypted, the IV reset per frame."""
+    """An ADTS AAC, AC-3 or E-AC-3 stream with each SAMPLE-AES audio frame decrypted, the IV reset per frame."""
     out = bytearray(es)
-    for start, length, leader in audio_frames(out):
-        blocks = (length - leader) // AES.block_size
-        if blocks > 0:
-            cbc_decrypt_blocks(out, [start + leader + n * AES.block_size for n in range(blocks)], key, iv)
+    for offsets in audio_chains(out):
+        cbc_decrypt_blocks(out, offsets, key, iv)
     return bytes(out)
 
 
@@ -222,17 +251,23 @@ def crc32_mpeg2(data: bytes | bytearray) -> int:
     return crc
 
 
-def section_end(packet: bytearray, at: int) -> int | None:
-    """The end of the section at `at` before its CRC, or None when it runs past the packet."""
+def section_end(packet: bytearray, at: int) -> int:
+    """The end of the section at `at` before its CRC.
+
+    Raises ValueError for a section that runs past the packet: its PIDs would go unread and their samples encrypted.
+    """
     end = at + 3 + (((packet[at + 1] & 0x0F) << 8) | packet[at + 2])
-    return end - 4 if end <= TS_PACKET_SIZE else None
+    if end > TS_PACKET_SIZE:
+        raise ValueError("SAMPLE-AES: a PAT or PMT section spans TS packets")
+    return end - 4
 
 
 def pat_pmt_pids(packet: bytearray) -> set[int]:
     """The PMT PIDs that the PAT in `packet` names."""
     at = section_at(packet)
-    if at is None or packet[at] != 0x00 or (end := section_end(packet, at)) is None:
+    if at is None or packet[at] != 0x00:
         return set()
+    end = section_end(packet, at)
     return {
         ((packet[i + 2] & 0x1F) << 8) | packet[i + 3]
         for i in range(at + 8, end - 3, 4)
@@ -246,8 +281,9 @@ def read_pmt(packet: bytearray, stream_types: dict[int, int]) -> dict[int, str]:
     The CRC of the section is written again when a stream type changes.
     """
     at = section_at(packet)
-    if at is None or packet[at] != 0x02 or (end := section_end(packet, at)) is None:
+    if at is None or packet[at] != 0x02:
         return {}
+    end = section_end(packet, at)
     kinds: dict[int, str] = {}
     i = at + 12 + (((packet[at + 10] & 0x0F) << 8) | packet[at + 11])
     changed = False
