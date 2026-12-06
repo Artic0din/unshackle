@@ -113,7 +113,7 @@ def decoded(path: Path) -> tuple[str, list[float]]:
         text=True,
         check=True,
     ).stdout.split()
-    starts = sorted(float(t) for t in times)
+    starts = sorted(float(t.rstrip(",")) for t in times)
     return errors, [round(t - starts[0], 3) for t in starts]
 
 
