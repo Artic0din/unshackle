@@ -274,19 +274,21 @@ def test_bad_vault_key_is_replaced_before_the_bulk_download(
     assert ffmpeg_decodes(out, video=True)
 
 
-def test_bad_vault_key_with_no_other_source_stops_before_the_bulk_download(
+def test_bad_remote_key_with_no_local_vault_is_replaced_before_the_bulk_download(
     server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     poisoned = Remote("poisoned", tmp_path / "poisoned.db")
     poisoned.add_key("SVC", KID, BAD)
     vaults = Vaults("SVC")
-    vaults.vaults = [poisoned]  # no local vault keeps the flag, so the licence gets the same pair again
+    vaults.vaults = [poisoned]  # no local vault keeps the flag, so the run's own flag skips the pair
 
-    with pytest.raises(ValueError, match="no other source"):
-        download(server, tmp_path, vaults, monkeypatch)
+    out, seen = download(server, tmp_path, vaults, monkeypatch)
+    vaults.wait_writes()
 
-    assert server.requests == PROBED  # the re-probe reuses the fetched fragments
-    assert not (tmp_path / "out.mp4").exists()
+    assert seen == [["/init.mp4"], PROBED]
+    assert vaults.proved_wrong(KID, BAD)
+    assert sorted(set(server.requests)) == sorted(ALL)
+    assert real_ffmpeg_errors(out) == ""
 
 
 def test_valid_vault_key_passes_and_the_download_proceeds(

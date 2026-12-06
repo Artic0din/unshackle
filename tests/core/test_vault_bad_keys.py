@@ -153,25 +153,64 @@ def test_decrypt_verified_flags_and_retries(tmp_path: Path, monkeypatch: pytest.
     assert sibling.read_bytes() == b"plain:" + GOOD.encode()
 
 
-def test_no_local_vault_raises_instead_of_reusing_the_poison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_remote_only_run_skips_the_flagged_key_and_asks_the_cdm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     poisoned = Remote("poisoned", tmp_path / "poisoned.db")
     poisoned.add_key("SVC", KID, BAD)
     vaults = Vaults("SVC")
-    vaults.vaults = [poisoned]
+    vaults.vaults = [poisoned]  # no local vault stores the flag
     assert vaults.get_key(KID) == (BAD, poisoned)
     keys = make_resolver(monkeypatch, vaults)
     path = tmp_path / "video.mp4"
     path.write_bytes(b"cipher")
     drm = FakeDRM({KID: BAD})
+    served: list[str | None] = []
 
     def licence(drm: FakeDRM, track_kid: UUID) -> None:
-        key, _ = vaults.get_key(KID)  # nothing holds the flag, so the same pair comes back
-        drm.content_keys[KID] = key
+        key, _ = vaults.get_key(KID)  # the vaults first, then the CDM
+        served.append(key)
+        drm.content_keys[KID] = key or GOOD
 
-    with pytest.raises(ValueError, match="no other source"):
+    keys.decrypt_verified(drm, path, licence, KID)
+    keys.wait_vault_writes()
+
+    assert served == [None]
+    assert drm.decrypted_with == [{KID: BAD}, {KID: GOOD}]
+    assert path.read_bytes() == b"plain:" + GOOD.encode()
+    assert vaults.proved_wrong(KID, BAD)
+
+
+def test_a_remote_only_run_clears_the_flag_when_the_cdm_returns_the_same_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    poisoned = Remote("poisoned", tmp_path / "poisoned.db")
+    poisoned.add_key("SVC", KID, BAD)
+    vaults = Vaults("SVC")
+    vaults.vaults = [poisoned]
+    keys = make_resolver(monkeypatch, vaults)
+    monkeypatch.setattr(key_resolution, "ffmpeg_decodes", lambda path, start=None, seconds=3, video=None: False)
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"cipher")
+    drm = FakeDRM({KID: vaults.get_key(KID)[0]})
+
+    def licence(drm: FakeDRM, track_kid: UUID) -> None:
+        assert vaults.get_key(KID) == (None, None)
+        drm.content_keys[KID] = BAD  # the CDM answers with the same key
+
+    with caplog.at_level(logging.WARNING):
         keys.decrypt_verified(drm, path, licence, KID)
-    assert path.read_bytes() == b"cipher"  # ciphertext restored, nothing written with the poison
-    assert not (tmp_path / "video.mp4.enc").exists()
+        keys.wait_vault_writes()
+
+    assert path.read_bytes() == b"plain:" + BAD.encode()
+    assert not vaults.proved_wrong(KID, BAD)
+    assert not poisoned.is_bad_key(KID, BAD)  # the remote vault never hears of a flag the licence cleared
+    assert vaults.get_key(KID) == (BAD, poisoned)
+    assert caplog.record_tuples == [
+        ("download", logging.WARNING, f"{BAD} from poisoned was bad, trying other vaults"),
+        ("unshackle.core.vaults", logging.WARNING, f"{BAD} from poisoned is flagged bad, skipping"),
+        CONFIRMED,
+    ]
 
 
 def test_segment_decrypted_track_flags_and_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -449,9 +488,9 @@ def test_stale_backup_from_a_killed_run_is_not_restored(tmp_path: Path, monkeypa
     (tmp_path / "video.mp4.enc").write_bytes(b"stale")
 
     def licence(drm: FakeDRM, track_kid: UUID) -> None:
-        drm.content_keys[KID] = vaults.get_key(KID)[0]
+        raise ValueError("no licence")  # stop the retry right after it restores the ciphertext
 
-    with pytest.raises(ValueError, match="no other source"):
+    with pytest.raises(ValueError, match="no licence"):
         keys.decrypt_verified(FakeDRM({KID: BAD}), path, licence, KID)
     assert path.read_bytes() == b"cipher"
 
