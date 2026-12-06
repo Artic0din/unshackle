@@ -272,8 +272,8 @@ decrypt_segments: true
 
 Checks a content key that a key vault gave on one encrypted fragment before the rest of the
 track downloads. After the licence step, a DASH track, or an HLS track with one init segment,
-no discontinuity and one encrypted span, with or without a clear lead or tail, downloads its init segment and up to 4 of its first media segments, all from the
-first period of a DASH track. unshackle decrypts the first one that holds encrypted samples and FFmpeg decodes it. A segment of a clear lead never counts as a pass:
+no discontinuity and one encrypted span, with or without a clear lead or tail, downloads its
+init segment and up to 4 of its first media segments, all from the first period of a DASH track. unshackle decrypts the first one that holds encrypted samples and FFmpeg decodes it. A segment of a clear lead never counts as a pass:
 when none of those segments is encrypted, the check gives no verdict and the download goes on.
 
 A content key that fails is flagged as in the [decode check](../../guide/vaults.md), and the
