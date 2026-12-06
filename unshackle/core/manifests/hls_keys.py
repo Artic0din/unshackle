@@ -29,6 +29,11 @@ def keyformat(key: m3u8.model.Key) -> str:
     return (key.keyformat or "identity").lower()
 
 
+def uri_key(key: m3u8.model.Key) -> bool:
+    """Whether an EXT-X-KEY holds its content key at its URI: AES-128, or SAMPLE-AES with an identity KEYFORMAT."""
+    return key.method == "AES-128" or (key.method == "SAMPLE-AES" and keyformat(key) == "identity")
+
+
 def by_keyformat(keys: list[m3u8.model.Key]) -> dict[str, list[m3u8.model.Key]]:
     """`keys` grouped by `keyformat`, in the order of the first tag of each group."""
     groups: dict[str, list[m3u8.model.Key]] = {}
