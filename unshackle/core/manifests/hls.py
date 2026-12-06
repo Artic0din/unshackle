@@ -45,7 +45,7 @@ from unshackle.core.drm.cenc import (
     key_system,
 )
 from unshackle.core.drm.segment_decrypt import SegmentPool, can_use, make_decrypter
-from unshackle.core.drm.verify import decrypt_track
+from unshackle.core.drm.verify import decrypt_track, read_top_level_box, walk
 from unshackle.core.events import events
 from unshackle.core.manifests.dash import PeriodRebase, mdhd_timescale, missing_language, rebase_webvtt_files
 from unshackle.core.manifests.hls_keys import ReadInit, key_spans, keyformat
@@ -825,6 +825,7 @@ class HLS:
 
         name_len = len(str(total_segments))
         discon_i = 0
+        part_durations: dict[str, float] = {}
         range_offset = 0
         # First segment's Media Sequence Number - used as the AES-128 IV when EXT-X-KEY has
         # no explicit IV (RFC 8216 §5.2), where each segment's IV is its sequence number.
@@ -979,6 +980,7 @@ class HLS:
                     decrypting where a new span starts (a new EXT-X-KEY tag or init
                     segment), or True when decrypting on the last segment.
             """
+            nonlocal discon_i
             last_segment_i = max(0, i - int(not include_this_segment))
             merge_clear(last_segment_i)
 
@@ -987,10 +989,23 @@ class HLS:
                 for file in sorted(segment_save_dir.iterdir())
                 if int(file.stem.replace("_decrypted", "").split("-")[-1]) <= last_segment_i
             ]
-            if files:
-                to_dir = segment_save_dir.parent
-                to_path = to_dir / f"{str(discon_i).zfill(name_len)}{files[-1].suffix}"
-                merge(to=to_path, via=files, delete=True)
+            # FFmpeg reads only the first moov of a file, so a span with another codec configuration gets its own file
+            parts: list[list[Path]] = []
+            codec = None
+            for file in files:
+                this = HLS.codec_config(file) if isinstance(track, (Video, Audio)) else None
+                if not parts or this not in (None, codec):
+                    parts.append([])
+                    codec = this
+                parts[-1].append(file)
+            starts = [int(part[0].stem.split("-")[0]) for part in parts]
+            for part, start, end in zip(parts, starts, [*starts[1:], last_segment_i + 1], strict=True):
+                to_path = segment_save_dir.parent / f"{str(discon_i).zfill(name_len)}{part[-1].suffix}"
+                merge(to=to_path, via=part, delete=True)
+                if len(parts) > 1:
+                    # the next file goes on where the playlist does, not where FFmpeg reads the end of this one
+                    part_durations[to_path.name] = sum(segment.duration or 0 for segment in wanted_segments[start:end])
+                discon_i += 1
 
         # a span starts at each new key tag and at each new init segment, also on a track with no key tag
         span_starts = {span.start for span in plan.spans}
@@ -1025,7 +1040,6 @@ class HLS:
                         decrypt(include_this_segment=False)
                     merge_discontinuity(include_this_segment=False)
 
-                    discon_i += 1
                     range_offset = 0  # TODO: Should this be reset or not?
                     map_data = None
                 elif new_span and i and encryption_data:
@@ -1110,7 +1124,12 @@ class HLS:
         else:
             progress(downloaded="Merging", completed=0, total=len(segments_to_merge))
             if isinstance(track, (Video, Audio)):
-                HLS.merge_segments(segments=segments_to_merge, save_path=save_path, progress=progress)
+                HLS.merge_segments(
+                    segments=segments_to_merge,
+                    save_path=save_path,
+                    progress=progress,
+                    durations=[part_durations.get(segment.name) for segment in segments_to_merge],
+                )
             else:
                 append = HLS.discontinuity_append(track, wanted_segments, segments_to_merge)
                 with open(save_path, "wb") as f:
@@ -1155,12 +1174,27 @@ class HLS:
         return plain
 
     @staticmethod
-    def merge_segments(segments: list[Path], save_path: Path, progress: Any | None = None) -> int:
+    def codec_config(path: Path) -> tuple[int | None, list[bytes]] | None:
+        """The media timescale and sample descriptions of the moov in `path`, or None when it has no moov."""
+        # shortcut: a change of track ID or trex defaults alone still byte-concatenates; compare them if a stream needs it
+        moov = read_top_level_box(path, b"moov")
+        if moov is None:
+            return None
+        return mdhd_timescale(moov), [moov[body:end] for kind, body, end in walk(moov) if kind == b"stsd"]
+
+    @staticmethod
+    def merge_segments(
+        segments: list[Path],
+        save_path: Path,
+        progress: Any | None = None,
+        durations: list[float | None] | None = None,
+    ) -> int:
         """
         Concatenate Segments using FFmpeg concat with binary fallback.
 
         FFmpeg concat reports nothing per segment, so progress only advances on the binary
-        fallback, which copies one segment at a time.
+        fallback, which copies one segment at a time. A duration of a segment places the next
+        segment that far after its start, in place of where FFmpeg reads its end.
 
         Returns the file size of the merged file.
         """
@@ -1190,7 +1224,10 @@ class HLS:
             try:
                 concat_timeout = 300 + sum(s.stat().st_size for s in segments) // (5 * 1024 * 1024)
                 demuxer_file.write_text(
-                    "\n".join([f"file '{segment.absolute()}'" for segment in segments]),
+                    "\n".join(
+                        f"file '{segment.absolute()}'" + (f"\nduration {duration}" if duration else "")
+                        for segment, duration in zip(segments, durations or [None] * len(segments), strict=True)
+                    ),
                     encoding="utf-8",
                     newline="",
                 )

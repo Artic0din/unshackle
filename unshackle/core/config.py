@@ -286,6 +286,8 @@ class Config:
         self.continue_downloads: bool = kwargs.get("continue_downloads", False)
         self.sample: tuple[int, int] | None = None
         self.post_scripts: list = kwargs.get("post_scripts") or []
+        # remote alerts (see core/notifications.py); empty sends none
+        self.notifications: dict = kwargs.get("notifications") or {}
 
         self.language_tags: dict = kwargs.get("language_tags") or {}
         self.tag_rules: list = kwargs.get("tag_rules") or []
