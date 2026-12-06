@@ -173,11 +173,11 @@ def test_ranged_part_failure_stays_local(server, tmp_path, monkeypatch):
 def test_probe_ranged_parses_content_range(server):
     session = Session()
     server.mode = "range"
-    assert dl.probe_ranged(url(server), session) == (len(PAYLOAD), True)
+    assert dl.probe_ranged(url(server), session) == (len(PAYLOAD), True, None)
     server.mode = "always_200"
-    assert dl.probe_ranged(url(server), session) == (0, False)
+    assert dl.probe_ranged(url(server), session) == (0, False, None)
     server.mode = "gzip_probe"
-    assert dl.probe_ranged(url(server), session) == (0, False)
+    assert dl.probe_ranged(url(server), session) == (0, False, None)
 
 
 def test_permanent_part_failure_is_not_retried_sequentially(server, tmp_path, monkeypatch):
