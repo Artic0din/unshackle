@@ -19,6 +19,7 @@ import pytest
 import requests
 from pywidevine.pssh import PSSH
 
+from tests.core.test_all_drm import playready
 from tests.core.test_clearkey import encrypt as aes_cbc
 from tests.core.test_hls_licence_only_key_rotation import key_tag
 from tests.core.test_resume_hls_integration import server as server  # noqa: F401
@@ -924,4 +925,39 @@ def test_a_licence_only_run_licenses_a_drm_span_beside_an_identity_span(
     )
 
     assert licensed == kids
+    assert "/gone" not in server.requests
+
+
+def test_a_licence_only_uri_lead_clears_inherited_session_drm(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    DOWNLOAD_LICENCE_ONLY.set()
+    stale = playready(KID_A)
+    server.routes |= {"/init.mp4": INIT, "/media.m3u8": playlist({0: [GONE_AES], 3: [WV_B]}).encode()}
+    track = Audio(
+        url=f"http://127.0.0.1:{server.server_address[1]}/media.m3u8",
+        language="en",
+        descriptor=Track.Descriptor.HLS,
+        drm=[stale],
+    )
+    seen_track_drm: list[list[Any]] = []
+    licensed: list[UUID | None] = []
+
+    def licence(drm: Widevine, track_kid: UUID | None = None) -> None:
+        seen_track_drm.append(list(track.drm or []))
+        licensed.append(track_kid)
+
+    ctx = DownloadContext(
+        save_path=tmp_path / "out.bin",
+        save_dir=tmp_path / "seg",
+        progress=lambda **kw: None,
+        session=requests.Session(),
+        cdm=cdm_type_stub("widevine"),
+        license_widevine=licence,
+    )
+    HLS.download_track(track, ctx)
+
+    assert licensed == [KID_B]
+    assert seen_track_drm == [[]]
+    assert track.drm == []
     assert "/gone" not in server.requests

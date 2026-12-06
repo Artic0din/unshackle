@@ -148,6 +148,8 @@ class HlsKeyPlan:
         key = self.keys[span.start]
         assert key is not None
         if DOWNLOAD_LICENCE_ONLY.is_set() and uri_key(key):
+            self.drm = None
+            self.track.drm = []
             return
         kid = self.kid(key, span.init_section)
         drm, _ = self.key_drm(key, kid)
