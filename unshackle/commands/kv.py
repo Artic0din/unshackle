@@ -25,7 +25,7 @@ from unshackle.core.config import config
 from unshackle.core.console import GradientPulseBarColumn, console
 from unshackle.core.constants import context_settings
 from unshackle.core.services import Services
-from unshackle.core.vault import Refused, Vault, brief, is_null_key
+from unshackle.core.vault import GENERIC, Refused, Vault, brief, is_null_key
 from unshackle.core.vaults import Vaults, load_config_vaults
 
 
@@ -339,7 +339,7 @@ def add(keys: tuple[str, ...], service: str | None, vault_names: tuple[str, ...]
     if not names:
         raise click.ClickException("No Key Vaults without no_push are configured.")
 
-    service = Services.get_vault_tag(service) if service else "generic"
+    service = Services.get_vault_tag(service) if service else GENERIC
     vaults_ = [v for v in load_vaults(names) if vault_names or not v.no_push]
 
     total_count = len(kid_keys)

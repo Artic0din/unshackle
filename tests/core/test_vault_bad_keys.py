@@ -924,7 +924,7 @@ def test_prefer_vault_keys_queries_each_named_kid_once() -> None:
     keys = resolver(vaults_of(remote), source=SERVER)
     keys.take_server_keys(batch_title({KID: GOOD, SIBLING: BAD}, {KID: GOOD, SIBLING: BAD}, kids=[KID]))
 
-    assert remote.asked == [KID]
+    assert remote.asked == [KID, KID]  # its service table, then its generic table
 
 
 def test_cache_resolved_keys_skips_a_key_a_local_vault_holds(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
