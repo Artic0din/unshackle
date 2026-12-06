@@ -771,13 +771,22 @@ class SharedETag:
 
     def __init__(self, etag: str | None = None) -> None:
         self.value = etag
+        self._saw_none = False
         self._lock = threading.Lock()
 
     def claim(self, etag: str | None) -> str | None:
-        """The validator after a part that carried ``etag`` offers it: ``etag`` itself when there was none yet."""
+        """The validator after a part that carried ``etag`` offers it.
+
+        When unset, the first strong ETag claims the validator, unless an earlier part
+        already passed without a strong ETag (in which case a later strong ETag mismatches
+        so unvalidated and validated representations are never mixed).
+        """
         with self._lock:
             if self.value is None:
-                self.value = etag
+                if etag is None:
+                    self._saw_none = True
+                elif not self._saw_none:
+                    self.value = etag
             return self.value
 
 
@@ -959,7 +968,7 @@ def download(
     abort: threading.Event | None = None,
     on_retry: Callable[[Exception], None] | None = None,
     register: Callable[[Body, bool], None] | None = None,
-    etag: SharedETag | None = None,
+    etag: SharedETag | str | None = None,
     **kwargs: Any,
 ) -> Generator[dict[str, Any], None, None]:
     """
@@ -1047,7 +1056,8 @@ def download(
     started = _time()
     written = 0
     known_total: int | None = None
-    validator = etag.value if etag is not None else None
+    shared_etag = SharedETag(etag) if isinstance(etag, str) else etag
+    validator = shared_etag.value if shared_etag is not None else None
     progress_seeded = False
     while True:
         if claimed is not None and claimed():
@@ -1128,8 +1138,9 @@ def download(
             if answer.verdict is Verdict.REJECT:
                 raise OSError(answer.reason)
             # after the verdict, not before the request: a sibling part may have claimed the validator meanwhile
-            if part_mode and etag is not None and etag.claim(answer.etag) != answer.etag:
-                raise OSError(f"part got ETag {stream.header('ETag')!r}, expected {etag.value}")
+            if part_mode and shared_etag is not None and shared_etag.claim(answer.etag) != answer.etag:
+                expected = shared_etag.value if shared_etag.value is not None else "no strong ETag"
+                raise OSError(f"part got ETag {stream.header('ETag')!r}, expected {expected}")
             validator = answer.etag
             resumed = answer.verdict is Verdict.APPEND
             if not part_mode and not resumed:

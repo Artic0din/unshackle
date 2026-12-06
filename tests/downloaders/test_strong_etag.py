@@ -326,11 +326,14 @@ def split_versions(rng: str | None) -> tuple[bytes, str | None]:
 
 def test_shared_etag_keeps_the_first_strong_etag_offered():
     shared = dl.SharedETag()
-    assert shared.claim(None) is None, "a part without a strong ETag must not claim the validator"
     assert shared.claim(V1) == V1
     assert shared.claim(V2) == V1
     assert shared.claim(None) == V1
     assert dl.SharedETag(V2).claim(V1) == V2, "the probe's ETag is the validator from the start"
+
+    unvalidated = dl.SharedETag()
+    assert unvalidated.claim(None) is None
+    assert unvalidated.claim(V1) is None, "a strong ETag after an ETag-less part must mismatch"
 
 
 def test_shared_etag_has_one_winner_under_concurrent_claims():
@@ -338,17 +341,44 @@ def test_shared_etag_has_one_winner_under_concurrent_claims():
     tags = [f'"v{i}"' for i in range(16)]
     gate = threading.Barrier(len(tags))
     won: list[str | None] = []
+    errors: list[BaseException] = []
 
     def claim(tag: str) -> None:
-        gate.wait()
-        won.append(shared.claim(tag))
+        try:
+            gate.wait()
+            won.append(shared.claim(tag))
+        except BaseException as exc:
+            errors.append(exc)
 
     threads = [threading.Thread(target=claim, args=(tag,)) for tag in tags]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    assert not errors
+    assert len(won) == len(tags)
     assert len(set(won)) == 1 and won[0] in tags
+
+
+def test_ranged_parts_mixing_etagless_and_strong_etag_fall_back(tmp_path, monkeypatch):
+    def pick(rng: str | None) -> tuple[bytes, str | None]:
+        if rng == "bytes=0-0":
+            return OLD, None
+        if rng is None:
+            return NEWER, V2
+        return (OLD, None) if rng.startswith("bytes=0-") else (NEWER, V2)
+
+    with _Server([]) as srv:
+        srv.pick = pick
+        assert run_parallel(srv, tmp_path, monkeypatch) == NEWER
+    assert srv.requests[-1][0] is None, "must fall back instead of mixing an ETag-less part with a strong-ETag part"
+
+
+def test_download_accepts_a_string_etag(tmp_path):
+    with _Server([(OLD, V1)]) as srv:
+        target = tmp_path / "out.bin"
+        list(dl.download(url=srv.url, save_path=target, session=Session(), etag=V1))
+        assert target.read_bytes() == OLD
 
 
 @pytest.mark.parametrize("tag", [V1, None, 'W/"v1"'], ids=["strong", "no-etag", "weak-only"])
