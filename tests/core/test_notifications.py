@@ -275,6 +275,15 @@ def test_a_loopback_channel_never_goes_through_a_proxy(receiver: Receiver, monke
     assert len(receiver.requests) == 1
 
 
+def test_a_loopback_https_channel_keeps_the_environment_ca_bundle(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/nonexistent/bridge-ca.pem")
+    with caplog.at_level(logging.WARNING, logger="notifications"):
+        assert notifications.deliver("webhook", {"url": "https://127.0.0.1:9/hook"}, "done", "x") is False
+    assert "Could not find a suitable TLS CA certificate bundle" in caplog.text
+
+
 def test_a_2xx_answer_counts_without_reading_its_body(receiver: Receiver, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(notifications, "TIMEOUT", 0.5)
     receiver.body_length = 10_000_000

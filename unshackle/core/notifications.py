@@ -154,21 +154,21 @@ def deliver(channel: str, settings: Mapping[str, Any], event: str, text: str) ->
     secrets = channel_secrets(settings)
     try:
         delivery = build(channel, settings, event, TITLES.get(event, event), scrub(text, secrets))
-        with requests.Session() as session:
+        host = urlsplit(delivery.url).hostname
+        with requests.post(
+            delivery.url,
+            json=delivery.json,
+            headers=delivery.headers,
+            auth=delivery.auth,
+            timeout=TIMEOUT,
+            allow_redirects=False,  # a redirect could carry the token to plain HTTP or another host
             # plain HTTP is allowed only because it stays on this machine, so a loopback POST skips any proxy
-            session.trust_env = urlsplit(delivery.url).hostname not in LOOPBACK_HOSTS
-            with session.post(
-                delivery.url,
-                json=delivery.json,
-                headers=delivery.headers,
-                auth=delivery.auth,
-                timeout=TIMEOUT,
-                allow_redirects=False,  # a redirect could carry the token to plain HTTP or another host
-                stream=True,  # the status is the answer; the body is never read
-            ) as response:
-                if 200 <= response.status_code < 300:
-                    return True
-                log.warning("Notification to %s failed: HTTP %s", channel, response.status_code)
+            proxies={"no_proxy": host} if host in LOOPBACK_HOSTS else None,
+            stream=True,  # the status is the answer; the body is never read
+        ) as response:
+            if 200 <= response.status_code < 300:
+                return True
+            log.warning("Notification to %s failed: HTTP %s", channel, response.status_code)
     except ValueError as e:
         warn_once(f"Skipping notification channel {channel}: {scrub(e, secrets)}")
     except Exception as e:  # noqa: BLE001 - an alert must never fail the download
