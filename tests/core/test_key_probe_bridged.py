@@ -195,3 +195,39 @@ def test_zero_kid_fragment_flags_single_bridged_licence_key_synchronously() -> N
     assert keys.vaults.proved_wrong(KID, BAD)
     keys.vaults.wait_writes()
     assert drm.content_keys == {}
+
+
+def test_zero_kid_failure_does_not_flag_named_key_when_explicit_zero_kid_is_present() -> None:
+    """When the licence supplied an explicit all-zero KID key, zero_kid_key does not fall back to the named pair."""
+    zero_kid = UUID(int=0)
+    vaults = vaults_of(service="SVC")
+    keys = resolver(vaults, tag="SVC")
+    drm = bridged_drm({KID: GOOD}, bridged=True)
+    drm.content_keys[zero_kid] = BAD
+    keys.LICENSE_KEY_CACHE[KID] = GOOD
+    probe, _ = probes(failed(zero_kid))
+
+    settle(keys, drm, None, KID, probe)
+    vaults.wait_writes()
+
+    assert drm.content_keys[KID] == GOOD
+    assert keys.LICENSE_KEY_CACHE[KID] == GOOD
+    assert not vaults.proved_wrong(KID, GOOD)
+
+
+def test_multi_licence_kid_fragment_failure_does_not_flag_all_kids() -> None:
+    """A single fragment-wide FAILED verdict covering multiple licence KIDs cannot isolate which key failed."""
+    vaults = vaults_of(service="SVC")
+    keys = resolver(vaults, tag="SVC")
+    drm = bridged_drm({KID: GOOD, VKID: BAD}, bridged=True)
+    keys.LICENSE_KEY_CACHE[KID] = GOOD
+    keys.LICENSE_KEY_CACHE[VKID] = BAD
+    probe, _ = probes(failed(KID, VKID))
+
+    settle(keys, drm, None, KID, probe)
+    vaults.wait_writes()
+
+    assert drm.content_keys[KID] == GOOD
+    assert drm.content_keys[VKID] == BAD
+    assert not vaults.proved_wrong(KID, GOOD)
+    assert not vaults.proved_wrong(VKID, BAD)

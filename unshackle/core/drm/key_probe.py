@@ -26,6 +26,7 @@ from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
 from unshackle.core.drm import ClearKeyCENC, PlayReady, Widevine, needs_decode_check, real_kids
 from unshackle.core.drm.cenc import PLACEHOLDER_KIDS
+from unshackle.core.drm.key_args import zero_kid_key
 from unshackle.core.drm.verify import SENC, kid_windows, senc_protects_samples, walk
 from unshackle.core.utils.subprocess import ffmpeg_decodes
 
@@ -149,12 +150,14 @@ def settle(
                 return
             judged = {kid: source for kid, source in sourced.items() if kid in result.kids}
             if not judged:
-                if failed := [kid for kid in licensed if kid in result.kids] or (
-                    licensed if len(licensed) == 1 and PLACEHOLDER_KIDS & result.kids else []
-                ):
-                    for kid in failed:
-                        vaults.flag_bad_key(kid, drop(resolver, keys, kid), licence=True)
-                    raise licence_key_refusal(drm, failed[0])
+                failed = [kid for kid in licensed if kid in result.kids]
+                if not failed and PLACEHOLDER_KIDS & result.kids:
+                    if fallback := zero_kid_key(keys, real_kids(drm)):
+                        failed = [kid for kid in licensed if keys[kid].lower() == fallback]
+                if len(failed) == 1:
+                    kid = failed[0]
+                    vaults.flag_bad_key(kid, drop(resolver, keys, kid), licence=True)
+                    raise licence_key_refusal(drm, kid)
                 return
             bad = {kid: keys[kid] for kid in judged}
         for kid, key in bad.items():
