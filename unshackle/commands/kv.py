@@ -336,11 +336,12 @@ def add(keys: tuple[str, ...], service: str | None, vault_names: tuple[str, ...]
     kid_keys = without_null_keys(pairs, log)
 
     names = list(vault_names) or [v["name"] for v in config.key_vaults if not v.get("no_push")]
-    if not names:
+    # a vault can set no_push itself when it loads (an HTTP vault in decrypt_labs mode), so check after the filter
+    vaults_ = [v for v in load_vaults(names) if vault_names or not v.no_push]
+    if not vaults_:
         raise click.ClickException("No Key Vaults without no_push are configured.")
 
     service = Services.get_vault_tag(service) if service else "generic"
-    vaults_ = [v for v in load_vaults(names) if vault_names or not v.no_push]
 
     total_count = len(kid_keys)
 
