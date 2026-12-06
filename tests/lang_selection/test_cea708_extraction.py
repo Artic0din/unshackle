@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -33,7 +34,12 @@ def captions(self: Video) -> list[Subtitle]:
 
 
 def extract(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mode: str, cea708: Any
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+    cea708: Any,
+    service: FakeService | None = None,
+    **flags: Any,
 ) -> tuple[set[str], list[str]]:
     ccextracted: list[str] = []
 
@@ -48,7 +54,8 @@ def extract(
     monkeypatch.setattr(Video, "extract_cea708", cea708)
     monkeypatch.setattr(Video, "ccextractor", ccextractor)
     monkeypatch.setattr("unshackle.commands.dl.remux_music_tracks", after_captions)
-    ids = run(monkeypatch, caplog, {1: {}}, service=ServiceCaptions({1: {}}), to_end=True, sdh_mode=mode)
+    service = service or ServiceCaptions({1: {}})
+    ids = run(monkeypatch, caplog, {1: {}}, service=service, to_end=True, sdh_mode=mode, **flags)
     return set(ids["subs"]), ccextracted
 
 
@@ -82,3 +89,45 @@ def test_no_cea708_captions_falls_back_to_ccextractor(
     subs, ccextracted = extract(monkeypatch, caplog, "in_addition", lambda _: [])
     assert subs == {"en", "cc"}
     assert len(ccextracted) == 1
+
+
+class ForcedCaptions(ServiceCaptions):
+    """ServiceCaptions plus a forced en subtitle, so a -fso run keeps the title."""
+
+    def get_tracks(self, title: Episode) -> Tracks:
+        tracks = super().get_tracks(title)
+        tracks.add(
+            Subtitle(
+                id_="en-forced", url="https://x/en-forced", language="en", codec=Subtitle.Codec.WebVTT, forced=True
+            )
+        )
+        return tracks
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ({}, {"en", "cea708-1", "cea708-2"}),
+        ({"s_lang": ["en"]}, {"en", "cea708-1"}),
+        ({"s_lang": ["-es"]}, {"en", "cea708-1"}),
+        ({"forced_subs_only": True}, {"en-forced"}),
+    ],
+)
+def test_in_addition_applies_the_subtitle_filters_to_cea708_captions(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    flags: dict[str, Any],
+    expected: set[str],
+) -> None:
+    def on_disk(self: Video) -> list[Subtitle]:
+        tracks = captions(self)
+        for cc in tracks:
+            cc.path = tmp_path / f"{cc.id}.srt"
+            cc.path.write_text("", encoding="utf8")
+        return tracks
+
+    subs, _ = extract(monkeypatch, caplog, "in_addition", on_disk, service=ForcedCaptions({1: {}}), **flags)
+    assert subs == expected
+    # a rejected caption leaves no file in the temp directory
+    assert {p.stem for p in tmp_path.iterdir()} == {s for s in expected if s.startswith("cea708-")}

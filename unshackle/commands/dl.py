@@ -3019,7 +3019,7 @@ class dl:
                             # CEA-708 services the manifest declares take the place of the single CCExtractor track
                             cea708_tracks = video_track.extract_cea708() if has_manifest_cc else []
                             for cc in cea708_tracks:
-                                if sdh_mode == "instead" and selection.rejects_caption(cc, title):
+                                if selection.rejects_caption(cc, title):
                                     cc.delete()
                                 else:
                                     title.tracks.add(cc)
@@ -3045,7 +3045,7 @@ class dl:
                                 )
                                 if cc:
                                     cc.cc = True
-                                    if sdh_mode == "instead" and selection.rejects_caption(cc, title):
+                                    if selection.rejects_caption(cc, title):
                                         cc.delete()
                                     else:
                                         title.tracks.add(cc)

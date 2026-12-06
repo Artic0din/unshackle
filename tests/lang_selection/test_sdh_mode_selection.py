@@ -209,6 +209,55 @@ def test_sdh_mode_governs_closed_caption_extraction(
     assert set(ids["subs"]) == expected
 
 
+class ForcedCaptionService(CaptionService):
+    """CaptionService plus a forced en subtitle, so a -fso run keeps the title."""
+
+    def get_tracks(self, title: Episode) -> Tracks:
+        tracks = super().get_tracks(title)
+        tracks.add(
+            Subtitle(
+                id_="en-forced", url="https://x/en-forced", language="en", codec=Subtitle.Codec.WebVTT, forced=True
+            )
+        )
+        return tracks
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ({}, {"en", "es", "cc"}),
+        ({"s_lang": ["es"]}, {"es", "cc"}),
+        ({"s_lang": ["en"]}, {"en"}),
+        ({"s_lang": ["-es"]}, {"en"}),
+        ({"forced_subs_only": True}, {"en-forced"}),
+    ],
+)
+def test_in_addition_applies_the_subtitle_filters_to_an_extracted_caption(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    flags: dict[str, Any],
+    expected: set[str],
+) -> None:
+    def ccextractor(self: Video, track_id: str, **_: Any) -> Subtitle:
+        cc = Subtitle(id_="cc", url="https://x/cc", language="es", codec=Subtitle.Codec.SubRip)
+        cc.path = tmp_path / "cc.srt"
+        cc.path.write_text("", encoding="utf8")
+        return cc
+
+    def after_captions(title: Episode, *_: Any) -> None:
+        raise Selected(title.tracks)
+
+    monkeypatch.setattr(config, "subtitle", {})
+    monkeypatch.setattr(Video, "ccextractor", ccextractor)
+    monkeypatch.setattr("unshackle.commands.dl.remux_music_tracks", after_captions)
+    service = ForcedCaptionService({1: {}})
+    ids = run(monkeypatch, caplog, {1: {}}, service=service, to_end=True, sdh_mode="in_addition", **flags)
+    assert set(ids["subs"]) == expected
+    # a rejected caption leaves no file in the temp directory
+    assert (tmp_path / "cc.srt").exists() is ("cc" in expected)
+
+
 def test_instead_keeps_the_sidecars_in_step_with_an_extracted_caption(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
 ) -> None:
