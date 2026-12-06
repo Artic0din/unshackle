@@ -284,3 +284,39 @@ def test_muxed_init_segments_whose_second_track_changes_timescale_merge_as_two_f
     download(server, tmp_path, *two_spans((init, first), (other, second)))
 
     assert calls == [2]
+
+
+def test_reordered_identical_traks_in_same_discontinuity_stay_one_file(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reordering unchanged trak boxes must stay in one file so FFmpeg concat cannot swap streams by index."""
+    from unshackle.core.drm.verify import children
+
+    init, (first, second) = muxed(tmp_path / "muxed")
+    # Rebuild the moov with its two trak boxes swapped while keeping track IDs and all settings identical.
+    rebuilt = bytearray()
+    pos = 0
+    for kind, body, end in children(init):
+        if kind != b"moov":
+            rebuilt.extend(init[pos:end])
+        else:
+            inner_boxes: list[tuple[bytes, bytes]] = []
+            cpos = body
+            for ckind, _, cend in children(init, body, end):
+                inner_boxes.append((ckind, init[cpos:cend]))
+                cpos = cend
+            trak_indices = [idx for idx, (k, _) in enumerate(inner_boxes) if k == b"trak"]
+            assert len(trak_indices) == 2
+            i0, i1 = trak_indices
+            inner_boxes[i0], inner_boxes[i1] = inner_boxes[i1], inner_boxes[i0]
+            payload = b"".join(raw for _, raw in inner_boxes)
+            rebuilt.extend(len(payload).to_bytes(4, "big") if False else (8 + len(payload)).to_bytes(4, "big"))
+            rebuilt.extend(b"moov")
+            rebuilt.extend(payload)
+        pos = end
+    reordered = bytes(rebuilt)
+    assert reordered != init
+
+    calls = merged_files(monkeypatch)
+    download(server, tmp_path, *two_spans((init, first), (reordered, second)))
+    assert calls == []

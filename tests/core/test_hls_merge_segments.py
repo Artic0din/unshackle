@@ -486,3 +486,23 @@ def test_muxed_spans_whose_second_track_changes_refuse_byte_concatenation(
         HLS.merge_segments(segments=spans, save_path=save_path)
 
     assert not save_path.exists()
+
+
+def test_muxed_spans_that_reorder_identical_trak_boxes_still_byte_concatenate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fragments address tracks by ID, so reordering identical trak boxes stays byte-copy compatible."""
+    store = tmp_path / "Video_segments"
+    t1, t2 = trak(1, 90_000), trak(2, 48_000)
+    trexs = [trex(1, 3000), trex(2, 1024)]
+    spans = [
+        muxed_init(store / "0.mp4", [t1, t2], trexs, b"one"),
+        muxed_init(store / "1.mp4", [t2, t1], trexs, b"two"),
+    ]
+    assert HLS.codec_config(spans[0]) == HLS.codec_config(spans[1])
+    expected = b"".join(span.read_bytes() for span in spans)
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+    save_path = tmp_path / "Video.mp4"
+
+    assert HLS.merge_segments(segments=spans, save_path=save_path) == len(expected)
+    assert save_path.read_bytes() == expected

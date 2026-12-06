@@ -1266,8 +1266,9 @@ class HLS:
     def codec_config(path: Path) -> tuple[tuple[int | None, int | None, bytes, bytes | None], ...] | None:
         """What later fragments read from the moov in `path`, or None when it has no moov.
 
-        Per track, in moov order: the tkhd track ID, the mdhd timescale, the stsd without btrt, and the trex
-        defaults of that track ID. A byte copy keeps only the first moov, so every span must match it.
+        Per track (sorted by track ID when IDs are known and unique, since fragments address tracks by ID):
+        the tkhd track ID, the mdhd timescale, the stsd without btrt, and the trex defaults of that track ID.
+        A byte copy keeps only the first moov, so every span must match it.
         """
         moov = read_top_level_box(path, b"moov")
         if moov is None:
@@ -1289,7 +1290,11 @@ class HLS:
                     elif inner == b"stsd":
                         stsd = HLS._normalize_stsd(moov[start:stop])
                 tracks.append((track_id, timescale, stsd))
-        return tuple((track_id, timescale, stsd, defaults.get(track_id)) for track_id, timescale, stsd in tracks)
+        entries = [(track_id, timescale, stsd, defaults.get(track_id)) for track_id, timescale, stsd in tracks]
+        ids = [entry[0] for entry in entries]
+        if all(tid is not None for tid in ids) and len(set(ids)) == len(ids):
+            entries.sort(key=lambda entry: entry[0] if entry[0] is not None else -1)
+        return tuple(entries)
 
     @staticmethod
     def merge_segments(
