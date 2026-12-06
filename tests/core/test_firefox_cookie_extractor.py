@@ -1,0 +1,313 @@
+"""Firefox extraction reads only ordinary sessions, sees writes still in the WAL, and reads LSNG LocalStorage.
+
+Every database here is a real SQLite file laid out the way Firefox writes it.
+"""
+
+import shutil
+import sqlite3
+import stat
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+import pytest
+
+from unshackle.core.utils import firefox_cookie_extractor as ff
+
+COOKIES = (
+    "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT DEFAULT '', name TEXT, value TEXT,"
+    " host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER)"
+)
+COOKIE_ROW = (
+    "INSERT INTO moz_cookies (originAttributes, name, value, host, path, expiry, isSecure, isHttpOnly)"
+    " VALUES (?, ?, ?, ?, '/', 2000000000, 1, 1)"
+)
+WEBAPPS = "CREATE TABLE webappsstore2 (originAttributes TEXT, originKey TEXT, scope TEXT, key TEXT, value TEXT)"
+WEBAPPS_ROW = "INSERT INTO webappsstore2 (originAttributes, originKey, key, value) VALUES (?, ?, ?, ?)"
+LSNG = (
+    "CREATE TABLE data (key TEXT PRIMARY KEY, utf16_length INTEGER NOT NULL, conversion_type INTEGER NOT NULL,"
+    " compression_type INTEGER NOT NULL, last_access_time INTEGER NOT NULL DEFAULT 0, value BLOB NOT NULL)"
+)
+LSNG_ROW = "INSERT INTO data (key, utf16_length, conversion_type, compression_type, value) VALUES (?, 0, ?, ?, ?)"
+
+UTF8, RAW_UTF16 = 1, 0
+PLAIN, SNAPPY = 0, 1
+# Raw Snappy: length 13, literal "abc", a 9-byte copy at offset 3 that overlaps itself, literal "X".
+SNAPPY_ABC = b"\x0d\x08abc\x15\x03\x00X"
+
+
+def _write(db: Path, schema: str, insert: str, rows: list[tuple]) -> None:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(schema)
+        conn.executemany(insert, rows)
+        conn.commit()
+
+
+@contextmanager
+def _live_wal(db: Path, schema: str, insert: str, rows: list[tuple]) -> Iterator[None]:
+    """Hold a writer open with checkpoints off, as a running Firefox does, so the rows live only in the WAL."""
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute(schema)
+        conn.executemany(insert, rows)
+        conn.commit()
+        assert db.with_name(db.name + "-wal").stat().st_size > 0
+        assert db.with_name(db.name + "-shm").exists()
+        yield
+
+
+def _main_file_rows(db: Path, table: str, tmp: Path) -> list[tuple]:
+    """Rows a reader sees from the main file alone, without the sidecars."""
+    copy = tmp / f"main-only-{db.name}"
+    shutil.copyfile(db, copy)
+    try:
+        with closing(sqlite3.connect(copy)) as conn:
+            return conn.execute(f"SELECT * FROM {table}").fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def _jar(jar) -> dict[tuple[str, str], str]:
+    return {(c.domain, c.name): c.value for c in jar}
+
+
+@pytest.fixture
+def profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "firefox"
+    path = root / "Profiles" / "abc.default-release"
+    path.mkdir(parents=True)
+    monkeypatch.setattr(ff, "get_firefox_root", lambda: root)
+    return path
+
+
+@pytest.fixture
+def scratch(tmp_path: Path) -> Path:
+    path = tmp_path / "scratch"
+    path.mkdir()
+    return path
+
+
+def test_container_and_partitioned_cookies_are_excluded(profile: Path) -> None:
+    _write(
+        profile / "cookies.sqlite",
+        COOKIES,
+        COOKIE_ROW,
+        [
+            ("", "sid", "ordinary", ".example.com"),
+            (None, "legacy", "null-attributes", "www.example.com"),
+            ("^userContextId=1", "sid", "container", ".example.com"),
+            ("^partitionKey=%28https%2Cother.org%29", "chips", "partitioned", "www.example.com"),
+            ("^userContextId=2&partitionKey=%28https%2Cother.org%29", "both", "container", ".example.com"),
+            ("", "sid", "other-site", ".notexample.com"),
+        ],
+    )
+
+    jar = ff.get_firefox_cookies({"hosts": ["example.com"]})
+
+    assert jar is not None
+    assert _jar(jar) == {(".example.com", "sid"): "ordinary", ("www.example.com", "legacy"): "null-attributes"}
+
+
+def test_cookie_table_without_origin_attributes_is_read(profile: Path) -> None:
+    _write(
+        profile / "cookies.sqlite",
+        "CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, name TEXT, value TEXT, host TEXT, path TEXT,"
+        " expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER)",
+        "INSERT INTO moz_cookies (name, value, host, path, expiry, isSecure, isHttpOnly)"
+        " VALUES (?, ?, ?, '/', 2000000000, 0, 0)",
+        [("sid", "old-schema", ".example.com")],
+    )
+
+    jar = ff.get_firefox_cookies({"hosts": ["example.com"]})
+
+    assert jar is not None
+    assert _jar(jar) == {(".example.com", "sid"): "old-schema"}
+
+
+def test_snapshot_copies_wal_and_shm_owner_only(tmp_path: Path, scratch: Path) -> None:
+    source = tmp_path / "live" / "cookies.sqlite"
+    snapshot = scratch / "cookies.sqlite"
+
+    with _live_wal(source, COOKIES, COOKIE_ROW, [("", "sid", "in-wal", ".example.com")]):
+        ff._snapshot_sqlite(source, snapshot)
+
+    copies = [snapshot, scratch / "cookies.sqlite-wal", scratch / "cookies.sqlite-shm"]
+    assert [stat.S_IMODE(path.stat().st_mode) for path in copies] == [0o600, 0o600, 0o600]
+    with closing(sqlite3.connect(snapshot)) as conn:
+        assert conn.execute("SELECT value FROM moz_cookies").fetchall() == [("in-wal",)]
+
+
+def test_snapshot_without_sidecars_copies_the_main_file(tmp_path: Path, scratch: Path) -> None:
+    source = tmp_path / "cookies.sqlite"
+    _write(source, COOKIES, COOKIE_ROW, [("", "sid", "flushed", ".example.com")])
+
+    ff._snapshot_sqlite(source, scratch / "cookies.sqlite")
+
+    assert sorted(p.name for p in scratch.iterdir()) == ["cookies.sqlite"]
+    assert stat.S_IMODE((scratch / "cookies.sqlite").stat().st_mode) == 0o600
+
+
+def test_cookies_still_in_the_wal_are_read(profile: Path, scratch: Path) -> None:
+    db = profile / "cookies.sqlite"
+    with _live_wal(db, COOKIES, COOKIE_ROW, [("", "sid", "in-wal", ".example.com")]):
+        assert _main_file_rows(db, "moz_cookies", scratch) == []
+
+        jar = ff.get_firefox_cookies({"hosts": ["example.com"]})
+
+    assert jar is not None
+    assert _jar(jar) == {(".example.com", "sid"): "in-wal"}
+
+
+def test_legacy_local_storage_still_in_the_wal_is_read(profile: Path, scratch: Path) -> None:
+    db = profile / "webappsstore.sqlite"
+    with _live_wal(db, WEBAPPS, WEBAPPS_ROW, [("", "moc.elpmaxe.www.:https:443", "token", "in-wal")]):
+        assert _main_file_rows(db, "webappsstore2", scratch) == []
+
+        assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "in-wal"}
+
+
+def test_lsng_local_storage_still_in_the_wal_is_read(profile: Path, scratch: Path) -> None:
+    db = profile / "storage" / "default" / "https+++www.example.com" / "ls" / "data.sqlite"
+    with _live_wal(db, LSNG, LSNG_ROW, [("token", UTF8, PLAIN, b"in-wal")]):
+        assert _main_file_rows(db, "data", scratch) == []
+
+        assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "in-wal"}
+
+
+def test_legacy_local_storage_skips_container_and_partitioned_origins(profile: Path, scratch: Path) -> None:
+    _write(
+        profile / "webappsstore.sqlite",
+        WEBAPPS,
+        WEBAPPS_ROW,
+        [
+            ("", "moc.elpmaxe.www.:https:443", "token", "ordinary"),
+            (None, "moc.elpmaxe.:https:443", "refresh", "null-attributes"),
+            ("^userContextId=1", "moc.elpmaxe.www.:https:443", "token", "container"),
+            ("^partitionKey=%28https%2Cother.org%29", "moc.elpmaxe.www.:https:443", "chips", "partitioned"),
+            ("", "moc.elpmaxeton.:https:443", "other", "other-site"),
+        ],
+    )
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+        "token": "ordinary",
+        "refresh": "null-attributes",
+    }
+
+
+def _lsng(profile: Path, origin: str, rows: list[tuple]) -> None:
+    _write(profile / "storage" / "default" / origin / "ls" / "data.sqlite", LSNG, LSNG_ROW, rows)
+
+
+def test_lsng_values_decode_as_firefox_stores_them(profile: Path, scratch: Path) -> None:
+    _lsng(
+        profile,
+        "https+++www.example.com",
+        [
+            ("utf8", UTF8, PLAIN, "héllo".encode()),
+            ("snappy", UTF8, SNAPPY, SNAPPY_ABC),
+            ("utf16", RAW_UTF16, PLAIN, "wide".encode("utf-16-le")),
+            ("lone-surrogate", RAW_UTF16, PLAIN, "a\ud800".encode("utf-16-le", "surrogatepass")),
+            ("corrupt-snappy", UTF8, SNAPPY, b"\x05\x00"),
+            ("bad-utf8", UTF8, PLAIN, b"\xff"),
+            ("unknown-compression", UTF8, 7, b"x"),
+        ],
+    )
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+        "utf8": "héllo",
+        "snappy": "abcabcabcabcX",
+        "utf16": "wide",
+        "lone-surrogate": "a\ud800",
+    }
+
+
+def test_lsng_empty_value_stored_as_text_keeps_every_token(profile: Path, scratch: Path) -> None:
+    # Firefox binds an empty value as TEXT, since an empty BLOB would become NULL (dom/localstorage/ActorsParent.cpp).
+    _lsng(profile, "https+++a.example.com", [("token", UTF8, PLAIN, b"a-token"), ("region", UTF8, PLAIN, "")])
+    _lsng(profile, "https+++b.example.com", [("other", UTF8, PLAIN, b"b-token")])
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+        "token": "a-token",
+        "region": "",
+        "other": "b-token",
+    }
+
+
+def test_lsng_reads_only_ordinary_matching_origins(profile: Path, scratch: Path) -> None:
+    _lsng(profile, "https+++www.example.com", [("token", UTF8, PLAIN, b"ordinary")])
+    _lsng(profile, "https+++example.com+8443", [("port", UTF8, PLAIN, b"with-port")])
+    _lsng(profile, "https+++www.example.com^userContextId=1", [("token", UTF8, PLAIN, b"container")])
+    _lsng(profile, "https+++www.example.com^partitionKey=%28https%2Cother.org%29", [("chips", UTF8, PLAIN, b"p")])
+    _lsng(profile, "https+++notexample.com", [("other", UTF8, PLAIN, b"other-site")])
+    _lsng(profile, "moz-extension+++0b6c1a4e-example.com", [("extension", UTF8, PLAIN, b"extension")])
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "ordinary", "port": "with-port"}
+
+
+def test_lsng_wins_over_legacy_and_both_are_read(profile: Path, scratch: Path) -> None:
+    _write(
+        profile / "webappsstore.sqlite",
+        WEBAPPS,
+        WEBAPPS_ROW,
+        [("", "moc.elpmaxe.www.:https:443", "token", "stale"), ("", "moc.elpmaxe.www.:https:443", "legacy", "kept")],
+    )
+    _lsng(profile, "https+++www.example.com", [("token", UTF8, PLAIN, b"current")])
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "current", "legacy": "kept"}
+
+
+def test_unreadable_lsng_store_leaves_the_others(profile: Path, scratch: Path) -> None:
+    _lsng(profile, "https+++a.example.com", [("token", UTF8, PLAIN, b"ok")])
+    broken = profile / "storage" / "default" / "https+++b.example.com" / "ls" / "data.sqlite"
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b"not a database")
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "ok"}
+
+
+def test_local_storage_joins_the_cookie_jar(profile: Path) -> None:
+    _write(profile / "cookies.sqlite", COOKIES, COOKIE_ROW, [("", "sid", "cookie", ".example.com")])
+    _lsng(profile, "https+++www.example.com", [("token", UTF8, SNAPPY, SNAPPY_ABC)])
+    _lsng(profile, "https+++www.example.com^userContextId=1", [("container", UTF8, PLAIN, b"x")])
+
+    jar = ff.get_firefox_cookies({"hosts": ["example.com"], "local_storage": True})
+
+    assert jar is not None
+    assert _jar(jar) == {(".example.com", "sid"): "cookie", (".localstorage", "token"): "abcabcabcabcX"}
+
+
+@pytest.mark.parametrize(
+    ("compressed", "expected"),
+    [
+        pytest.param(SNAPPY_ABC, b"abcabcabcabcX", id="overlapping-1-byte-offset-copy"),
+        pytest.param(b"\x08\x0cabcd\x0e\x04\x00", b"abcdabcd", id="2-byte-offset-copy"),
+        pytest.param(b"\x08\x0cabcd\x0f\x04\x00\x00\x00", b"abcdabcd", id="4-byte-offset-copy"),
+        pytest.param(b"\xc8\x01\xf0\xc7" + bytes(range(200)), bytes(range(200)), id="2-byte-length-long-literal"),
+        pytest.param(b"\x00", b"", id="empty"),
+    ],
+)
+def test_snappy_decompress(compressed: bytes, expected: bytes) -> None:
+    assert ff._snappy_decompress(compressed) == expected
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        pytest.param(b"", id="no-length"),
+        pytest.param(b"\x80\x80\x80\x80\x80\x01", id="length-over-32-bits"),
+        pytest.param(b"\x03\x15\x03", id="copy-before-any-output"),
+        pytest.param(b"\x08\x0cabcd\x0e\x00\x00", id="zero-offset"),
+        pytest.param(b"\x08\x0cabcd\x0e\x05\x00", id="offset-past-the-start"),
+        pytest.param(b"\x05\x10ab", id="literal-past-the-input"),
+        pytest.param(b"\x05\xf0", id="literal-length-past-the-input"),
+        pytest.param(b"\x08\x0cabcd\x0e\x04", id="copy-offset-past-the-input"),
+        pytest.param(b"\x05\x00a", id="shorter-than-declared"),
+        pytest.param(b"\x02\x08abc", id="longer-than-declared"),
+    ],
+)
+def test_snappy_decompress_rejects_corrupt_input(corrupt: bytes) -> None:
+    with pytest.raises(ValueError):
+        ff._snappy_decompress(corrupt)
