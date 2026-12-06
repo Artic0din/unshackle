@@ -284,3 +284,70 @@ def test_spans_of_one_codec_configuration_still_byte_concatenate(
 
     assert save_path.read_bytes() == expected
     assert size == len(expected)
+
+
+def fmp4_visual_with_btrt(path: Path, profile: bytes, avg_bitrate: int, sample: bytes) -> Path:
+    """An fMP4 span with a standard 78-byte VisualSampleEntry header, avcC, and informational btrt box."""
+    visual_header = b"\x00" * 78
+    avcc = box(b"avcC", b"\x01" + profile)
+    btrt = box(b"btrt", struct.pack(">III", 0, avg_bitrate, avg_bitrate))
+    stsd = box(b"stsd", struct.pack(">II", 0, 1) + box(b"avc1", visual_header + avcc + btrt))
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(box(b"ftyp", b"isom") + box(b"moov", box(b"trak", stsd)) + box(b"mdat", sample))
+    return path
+
+
+def test_spans_differing_only_in_btrt_bitrate_metadata_still_byte_concatenate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Informational btrt bitrate differences do not change decoding and keep the byte-copy fallback."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        fmp4_visual_with_btrt(store / "0.mp4", b"\x64", 100_000, b"one"),
+        fmp4_visual_with_btrt(store / "1.mp4", b"\x64", 120_000, b"two"),
+    ]
+    expected = b"".join(span.read_bytes() for span in spans)
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+    save_path = tmp_path / "Video.mp4"
+
+    size = HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert save_path.read_bytes() == expected
+    assert size == len(expected)
+
+
+def test_mixed_fmp4_and_no_moov_spans_refuse_byte_concatenation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mixing an fMP4 span with a no-moov/MPEG-TS span requires FFmpeg instead of silently byte-concatenating."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        fmp4(store / "0.mp4", b"\x64", b"one"),
+        ts(store / "1.ts", 0x100),
+    ]
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+    save_path = tmp_path / "Video.mp4"
+
+    with pytest.raises(OSError, match="FFmpeg"):
+        HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert not save_path.exists()
+
+
+def test_missing_ffmpeg_removes_preexisting_stale_output_before_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preexisting file at save_path is removed so callers cannot mistake stale data for merge output."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        fmp4(store / "0.mp4", b"\x64", b"high"),
+        fmp4(store / "1.mp4", b"\x42", b"base"),
+    ]
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+    save_path = tmp_path / "Video.mp4"
+    save_path.write_bytes(b"stale-previous-output")
+
+    with pytest.raises(OSError, match="FFmpeg"):
+        HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert not save_path.exists()
