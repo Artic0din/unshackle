@@ -119,14 +119,16 @@ def write_cookie_file(cookie_jar: MozillaCookieJar, path: Path) -> None:
 
 
 def save_cookies(
-    path: Path, cookies: CookieJar, baseline: dict[CookieKey, tuple] | None = None
+    path: Path, cookies: CookieJar, baseline: dict[CookieKey, tuple] | None = None, seed: bool = False
 ) -> dict[CookieKey, tuple]:
     """Merge a session's cookies into the cookie file at ``path``; return their state, the next save's ``baseline``.
 
     With ``baseline`` (:func:`snapshot_login_cookies` of the jar the session loaded, or this function's last return), a
     cookie is written only when the session added it or changed what a file row holds of it (:func:`row_state`), so a
-    newer value a sign-in saved to the file stays. With none, every cookie is written. A save that writes no cookie
-    leaves the file alone, so it never recreates one a sign-in removed as an empty file that fails to load.
+    newer value a sign-in saved to the file stays. With none, every cookie is written. With ``seed``, for a session
+    whose cookies came from Firefox, not this file, a cookie is also written when the file holds no row for it
+    (:func:`cookie_slot`). A save that writes no cookie leaves the file alone, so it never recreates one a sign-in
+    removed as an empty file that fails to load.
     """
     if hasattr(cookies, "jar"):
         cookies = cookies.jar
@@ -134,13 +136,19 @@ def save_cookies(
     state: dict[CookieKey, tuple] = {}
     with cookie_file_lock(path):
         cookie_jar = load_cookie_file(path) if path.exists() else MozillaCookieJar(path)
+        held = {cookie_slot(c) for c in cookie_jar}
         changed = False
         for cookie in cookies:
             if not cookie.name or not cookie.domain:
                 continue
             key = cookie_key(cookie)
             state[key] = cookie_state(cookie)
-            if baseline is None or key not in baseline or row_state(baseline[key]) != row_state(state[key]):
+            if (
+                baseline is None
+                or key not in baseline
+                or row_state(baseline[key]) != row_state(state[key])
+                or (seed and cookie_slot(cookie) not in held)
+            ):
                 cookie_jar.set_cookie(cookie)
                 changed = True
         if changed:

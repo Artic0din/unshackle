@@ -11,6 +11,7 @@ import pytest
 import requests
 
 from tests.core.test_export import crit_export, import_ctx
+from tests.core.test_login import FIREFOX_SAVES, _jar, _names, _write_rows
 from tests.lang_selection import test_kind_only_selection as harness
 from tests.lang_selection.test_kind_only_selection import FakeService
 from tests.remote.key_source import MemoryKeySource, remote_keys
@@ -24,6 +25,7 @@ from unshackle.core.import_service import ImportService
 from unshackle.core.service import Service
 from unshackle.core.title_cacher import get_account_hash
 from unshackle.core.title_source import CacheIdentity, KeyArrival
+from unshackle.core.utils import firefox_cookie_extractor
 
 KIDS = [UUID(int=1).hex, UUID(int=2).hex]
 
@@ -303,7 +305,7 @@ def test_dl_saves_the_login_cookies_of_a_service(
     saved: list[Any] = []
     monkeypatch.setattr(dl_module.login, "get_cookie_path", lambda *a: tmp_path / "cookies.txt")
     monkeypatch.setattr(dl_module.login, "get_cookie_jar", lambda *a: None)
-    monkeypatch.setattr(dl_module.login, "save_cookies", lambda path, cookies, baseline: saved.append(cookies))
+    monkeypatch.setattr(dl_module.login, "save_cookies", lambda path, cookies, *_: saved.append(cookies))
     source = KeyedSource(KeyArrival.CALLBACK, cookies=jar)
     assert harness.run(monkeypatch, caplog, {1: {}}, service=source, to_end=True, skip_dl=True) is None
     assert saved == [jar]
@@ -349,3 +351,46 @@ def test_dl_saves_its_own_cookie_changes_and_keeps_a_sign_in_refresh(
     source.episodes = {1: {}, 2: {}}
     assert harness.run(monkeypatch, caplog, source.episodes, service=source, to_end=True, skip_dl=True) is None
     assert saved == [{"a": "2", "sid": "NEW"}, {"a": "3", "sid": "NEW"}]
+
+
+class FirefoxDuringDl(KeyedSource):
+    """A service whose session takes Firefox cookies and makes ``change`` to them in title 1, while a sign-in in
+    another process saves ``refresh`` to the cookie file before dl's first save."""
+
+    def __init__(self, change: dict[str, str], refresh: dict[str, str]) -> None:
+        super().__init__(KeyArrival.CALLBACK, cookies=requests.cookies.RequestsCookieJar())
+        self.change, self.refresh = change, refresh
+
+    def authenticate(self, cookies: Any = None, credential: Any = None) -> None:
+        self.cookies.update(cookies)
+
+    def get_tracks(self, title: Any) -> Any:
+        if title.number == 1:
+            self.cookies.update(_jar(**self.change))
+            login.save_login_cookies("FAKE", None, _jar(**self.refresh))
+        return super().get_tracks(title)
+
+
+@FIREFOX_SAVES
+def test_dl_with_firefox_cookies_seeds_the_cookie_file_and_keeps_a_sign_in_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    start: dict[str, str] | None,
+    firefox: dict[str, str],
+    change: dict[str, str],
+    refresh: dict[str, str],
+    saved: dict[str, str],
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    monkeypatch.setattr(config, "firefox_cookies", {"FAKE": {"hosts": ["example.com"]}})
+    monkeypatch.setattr(firefox_cookie_extractor, "get_firefox_cookies", lambda settings: _jar(**firefox))
+    _write_rows(tmp_path / "FAKE.txt", start)
+    source = FirefoxDuringDl(change, refresh)
+    source.episodes = {1: {}, 2: {}}
+
+    assert harness.run(monkeypatch, caplog, source.episodes, service=source, to_end=True, skip_dl=True) is None
+
+    file = login.get_cookie_path("FAKE", None)
+    assert file is not None
+    assert _names(login.load_cookie_file(file)) == saved

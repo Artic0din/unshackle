@@ -136,11 +136,13 @@ def result(service: Service, profile: str | None = None, remote: bool = False, *
     service_tag = service.__class__.__name__
 
     cookie_baseline = None
+    cookie_seed = False
     if not remote and not service.ANONYMOUS_SEARCH:
         with console.status("Authenticating with Service...", spinner="dots"):
             cookies = login.get_cookie_jar(service_tag, profile)
-            # the save writes only the cookies this search changed; none for Firefox cookies, which the file never held
-            cookie_baseline = login.snapshot_login_cookies(cookies) if getattr(cookies, "filename", None) else None
+            # the save writes only the cookies this search changed; Firefox cookies also seed the rows the file lacks
+            cookie_baseline = login.snapshot_login_cookies(cookies)
+            cookie_seed = not getattr(cookies, "filename", None)
             credential = login.get_credentials(service_tag, profile)
             service.authenticate(cookies, credential)
             if cookies or credential:
@@ -161,7 +163,7 @@ def result(service: Service, profile: str | None = None, remote: bool = False, *
 
     cookie_file = None if remote or service.ANONYMOUS_SEARCH else login.get_cookie_path(service_tag, profile)
     if cookie_file:
-        login.save_cookies(cookie_file, service.session.cookies, cookie_baseline)
+        login.save_cookies(cookie_file, service.session.cookies, cookie_baseline, cookie_seed)
 
     console.print(Padding(Rule(f"[rule.text]{len(search_results.children)} Search Results"), (1, 2)))
 

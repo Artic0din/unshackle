@@ -420,3 +420,76 @@ def test_an_unchanged_dl_save_does_not_recreate_a_file_a_sign_in_removed(
     login.save_cookies(file, session.cookies, baseline)
 
     assert not file.exists()
+
+
+# A session whose cookies came from Firefox: (cookie file at the start, the Firefox jar, the session's own change, a
+# sign-in's refresh of the cookie file while the session runs, the cookie file after the session's save)
+FIREFOX_SAVES = pytest.mark.parametrize(
+    ("start", "firefox", "change", "refresh", "saved"),
+    [
+        pytest.param(
+            None,
+            {"a": "1", "sid": "ff"},
+            {},
+            {"other": "x"},
+            {"a": "1", "sid": "ff", "other": "x"},
+            id="seeds-a-file-made-during-the-run",
+        ),
+        pytest.param({"sid": "old"}, {"sid": "ff"}, {}, {"sid": "NEW"}, {"sid": "NEW"}, id="keeps-a-refresh"),
+        pytest.param(
+            {"sid": "old"}, {"sid": "ff"}, {"sid": "SESSION"}, {}, {"sid": "SESSION"}, id="saves-the-session-change"
+        ),
+        pytest.param(
+            {"sid": "old"},
+            {"a": "1", "sid": "ff"},
+            {},
+            {"sid": "NEW"},
+            {"a": "1", "sid": "NEW"},
+            id="seeds-a-missing-cookie-and-keeps-a-refresh",
+        ),
+    ],
+)
+
+
+def _write_rows(file: Path, rows: dict[str, str] | None) -> None:
+    if rows is not None:
+        file.write_text(HEADER + "".join(_row(n, v) for n, v in rows.items()), "utf8")
+
+
+@FIREFOX_SAVES
+@SESSIONS
+def test_a_firefox_session_seeds_the_cookie_file_and_keeps_a_sign_in_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    make_session: Callable[[], Any],
+    start: dict[str, str] | None,
+    firefox: dict[str, str],
+    change: dict[str, str],
+    refresh: dict[str, str],
+    saved: dict[str, str],
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    _write_rows(tmp_path / "EXAMPLE.txt", start)
+    session = make_session()
+    session.cookies.update(_jar(**firefox))
+    baseline = login.snapshot_login_cookies(_jar(**firefox))
+
+    session.cookies.update(_jar(**change))
+    login.save_login_cookies("EXAMPLE", None, _jar(**refresh))
+    file = login.get_cookie_path("EXAMPLE", None)
+    assert file is not None
+    login.save_cookies(file, session.cookies, baseline, True)
+
+    assert _names(login.load_cookie_file(file)) == saved
+
+
+def test_a_firefox_session_seeds_no_cookie_the_file_holds_under_another_domain_spelling(tmp_path: Path) -> None:
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + "example.com\tFALSE\t/\tFALSE\t0\tsid\tNEW\n", "utf8")
+    firefox = _jar(sid="ff")
+    session = requests.Session()
+    session.cookies.update(firefox)
+
+    login.save_cookies(file, session.cookies, login.snapshot_login_cookies(firefox), True)
+
+    assert [(c.domain, c.value) for c in login.load_cookie_file(file)] == [("example.com", "NEW")]
