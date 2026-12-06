@@ -30,6 +30,8 @@ class Receiver:
         self.requests: list[dict[str, Any]] = []
         self.status = 200
         self.delay = 0.0
+        self.location = ""
+        self.body_length = 0
         receiver = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -41,10 +43,16 @@ class Receiver:
                 time.sleep(receiver.delay)
                 try:
                     self.send_response(receiver.status)
-                    self.send_header("Content-Length", "0")
+                    if receiver.location:
+                        self.send_header("Location", receiver.location)
+                    self.send_header("Content-Length", str(receiver.body_length))
                     self.end_headers()
+                    if receiver.body_length:
+                        time.sleep(2)  # promise a body that never comes
                 except OSError:
                     pass  # the client timed out and left
+
+            do_GET = do_POST  # noqa: N815 - a followed 302 arrives as a GET
 
             def log_message(self, *args: Any) -> None:
                 pass
@@ -117,7 +125,7 @@ def test_discord_posts_content(receiver: Receiver) -> None:
     send("failed", "EX: boom", {"discord": channel_settings(receiver.url)["discord"]})
     [request] = receiver.requests
     assert request["path"] == "/api/webhooks/1/discord-secret"
-    assert request["json"] == {"content": "**Download failed**\nEX: boom"}
+    assert request["json"] == {"content": "**Download failed**\nEX: boom", "allowed_mentions": {"parse": []}}
 
 
 def test_bark_posts_push(receiver: Receiver) -> None:
@@ -202,7 +210,16 @@ def test_all_events_are_sent_when_events_is_unset(receiver: Receiver) -> None:
     ["https://example.com/hook", "http://127.0.0.1:8080/x", "http://localhost/x", "http://[::1]:9000/x"],
 )
 def test_https_or_loopback_http_is_accepted(url: str) -> None:
-    assert notifications.check_url(url, "u") == url.rstrip("/")
+    assert notifications.check_url(url, "u") == url
+
+
+def test_a_webhook_keeps_its_trailing_slash_and_a_base_url_loses_it(receiver: Receiver) -> None:
+    send(
+        "done",
+        "x",
+        {"webhook": {"url": f"{receiver.url}/hook/"}, "bark": {"server": f"{receiver.url}/", "device_key": "k"}},
+    )
+    assert sorted(request["path"] for request in receiver.requests) == ["/hook/", "/push"]
 
 
 @pytest.mark.parametrize(
@@ -239,8 +256,29 @@ def test_a_remote_http_channel_is_skipped_without_a_request(
 
 def test_redirects_are_not_followed(receiver: Receiver) -> None:
     receiver.status = 302
+    receiver.location = f"{receiver.url}/followed"
     assert notifications.deliver("webhook", {"url": receiver.url}, "done", "x") is False
+    assert [request["path"] for request in receiver.requests] == ["/"]
+
+
+def test_a_loopback_channel_never_goes_through_a_proxy(receiver: Receiver, monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, closed)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    assert notifications.deliver("webhook", {"url": receiver.url}, "done", "x") is True
     assert len(receiver.requests) == 1
+
+
+def test_a_2xx_answer_counts_without_reading_its_body(receiver: Receiver, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(notifications, "TIMEOUT", 0.5)
+    receiver.body_length = 10_000_000
+    assert notifications.deliver("webhook", {"url": receiver.url}, "done", "x") is True
 
 
 # --- redaction --------------------------------------------------------------------------------
@@ -268,6 +306,25 @@ def test_notify_outcome_redacts_the_error(receiver: Receiver, monkeypatch: pytes
     message = receiver.requests[0]["json"]["message"]
     assert message.startswith("EX title-1: RuntimeError: 403 for redacted.mpd")
     assert "sig123" not in message and "leaked-bearer-token" not in message
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Permission denied: '/mnt/media/Show/Show.S01E01.mkv'",
+        "Permission denied: 'D:\\Media\\Show\\Show.S01E01.mkv'",
+    ],
+)
+def test_absolute_folders_never_reach_a_channel(error: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unshackle.core.config import config
+
+    monkeypatch.setattr(config, "redact_paths", False)
+    assert notifications.scrub(error) == "Permission denied: 'Show.S01E01.mkv'"
+
+
+@pytest.mark.parametrize("text", ["1/2 done", "a/b/c.mkv", "<unshackle>/temp/x.mkv", "~/Downloads/x.mkv"])
+def test_relative_and_redacted_paths_pass_through(text: str) -> None:
+    assert notifications.scrub(text) == text
 
 
 def test_long_text_is_cut(receiver: Receiver) -> None:
@@ -343,6 +400,27 @@ def test_malformed_config_never_raises(caplog: pytest.LogCaptureFixture) -> None
         assert notifications.deliver("telegram", {"chat_id": "1"}, "done", "x") is False
         assert notifications.deliver("webhook", {"url": "https://x.example", "headers": ["x"]}, "done", "x") is False
     assert "bot_token is missing" in caplog.text
+
+
+def test_unknown_event_names_are_warned_about(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="notifications"):
+        assert notifications.wanted("done", {"events": ["don", "failed"]}) is False
+    assert "notifications.events has unknown don" in caplog.text
+
+
+def test_exit_waits_for_alerts_up_to_one_shared_deadline(receiver: Receiver) -> None:
+    receiver.delay = 0.3
+    [fast] = notifications.notify("done", "x", {"webhook": {"url": receiver.url}})
+    assert fast.daemon  # a stuck alert cannot hold a CLI run or a serve worker open
+    notifications.wait_for_alerts(5)
+    assert not fast.is_alive() and len(receiver.requests) == 1
+
+    receiver.delay = 3
+    [slow] = notifications.notify("done", "x", {"webhook": {"url": receiver.url}})
+    started = time.monotonic()
+    notifications.wait_for_alerts(0.2)
+    assert time.monotonic() - started < 1
+    slow.join(15)
 
 
 def test_notify_does_not_block_on_a_slow_channel(receiver: Receiver) -> None:
@@ -461,6 +539,24 @@ def test_login_prompts_notify_needs_auth(monkeypatch: pytest.MonkeyPatch) -> Non
     ex = EX()
     assert ex.request_input("Code?") == "123456"
     assert ex.wait_for_approval("Approve on your TV", lambda: "ok", timeout=5) == "ok"
+    assert calls == [("EX", "login input"), ("EX", "a login approval")]
+
+
+def test_relayed_remote_logins_notify_needs_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unshackle.core import remote_channel
+    from unshackle.core.remote_service import RemoteService
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(remote_channel, "notify_needs_auth", lambda svc, what: calls.append((svc, what)) or [])
+    remote = RemoteService.__new__(RemoteService)
+    remote.service_tag, remote.auth_qr = "EX", None
+    remote._input_bridge = SimpleNamespace(request_input=lambda prompt, qr=None: "1234", set_approval=lambda a: None)
+    messages = remote_channel.ServerMessages(remote)
+
+    assert messages.ask_user("Code:") == "1234"
+    messages.relay_approval({"message": "Approve on your TV", "code": "AB12"})
+    messages.relay_approval({"message": "Approve on your TV", "code": "CD34"})  # a refreshed code is the same wait
+    messages.relay_approval(None)
     assert calls == [("EX", "login input"), ("EX", "a login approval")]
 
 

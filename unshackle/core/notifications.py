@@ -10,16 +10,20 @@ The ``notifications`` block of ``unshackle.yaml`` names the channels; with no bl
       ntfy: {server: "https://ntfy.sh", topic: "abc", token: "tk_abc"}
       webhook: {url: "https://example.com/hook", headers: {X-Key: "abc"}}
 
-Each channel posts JSON over HTTPS, or plain HTTP to a loopback host, with a bounded timeout and no
-redirects. Delivery runs on its own thread and never raises: a failed alert logs a redacted warning
-and never fails the download. Message text and error lines pass through unshackle's redaction, so a
-signed URL, an Authorization header or a channel's own token never reaches a channel or a log.
+Each channel posts JSON over HTTPS, or plain HTTP straight to a loopback host, with a bounded timeout
+and no redirects. Delivery runs on a daemon thread and never raises: a failed alert logs a redacted
+warning and never fails the download, and process exit waits for alerts at most ``TIMEOUT`` in all.
+Message text and error lines pass through unshackle's redaction, so a signed URL, an Authorization
+header or a channel's own token never reaches a channel or a log.
 """
 
 from __future__ import annotations
 
+import atexit
 import logging
+import re
 import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -44,6 +48,9 @@ TITLES = {
     "test": "Test notification",
 }
 
+# the folders of an absolute POSIX or Windows path; a path after "~" or a "<token>" is already redacted
+ABSOLUTE_FOLDERS_RE = re.compile(r"(?<![\w.~<>/\\])(?:[A-Za-z]:)?[\\/](?:[^\s\\/\"']+[\\/])+")
+
 _warned: set[str] = set()
 
 
@@ -67,7 +74,7 @@ def check_url(url: Any, name: str) -> str:
     except ValueError:
         raise ValueError(f"{name} is not a URL") from None
     if host and (parts.scheme == "https" or (parts.scheme == "http" and host in LOOPBACK_HOSTS)):
-        return url.rstrip("/")
+        return url
     raise ValueError(f"{name} must use HTTPS; plain HTTP is allowed only on localhost, 127.0.0.1 or ::1")
 
 
@@ -82,19 +89,20 @@ def build(channel: str, settings: Mapping[str, Any], event: str, title: str, tex
     """The POST that sends ``title`` and ``text`` to ``channel``; raises ValueError on a bad channel config."""
     where = f"notifications.{channel}"
     if channel == "telegram":
-        api = check_url(settings.get("api_url") or "https://api.telegram.org", f"{where}.api_url")
+        api = check_url(settings.get("api_url") or "https://api.telegram.org", f"{where}.api_url").rstrip("/")
         token = required(settings, "bot_token", channel)
         body = {"chat_id": required(settings, "chat_id", channel), "text": f"{title}\n{text}"}
         return Delivery(f"{api}/bot{token}/sendMessage", body | {"disable_web_page_preview": True})
     if channel == "discord":
         url = check_url(settings.get("webhook_url"), f"{where}.webhook_url")
-        return Delivery(url, {"content": f"**{title}**\n{text}"[:2000]})
+        # no @everyone or role pings from a title id or an error line
+        return Delivery(url, {"content": f"**{title}**\n{text}"[:2000], "allowed_mentions": {"parse": []}})
     if channel == "bark":
-        server = check_url(settings.get("server") or "https://api.day.app", f"{where}.server")
+        server = check_url(settings.get("server") or "https://api.day.app", f"{where}.server").rstrip("/")
         body = {"device_key": required(settings, "device_key", channel), "title": title, "body": text}
         return Delivery(f"{server}/push", body | {"group": "unshackle"})
     if channel == "ntfy":
-        server = check_url(settings.get("server") or "https://ntfy.sh", f"{where}.server")
+        server = check_url(settings.get("server") or "https://ntfy.sh", f"{where}.server").rstrip("/")
         topic = required(settings, "topic", channel)
         headers, auth = {}, None
         if settings.get("token"):
@@ -130,8 +138,8 @@ def channel_secrets(settings: Any) -> list[str]:
 
 
 def scrub(text: Any, secrets: Iterable[str] = ()) -> str:
-    """``text`` without known secrets, credentials, URLs or local paths, cut to a length a channel accepts."""
-    cleaned = redact_all(redact_text(str(text), secrets)) or ""
+    """``text`` without known secrets, credentials, URLs or local folders, cut to a length a channel accepts."""
+    cleaned = ABSOLUTE_FOLDERS_RE.sub("", redact_all(redact_text(str(text), secrets)) or "")
     return cleaned if len(cleaned) <= MAX_TEXT else f"{cleaned[: MAX_TEXT - 3]}..."
 
 
@@ -146,17 +154,21 @@ def deliver(channel: str, settings: Mapping[str, Any], event: str, text: str) ->
     secrets = channel_secrets(settings)
     try:
         delivery = build(channel, settings, event, TITLES.get(event, event), scrub(text, secrets))
-        response = requests.post(
-            delivery.url,
-            json=delivery.json,
-            headers=delivery.headers,
-            auth=delivery.auth,
-            timeout=TIMEOUT,
-            allow_redirects=False,  # a redirect could carry the token to plain HTTP or another host
-        )
-        if 200 <= response.status_code < 300:
-            return True
-        log.warning("Notification to %s failed: HTTP %s", channel, response.status_code)
+        with requests.Session() as session:
+            # plain HTTP is allowed only because it stays on this machine, so a loopback POST skips any proxy
+            session.trust_env = urlsplit(delivery.url).hostname not in LOOPBACK_HOSTS
+            with session.post(
+                delivery.url,
+                json=delivery.json,
+                headers=delivery.headers,
+                auth=delivery.auth,
+                timeout=TIMEOUT,
+                allow_redirects=False,  # a redirect could carry the token to plain HTTP or another host
+                stream=True,  # the status is the answer; the body is never read
+            ) as response:
+                if 200 <= response.status_code < 300:
+                    return True
+                log.warning("Notification to %s failed: HTTP %s", channel, response.status_code)
     except ValueError as e:
         warn_once(f"Skipping notification channel {channel}: {scrub(e, secrets)}")
     except Exception as e:  # noqa: BLE001 - an alert must never fail the download
@@ -194,14 +206,18 @@ def wanted(event: str, settings: Any = None) -> bool:
     if not isinstance(events, list):
         warn_once(f"Ignoring notifications.events: it must be a list of {', '.join(EVENTS)}")
         return True
+    unknown = [str(name) for name in events if name not in EVENTS]
+    if unknown:
+        warn_once(f"notifications.events has unknown {', '.join(unknown)}; valid: {', '.join(EVENTS)}")
     return event in events
 
 
 def notify(event: str, text: str, settings: Any = None) -> list[threading.Thread]:
     """Send ``text`` for ``event`` to every configured channel on threads of their own, and return the threads.
 
-    The threads are not daemons, so a CLI run that ends right after a download still delivers its alert,
-    waiting at most the request timeout. Never raises.
+    The threads are daemons; :func:`wait_for_alerts` gives them one shared deadline at exit, so a CLI run that
+    ends right after a download still delivers its alert and a stuck channel never holds the process open.
+    Never raises.
     """
     try:
         found = channels(settings)
@@ -210,7 +226,7 @@ def notify(event: str, text: str, settings: Any = None) -> list[threading.Thread
         threads = []
         for name, channel_settings in found.items():
             thread = threading.Thread(
-                target=deliver, args=(name, channel_settings, event, text), name=f"notify-{name}", daemon=False
+                target=deliver, args=(name, channel_settings, event, text), name=f"notify-{name}", daemon=True
             )
             thread.start()
             threads.append(thread)
@@ -218,6 +234,15 @@ def notify(event: str, text: str, settings: Any = None) -> list[threading.Thread
     except Exception as e:  # noqa: BLE001 - an alert must never fail the download
         log.warning("Could not send %s notifications: %s", event, scrub(e))
         return []
+
+
+@atexit.register
+def wait_for_alerts(deadline: float = TIMEOUT) -> None:
+    """Wait for alerts still being sent, ``deadline`` seconds in all."""
+    end = time.monotonic() + deadline
+    for thread in threading.enumerate():
+        if thread.name.startswith("notify-"):
+            thread.join(max(0.0, end - time.monotonic()))
 
 
 def file_list(files: Sequence[Any]) -> str:

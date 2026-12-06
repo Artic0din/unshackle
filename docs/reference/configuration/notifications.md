@@ -47,10 +47,12 @@ Add only the channels you use. Every configured channel gets every wanted event.
 ## Safety
 
 - Every URL must use `https://`. Plain `http://` works only for `localhost`, `127.0.0.1` and `::1`, for a
-  bridge on the same machine. unshackle skips a channel with any other URL and logs a warning.
+  bridge on the same machine, and goes straight there, never through a proxy. unshackle skips a channel with
+  any other URL and logs a warning.
 - Each request times out after 10 seconds and does not follow redirects.
 - An alert runs on its own thread. A failed alert logs a warning and never fails or slows the download.
-- unshackle removes tokens, `Authorization` values, URL credentials, URLs and local paths from the alert
+  When unshackle exits, it waits at most 10 seconds in all for alerts still being sent.
+- unshackle removes tokens, `Authorization` values, URL credentials, URLs and local folders from the alert
   text, and removes the channel's own tokens and URLs from the warning it logs.
 - The server config API does not return this block.
 
