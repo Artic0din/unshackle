@@ -51,7 +51,9 @@ def _child_environ(monkeypatch, tmp_path: Path, entry: dict, overrides: tuple[st
     for name, value in SECRETS.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("MY_VAR", "forwarded")
-    monkeypatch.setattr(config, "post_scripts", [{"command": command, "wait": True, **entry}])
+    # With overrides the configured entry must not run: it cannot start, so only the override writes `out`.
+    configured = "unshackle-configured-entry-must-not-run" if overrides else command
+    monkeypatch.setattr(config, "post_scripts", [{"command": configured, "wait": True, **entry}])
     context = {"title": "Show", "season": "1", "filepath": "/out/Show.mkv"}
     dispatch("success", "file", context, (command,) if overrides else ())
     for _ in range(100):  # --postscript entries never wait, so give the child a moment to write
@@ -121,7 +123,9 @@ def test_timeout_config(monkeypatch, entry, timeout):
     assert [e.timeout for e in _entries("success", "file")] == [timeout]
 
 
-@pytest.mark.parametrize("bad", ["soon", True, -5, [1]])
+@pytest.mark.parametrize(
+    "bad", ["soon", True, -5, [1], float("inf"), float("nan"), 10**400], ids=lambda value: repr(value)[:12]
+)
 def test_invalid_timeout_falls_back_to_the_default_and_warns_once(monkeypatch, caplog, bad):
     monkeypatch.setattr(config, "post_scripts", [{"command": "x.py", "timeout": bad}])
     for _ in range(3):
@@ -136,6 +140,9 @@ def test_invalid_timeout_falls_back_to_the_default_and_warns_once(monkeypatch, c
         (["A", "B"], ("A", "B"), False),
         ("A", ("A",), False),
         (42, (), True),
+        (False, (), True),
+        (0, (), True),
+        ("", (), True),
         (["A", 3], (), True),
     ],
 )
@@ -160,16 +167,23 @@ def test_hanging_waited_script_is_stopped_and_the_run_continues(monkeypatch, tmp
 
 
 @posix_only
-def test_timeout_kills_the_whole_process_group(monkeypatch, tmp_path):
+@pytest.mark.parametrize("ignores_sigterm", [False, True])
+def test_timeout_kills_the_whole_process_group(monkeypatch, tmp_path, ignores_sigterm):
+    monkeypatch.setattr(ps, "KILL_GRACE", 0.3)
     ready, survived = tmp_path / "ready", tmp_path / "survived"
-    grandchild = f"import time; open({str(ready)!r}, 'w').close(); time.sleep(2); open({str(survived)!r}, 'w').close()"
+    lifetime = 4  # seconds the grandchild lives past `ready`: longer than the timeout, so only a kill stops it
+    ignore = "signal.signal(signal.SIGTERM, signal.SIG_IGN); " if ignores_sigterm else ""
+    grandchild = (
+        f"import signal, time; {ignore}open({str(ready)!r}, 'w').close(); "
+        f"time.sleep({lifetime}); open({str(survived)!r}, 'w').close()"
+    )
     parent = f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {grandchild!r}])\ntime.sleep(60)\n"
     monkeypatch.setattr(
-        config, "post_scripts", [{"command": _py(tmp_path, "parent", parent), "wait": True, "timeout": 1}]
+        config, "post_scripts", [{"command": _py(tmp_path, "parent", parent), "wait": True, "timeout": 3}]
     )
     dispatch("success", "file", {})
-    time.sleep(2.5)
     assert ready.exists(), "the grandchild never started, so the test proves nothing"
+    time.sleep(max(0.0, ready.stat().st_mtime + lifetime + 0.5 - time.time()))
     assert not survived.exists(), "a process the script started outlived the timeout"
 
 

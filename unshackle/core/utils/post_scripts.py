@@ -20,11 +20,13 @@ for each post-script variable. Proxy credentials, API keys and tokens stay with 
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shlex
 import signal
 import subprocess
+import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -237,7 +239,12 @@ def _timeout(entry: dict[str, Any], command: str) -> float | None:
     if value is None or (not isinstance(value, bool) and value == 0):
         return None
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-        return float(value)
+        try:
+            seconds = float(value)
+        except OverflowError:  # an int too large for a float
+            seconds = math.inf
+        if math.isfinite(seconds):
+            return seconds
     _warn_once(
         f"{command}\0timeout",
         "Ignoring invalid post_scripts timeout %r, using %ss (use 0 or null to disable)",
@@ -248,7 +255,9 @@ def _timeout(entry: dict[str, Any], command: str) -> float | None:
 
 
 def _pass_env(entry: dict[str, Any], command: str) -> tuple[str, ...]:
-    raw = entry.get("pass_env") or ()
+    raw = entry.get("pass_env")
+    if raw is None:
+        return ()
     if isinstance(raw, str):
         raw = [raw]
     if not isinstance(raw, (list, tuple)) or not all(isinstance(name, str) and name for name in raw):
@@ -303,16 +312,23 @@ def _stop(proc: subprocess.Popen[bytes]) -> None:
         proc.kill()
         proc.wait()
         return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    # start_new_session made the script its own group leader, so its pid is the group id.
+    deadline = time.monotonic() + KILL_GRACE
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:  # the group is already gone
+        pass
+    while time.monotonic() < deadline:
+        proc.poll()  # reap the script: a zombie leader still counts as a group member
         try:
-            os.killpg(proc.pid, sig)  # start_new_session made the script its own group leader
-        except OSError:  # the group is already gone
-            pass
-        try:
-            proc.wait(timeout=KILL_GRACE)
+            os.killpg(proc.pid, 0)
+        except OSError:  # every process in the group has exited
             return
-        except subprocess.TimeoutExpired:
-            continue
+        time.sleep(0.05)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)  # also reaches children that outlived the script
+    except OSError:
+        pass
     proc.wait()
 
 

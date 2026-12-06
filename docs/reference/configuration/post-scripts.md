@@ -87,9 +87,10 @@ exit code. `--postscript` entries never wait.
 
 A waited script gets `timeout` seconds, 120 by default. When it runs longer, unshackle stops
 it and every process it started: on Linux and macOS it sends `SIGTERM` to the script's
-process group and, if the script is still running five seconds later, `SIGKILL`. On Windows
-it terminates the script. unshackle then logs a warning, writes a `post_script_timeout`
-entry to the structured debug log, and carries on. The download still counts as a success.
+process group and, if any of those processes is still running five seconds later,
+`SIGKILL`. On Windows it terminates the script. unshackle then logs a warning, writes a
+`post_script_timeout` entry to the structured debug log, and carries on. The download still
+counts as a success.
 
 ```yaml title="unshackle.yaml"
 post_scripts:
