@@ -7,10 +7,12 @@ import multiprocessing
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from http.cookiejar import Cookie, CookieJar, MozillaCookieJar
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
+from typing import Any
 
 import pytest
 import requests
@@ -18,6 +20,7 @@ from requests.cookies import create_cookie
 
 from unshackle.core import login
 from unshackle.core.config import config
+from unshackle.core.session import RnetSession
 
 HEADER = "# Netscape HTTP Cookie File\n"
 SAVES_PER_PROCESS = 100
@@ -302,3 +305,80 @@ def test_an_html_entity_in_a_value_survives_save_and_reload(tmp_path: Path) -> N
     login.save_cookies(file, saved)
 
     assert _names(login.load_cookie_file(file)) == {"sid": "a&amp;b&#39;c"}
+
+
+SESSIONS = pytest.mark.parametrize("make_session", [requests.Session, RnetSession], ids=["requests", "rnet"])
+
+
+def _dl_session(make_session: Callable[[], Any], file: Path) -> tuple[Any, dict[login.CookieKey, tuple]]:
+    """A dl session that loaded ``file``, and the baseline dl takes of the jar it loaded."""
+    loaded = login.load_cookie_file(file)
+    session = make_session()
+    session.cookies.update(loaded)
+    return session, login.snapshot_login_cookies(loaded)
+
+
+@SESSIONS
+def test_a_cookie_a_sign_in_refreshed_during_dl_survives_its_save(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_session: Callable[[], Any]
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("a", "1") + _row("sid", "old"), "utf8")
+    session, baseline = _dl_session(make_session, file)
+
+    login.save_login_cookies("EXAMPLE", None, _jar(sid="NEW"))
+    login.save_cookies(file, session.cookies, baseline)
+
+    assert _names(login.load_cookie_file(file)) == {"a": "1", "sid": "NEW"}
+
+
+@SESSIONS
+def test_dl_saves_a_cookie_its_session_rotated_or_added(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_session: Callable[[], Any]
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("a", "1") + _row("sid", "old"), "utf8")
+    session, baseline = _dl_session(make_session, file)
+
+    session.cookies.update(_jar(a="2", b="1"))
+    login.save_login_cookies("EXAMPLE", None, _jar(sid="NEW"))
+    login.save_cookies(file, session.cookies, baseline)
+
+    assert _names(login.load_cookie_file(file)) == {"a": "2", "b": "1", "sid": "NEW"}
+
+
+@SESSIONS
+def test_each_dl_save_compares_with_what_the_last_one_wrote(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_session: Callable[[], Any]
+) -> None:
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("a", "1"), "utf8")
+    session, baseline = _dl_session(make_session, file)
+    session.cookies.update(_jar(a="2"))
+    baseline = login.save_cookies(file, session.cookies, baseline)
+
+    login.save_login_cookies("EXAMPLE", None, _jar(a="3"))
+    baseline = login.save_cookies(file, session.cookies, baseline)
+    assert _names(login.load_cookie_file(file)) == {"a": "3"}
+
+    session.cookies.update(_jar(a="4"))
+    login.save_cookies(file, session.cookies, baseline)
+    assert _names(login.load_cookie_file(file)) == {"a": "4"}
+
+
+@SESSIONS
+def test_save_cookies_with_no_baseline_writes_every_cookie_of_the_jar(
+    tmp_path: Path, make_session: Callable[[], Any]
+) -> None:
+    file = tmp_path / "EXAMPLE.txt"
+    file.write_text(HEADER + _row("a", "1") + _row("sid", "old"), "utf8")
+    session, _ = _dl_session(make_session, file)
+    file.write_text(HEADER + _row("sid", "NEW") + _row("other", "kept"), "utf8")
+
+    state = login.save_cookies(file, session.cookies)
+
+    assert _names(login.load_cookie_file(file)) == {"a": "1", "sid": "old", "other": "kept"}
+    assert set(state) == {(".example.com", "/", "a"), (".example.com", "/", "sid")}

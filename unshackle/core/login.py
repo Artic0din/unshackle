@@ -118,17 +118,30 @@ def write_cookie_file(cookie_jar: MozillaCookieJar, path: Path) -> None:
         raise
 
 
-def save_cookies(path: Path, cookies: CookieJar) -> None:
+def save_cookies(
+    path: Path, cookies: CookieJar, baseline: dict[CookieKey, tuple] | None = None
+) -> dict[CookieKey, tuple]:
+    """Merge a session's cookies into the cookie file at ``path``; return their state, the next save's ``baseline``.
+
+    With ``baseline`` (:func:`snapshot_login_cookies` of the jar the session loaded, or this function's last return), a
+    cookie is written only when the session added or changed it since, so a newer value a sign-in saved to the file
+    stays. With none, every cookie is written.
+    """
     if hasattr(cookies, "jar"):
         cookies = cookies.jar
 
+    state: dict[CookieKey, tuple] = {}
     with cookie_file_lock(path):
         cookie_jar = load_cookie_file(path) if path.exists() else MozillaCookieJar(path)
         for cookie in cookies:
             if not cookie.name or not cookie.domain:
                 continue
-            cookie_jar.set_cookie(cookie)
+            key = cookie_key(cookie)
+            state[key] = cookie_state(cookie)
+            if baseline is None or baseline.get(key) != state[key]:
+                cookie_jar.set_cookie(cookie)
         write_cookie_file(cookie_jar, path)
+    return state
 
 
 CookieKey = tuple[str, str, str]
