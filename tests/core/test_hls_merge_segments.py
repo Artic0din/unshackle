@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from unshackle.core import binaries
-from unshackle.core.drm.verify import children
+from unshackle.core.drm.verify import children, walk
 from unshackle.core.manifests.hls import HLS
 
 FFMPEG_ERROR = "[out#0/mp4 @ 0x0] Cannot map stream #0:0 - unsupported type."
@@ -907,3 +907,150 @@ def test_remux_shares_one_overall_deadline(tmp_path: Path, monkeypatch: pytest.M
 
     assert isinstance(error.value.__cause__, subprocess.TimeoutExpired)
     assert calls2 == 1
+
+
+@needs_ffmpeg
+def test_partial_remux_with_out_of_order_track_ids_validates_by_stream_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FFmpeg renumbers track IDs in stream order on remux; post-remux validation must compare moov trak order."""
+    store = tmp_path / "Video_segments"
+    store.mkdir()
+    spans: list[Path] = []
+    for i, ts in enumerate((90_000, 10_000)):
+        out = store / f"{i}.mp4"
+        subprocess.run(
+            [
+                str(binaries.FFMPEG),
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-x264-params",
+                "keyint=10:min-keyint=10:scenecut=0",
+                "-c:a",
+                "aac",
+                "-video_track_timescale",
+                str(ts),
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                str(out),
+            ],
+            check=True,
+        )
+        # Swap track IDs 1 <-> 2 so video (trak 0) has track_id=2 and audio (trak 1) has track_id=1.
+        data = bytearray(out.read_bytes())
+        for kind, body, _ in walk(bytes(data)):
+            if kind == b"tkhd":
+                at = body + (20 if data[body] == 1 else 12)
+                tid = struct.unpack_from(">I", data, at)[0]
+                if tid in (1, 2):
+                    struct.pack_into(">I", data, at, 3 - tid)
+            elif kind in (b"trex", b"tfhd"):
+                at = body + 4
+                tid = struct.unpack_from(">I", data, at)[0]
+                if tid in (1, 2):
+                    struct.pack_into(">I", data, at, 3 - tid)
+        out.write_bytes(bytes(data))
+        spans.append(out)
+
+    runs = counted_ffmpeg_runs(monkeypatch)
+    save_path = tmp_path / "Video.mp4"
+
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert len(runs) == 2 and "concat" in runs[-1]
+    assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
+    assert list(tmp_path.iterdir()) == [save_path]
+
+
+@needs_ffmpeg
+def test_partial_remux_falls_back_to_remux_skipped_spans_when_audio_clock_shifts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When FFmpeg rewrites a remuxed span's non-sample-rate audio clock, skipped spans are remuxed to match."""
+    store = tmp_path / "Video_segments"
+    store.mkdir()
+    spans: list[Path] = []
+    for i, ts in enumerate((90_000, 10_000)):
+        out = store / f"{i}.mp4"
+        subprocess.run(
+            [
+                str(binaries.FFMPEG),
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-x264-params",
+                "keyint=10:min-keyint=10:scenecut=0",
+                "-c:a",
+                "aac",
+                "-video_track_timescale",
+                str(ts),
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                str(out),
+            ],
+            check=True,
+        )
+        # Set both spans' AAC mdhd timescale to 96000 Hz while FFmpeg remux normalizes 48 kHz AAC to 48000 Hz.
+        data = bytearray(out.read_bytes())
+        raw = bytes(data)
+        for kind, body, end in walk(raw):
+            if kind != b"trak":
+                continue
+            is_audio = False
+            mdhd_at: int | None = None
+            for inner, start, _ in walk(raw, body, end):
+                if inner == b"hdlr" and raw[start + 8 : start + 12] == b"soun":
+                    is_audio = True
+                elif inner == b"mdhd":
+                    mdhd_at = start + (20 if raw[start] == 1 else 12)
+            if is_audio and mdhd_at is not None:
+                struct.pack_into(">I", data, mdhd_at, 96_000)
+        out.write_bytes(bytes(data))
+        spans.append(out)
+
+    runs = counted_ffmpeg_runs(monkeypatch)
+    save_path = tmp_path / "Video.mp4"
+
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert len(runs) == 3 and "concat" in runs[-1]
+    assert HLS._track_timescales(save_path) == (90_000, 48_000)
+    assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
+    assert list(tmp_path.iterdir()) == [save_path]

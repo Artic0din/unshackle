@@ -1298,6 +1298,23 @@ class HLS:
             entries.sort(key=lambda entry: entry[0] if entry[0] is not None else -1)
         return tuple(entries)
 
+    @staticmethod
+    def _track_timescales(path: Path) -> tuple[int | None, ...] | None:
+        """Per-track ``mdhd`` timescales in ``moov`` ``trak`` order, matching FFmpeg's concat stream positions."""
+        moov = read_top_level_box(path, b"moov")
+        if moov is None:
+            return None
+        timescales: list[int | None] = []
+        for kind, body, end in walk(moov):
+            if kind != b"trak":
+                continue
+            timescale: int | None = None
+            for inner, start, stop in walk(moov, body, end):
+                if inner == b"mdhd":
+                    timescale = HLS._header_field(moov, start, stop)
+            timescales.append(timescale)
+        return tuple(timescales)
+
     @classmethod
     def _video_codecs(cls, path: Path) -> tuple[bytes, ...]:
         """Visual sample-entry FourCCs in ``moov`` ``trak`` order, matching FFmpeg's ``v:N`` output stream indices."""
@@ -1450,12 +1467,14 @@ class HLS:
                     )
 
                 remux_runs: list[list[Any]] = []
+                skipped: list[int] = []
                 inputs: list[Path] = []
                 if remux := HLS.concat_remux(configs, [HLS._video_codecs(segment) for segment in segments]):
                     remux_dir = Path(tempfile.mkdtemp(prefix=f"{save_path.stem}_remux_", dir=save_path.parent))
                     for i, (segment, args) in enumerate(zip(segments, remux, strict=True)):
                         if args is None:
                             inputs.append(segment)
+                            skipped.append(i)
                         else:
                             remuxed = remux_dir / f"{i}.mp4"
                             inputs.append(remuxed)
@@ -1468,9 +1487,35 @@ class HLS:
                 for args in remux_runs:
                     run_ffmpeg(args)
                 if remux_runs:
-                    remuxed_timescales = {
-                        tuple(t for _, t, _, _ in config) for path in inputs if (config := HLS.codec_config(path))
-                    }
+                    remuxed_timescales = {ts for path in inputs if (ts := HLS._track_timescales(path))}
+                    if len(remuxed_timescales) > 1 and skipped and remux_dir is not None:
+                        video_ts = [
+                            t
+                            for span_config in configs
+                            if span_config
+                            for _, t, stsd, _ in span_config
+                            if t and stsd[12:16] in HLS._VISUAL_SAMPLE_ENTRIES
+                        ]
+                        fallback_args = ["-video_track_timescale", str(max(video_ts))] if video_ts else []
+                        for i in skipped:
+                            remuxed = remux_dir / f"{i}.mp4"
+                            run_ffmpeg(
+                                [
+                                    "-i",
+                                    segments[i],
+                                    "-map",
+                                    "0",
+                                    "-c",
+                                    "copy",
+                                    "-copyinkf",
+                                    *fallback_args,
+                                    "-f",
+                                    "mp4",
+                                    remuxed,
+                                ]
+                            )
+                            inputs[i] = remuxed
+                        remuxed_timescales = {ts for path in inputs if (ts := HLS._track_timescales(path))}
                     if len(remuxed_timescales) > 1:
                         with suppress(OSError):
                             save_path.unlink(missing_ok=True)
