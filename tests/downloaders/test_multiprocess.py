@@ -22,10 +22,10 @@ real spawns stay fast.
 import importlib
 import multiprocessing
 import os
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
 
 import pytest
 from requests import Session
@@ -346,20 +346,22 @@ def test_child_rate_share_splits_the_cap_between_running_children():
 
 
 def test_a_child_follows_each_share_its_parent_writes():
-    share = SimpleNamespace(value=0.0)
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    writer.send_bytes(struct.pack("!d", 0.0))
     stop = threading.Event()
-    dl.follow_rate_share(share, stop)
+    dl.follow_rate_share(reader, stop)
     try:
         limiter = dl.speed_limiter
         assert limiter is not None and limiter.rate is None  # live and uncapped: a later cap reaches it
         for wanted, rate in [(500_000.0, 500_000.0), (100_000.0, 100_000.0), (2_000_000.0, 2_000_000.0), (0.0, None)]:
-            share.value = wanted
+            writer.send_bytes(struct.pack("!d", wanted))
             deadline = time.monotonic() + 2
             while limiter.rate != rate and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert dl.speed_limiter is limiter and limiter.rate == rate
     finally:
         stop.set()
+        writer.close()
 
 
 @pytest.mark.parametrize("final", [None, 1_000_000_000.0], ids=["uncap", "raise"])
@@ -405,9 +407,149 @@ def test_a_live_cap_sent_mid_batch_throttles_the_spawned_children(server, tmp_pa
     # under the cap each child holds one second of tokens at most plus 1.5s of rate: about one segment each.
     # Uncapped, all 22 held segments land within a few milliseconds of the release.
     assert len(capped) <= 6, f"{len(capped)} segments of {seg_size} bytes finished in 1.5s under a {cap} B/s cap"
-    # the stale cap would need about (n - 2 - len(capped)) * 2s to finish the rest
+    # Uncapped/raised throughput must finish the remaining >=16 segments far faster than the capped window rate
+    after = [t for t in done_at if t >= marks["final"]]
+    assert len(after) >= 16
     assert done_at[-1] - marks["final"] < 5
+    uncapped_rate = len(after) / max(done_at[-1] - marks["final"], 0.001)
+    capped_rate = len(capped) / max(marks["final"] - marks["release"], 0.001)
+    assert uncapped_rate > capped_rate
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and len(multiprocessing.active_children()) > baseline:
         time.sleep(0.05)
     assert len(multiprocessing.active_children()) <= baseline
+
+
+def test_live_cap_rebalances_across_parallel_batches_and_parent_transfers():
+    """Concurrent MP batches and in-process parent transfers share one job-wide rate budget immediately."""
+    r1a, w1a = multiprocessing.Pipe(duplex=False)
+    r1b, w1b = multiprocessing.Pipe(duplex=False)
+    r2a, w2a = multiprocessing.Pipe(duplex=False)
+    r2b, w2b = multiprocessing.Pipe(duplex=False)
+
+    def drain(conn) -> float:
+        assert conn.poll(1.0)
+        val = struct.unpack("!d", conn.recv_bytes())[0]
+        while conn.poll(0):
+            val = struct.unpack("!d", conn.recv_bytes())[0]
+        return val
+
+    dl.set_speed_limit(None, live=True)
+    b1, b2 = next(dl._mp_batch_ids), next(dl._mp_batch_ids)
+    try:
+        with dl.SPEED_LIMIT_LOCK:
+            dl._mp_batches[b1] = [w1a, w1b]
+            dl._mp_batches[b2] = [w2a, w2b]
+            dl._rebalance_rate_shares()
+
+        # Setting a 1_200_000 B/s job cap pushes 300_000 B/s to each of the 4 children immediately.
+        dl.set_speed_limit(1_200_000.0, live=True)
+        for reader in (r1a, r1b, r2a, r2b):
+            assert drain(reader) == pytest.approx(300_000.0)
+        assert dl.speed_limiter is not None
+        assert dl.speed_limiter.rate == pytest.approx(300_000.0)
+
+        # An active in-process parent transfer adds 1 slot (5 total -> 240_000 B/s each).
+        dl._enter_parent_transfer()
+        try:
+            for reader in (r1a, r1b, r2a, r2b):
+                assert drain(reader) == pytest.approx(240_000.0)
+            assert dl.speed_limiter.rate == pytest.approx(240_000.0)
+        finally:
+            dl._leave_parent_transfer()
+
+        # Once the parent transfer finishes, all 4 children return to 300_000 B/s.
+        for reader in (r1a, r1b, r2a, r2b):
+            assert drain(reader) == pytest.approx(300_000.0)
+
+        # Removing batch 2 gives batch 1's 2 children 600_000 B/s each.
+        with dl.SPEED_LIMIT_LOCK:
+            dl._mp_batches.pop(b2, None)
+            dl._rebalance_rate_shares()
+        for reader in (r1a, r1b):
+            assert drain(reader) == pytest.approx(600_000.0)
+
+        # Removing batch 1 restores the parent limiter to the full 1_200_000 B/s job cap.
+        with dl.SPEED_LIMIT_LOCK:
+            dl._mp_batches.pop(b1, None)
+            dl._rebalance_rate_shares()
+        assert dl.speed_limiter.rate == pytest.approx(1_200_000.0)
+    finally:
+        with dl.SPEED_LIMIT_LOCK:
+            dl._mp_batches.pop(b1, None)
+            dl._mp_batches.pop(b2, None)
+        for conn in (r1a, w1a, r1b, w1b, r2a, w2a, r2b, w2b):
+            conn.close()
+
+
+def test_parallel_mp_batches_and_parent_transfer_respect_combined_live_cap(server, tmp_path):
+    """Two simultaneous MP batches plus an in-process transfer stay within one shared job cap."""
+    n = dl.MP_MIN_SEGMENTS
+    seg_size = len(seg_body(0, 16 * 1024))  # 128 KiB
+    cap = 256_000.0  # shared across 4 MP children + 1 parent transfer (~51 kB/s each)
+    server.repeat = 16 * 1024
+    server.gate = threading.Event()
+    server.ungated = frozenset({0, 1})
+    urls_a = [{"url": url(server, f"/seg/{i}.bin")} for i in range(n)]
+    urls_b = [{"url": url(server, f"/seg/{i}.bin")} for i in range(n)]
+    urls_parent = [{"url": url(server, f"/seg/{i}.bin")} for i in range(6)]
+    dl.set_speed_limit(None, live=True)
+
+    dir_a, dir_b, dir_p = tmp_path / "a", tmp_path / "b", tmp_path / "p"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    dir_p.mkdir()
+
+    lock = threading.Lock()
+    done_at: list[float] = []
+    started = threading.Event()
+    ready_count = 0
+    errors: list[BaseException] = []
+
+    def run_batch(urls, out_dir, processes):
+        nonlocal ready_count
+        try:
+            seen_first = False
+            for event in dl.requests(
+                urls, output_dir=out_dir, filename="seg_{i:04}.bin", max_workers=2, processes=processes
+            ):
+                if "file_downloaded" in event:
+                    now = time.monotonic()
+                    with lock:
+                        done_at.append(now)
+                        if not seen_first:
+                            seen_first = True
+                            ready_count += 1
+                            if ready_count == 3:
+                                started.set()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=run_batch, args=(urls_a, dir_a, 2), daemon=True),
+        threading.Thread(target=run_batch, args=(urls_b, dir_b, 2), daemon=True),
+        threading.Thread(target=run_batch, args=(urls_parent, dir_p, 1), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+
+    assert started.wait(timeout=30), "batches did not start in time"
+    dl.set_speed_limit(cap, live=True)
+    time.sleep(0.3)
+    t_release = time.monotonic()
+    server.gate.set()
+    time.sleep(1.5)
+    t_uncap = time.monotonic()
+    dl.set_speed_limit(None, live=True)
+
+    for t in threads:
+        t.join(timeout=30)
+        assert not t.is_alive(), "batch thread hung"
+    assert not errors
+
+    capped_count = sum(1 for t in done_at if t_release <= t < t_uncap)
+    # 256 kB/s over 1.5s + up to 1s initial burst across 5 slots (~640 kB total -> ~5 segments of 128 KiB).
+    # Without job-wide sharing, 3 independent 256 kB/s budgets would finish ~15+ segments (or all 50).
+    assert capped_count <= 10, (
+        f"{capped_count} segments of {seg_size} bytes finished across 2 MP batches + parent in 1.5s under {cap} B/s"
+    )

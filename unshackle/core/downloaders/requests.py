@@ -1,4 +1,5 @@
 import errno
+import itertools
 import math
 import multiprocessing
 import os
@@ -7,6 +8,7 @@ import random
 import re
 import socket
 import statistics
+import struct
 import sys
 import threading
 import time
@@ -124,6 +126,7 @@ class TokenBucket:
 
     def __init__(self, rate: float | None) -> None:
         self.rate = rate or None
+        self.job_rate = rate or None
         self.capacity = rate or 0.0
         self.tokens = 0.0
         self.ts = time.monotonic()
@@ -177,6 +180,9 @@ class TokenBucket:
 speed_limiter: TokenBucket | None = None
 live_speed_limit = False
 SPEED_LIMIT_LOCK = threading.Lock()
+_mp_batch_ids = itertools.count(1)
+_mp_batches: dict[int, list[Any]] = {}
+_parent_transfers = 0
 
 SPEED_UNITS = {
     "": 1,
@@ -222,6 +228,54 @@ def format_speed(bytes_per_sec: float) -> str:
     return f"{filesize.decimal(math.ceil(bytes_per_sec))}/s"
 
 
+def _job_speed_limit(limiter: TokenBucket | None) -> float | None:
+    if limiter is None:
+        return None
+    return getattr(limiter, "job_rate", limiter.rate)
+
+
+def _rebalance_rate_shares() -> None:
+    """Split the job speed limit across all active MP child processes and any in-process parent transfers.
+
+    Caller must hold ``SPEED_LIMIT_LOCK``. Writes each share as an atomic 8-byte message over each child's pipe
+    immediately when the cap or consumer count changes, independent of any generator yield cadence.
+    """
+    limiter = speed_limiter
+    rate = _job_speed_limit(limiter)
+    total_children = sum(len(writers) for writers in _mp_batches.values())
+    parent_slots = 1 if _parent_transfers > 0 else 0
+    total_slots = total_children + parent_slots
+    share = (rate / total_slots) if (rate and total_slots) else 0.0
+    if _mp_batches:
+        payload = struct.pack("!d", share)
+        for writers in _mp_batches.values():
+            for writer in list(writers):
+                try:
+                    writer.send_bytes(payload)
+                except (BrokenPipeError, OSError):
+                    writers.remove(writer)
+    if limiter is not None:
+        parent_rate = share if (rate and total_children > 0) else rate
+        if limiter.rate != parent_rate:
+            limiter.set_rate(parent_rate)
+
+
+def _enter_parent_transfer() -> None:
+    global _parent_transfers
+    with SPEED_LIMIT_LOCK:
+        _parent_transfers += 1
+        if _parent_transfers == 1 and _mp_batches:
+            _rebalance_rate_shares()
+
+
+def _leave_parent_transfer() -> None:
+    global _parent_transfers
+    with SPEED_LIMIT_LOCK:
+        _parent_transfers = max(0, _parent_transfers - 1)
+        if _parent_transfers == 0 and _mp_batches:
+            _rebalance_rate_shares()
+
+
 def set_speed_limit(bytes_per_sec: float | None, *, live: bool = False) -> None:
     """Set, change or clear the download speed limit shared by all threads.
 
@@ -231,38 +285,61 @@ def set_speed_limit(bytes_per_sec: float | None, *, live: bool = False) -> None:
     running, and a later startup call, which the job's dl.result makes, keeps it.
     """
     global speed_limiter, live_speed_limit
+    if bytes_per_sec is not None and not 0 <= bytes_per_sec <= sys.float_info.max:
+        raise ValueError(f"Invalid speed limit {bytes_per_sec!r}: must be a positive number of bytes/sec.")
     with SPEED_LIMIT_LOCK:  # the worker's stdin reader and its dl.result can both make the first limiter
         if live:
             live_speed_limit = True
         elif live_speed_limit:
             return
         if speed_limiter is not None:
-            speed_limiter.set_rate(bytes_per_sec)
+            speed_limiter.job_rate = bytes_per_sec or None
+            _rebalance_rate_shares()
         elif bytes_per_sec or live:
             speed_limiter = TokenBucket(bytes_per_sec)
+            _rebalance_rate_shares()
 
 
 def child_rate_share(children: int) -> float:
-    """The share of the speed limit each of ``children`` running children takes, ``0.0`` for no cap."""
-    limiter = speed_limiter
-    rate = limiter.rate if limiter is not None else None  # one read: a live uncap can clear it meanwhile
+    """The share of the speed limit each of ``children`` active consumers takes, ``0.0`` for no cap."""
+    rate = _job_speed_limit(speed_limiter)
     return rate / children if rate and children else 0.0
 
 
 def follow_rate_share(share: Any, stop: threading.Event) -> None:
-    """Hold this child's limiter at the rate in ``share``, and follow each change the parent writes until ``stop``.
+    """Hold this child's limiter at the rate sent over pipe ``share``, updating atomically until ``stop`` or EOF.
 
     A live limiter exists from the start, so a cap the parent sends later reaches the transfers already running.
     """
-    current = share.value
+    current = 0.0
+    try:
+        if share.poll(RATE_SHARE_POLL):
+            current = struct.unpack("!d", share.recv_bytes())[0]
+            while share.poll(0):
+                current = struct.unpack("!d", share.recv_bytes())[0]
+    except (EOFError, OSError):
+        pass
     set_speed_limit(current or None, live=True)
 
     def follow() -> None:
         seen = current
-        while not stop.wait(RATE_SHARE_POLL):
-            if (wanted := share.value) != seen:
-                seen = wanted
-                set_speed_limit(wanted or None, live=True)
+        try:
+            while not stop.is_set():
+                if not share.poll(RATE_SHARE_POLL):
+                    continue
+                latest = struct.unpack("!d", share.recv_bytes())[0]
+                while share.poll(0):
+                    latest = struct.unpack("!d", share.recv_bytes())[0]
+                if latest != seen:
+                    seen = latest
+                    set_speed_limit(latest or None, live=True)
+        except (EOFError, OSError):
+            return
+        finally:
+            try:
+                share.close()
+            except OSError:
+                pass
 
     threading.Thread(target=follow, name="rate-share", daemon=True).start()
 
@@ -1222,6 +1299,10 @@ def download(
                 # pool_block=True connection forever, plus the .!dev handle on Windows. The
                 # same finally closes a superseded hedge loser, or Windows can't delete its
                 # stray .!dev at merge (WinError 32)
+                parent_tracked = False
+                if limiter is not None:
+                    _enter_parent_transfer()
+                    parent_tracked = True
                 try:
                     for chunk in chunks:
                         if DOWNLOAD_CANCELLED.is_set() or (abort is not None and abort.is_set()):
@@ -1250,6 +1331,8 @@ def download(
                     if emit_progress and _bytes_since_yield > 0:
                         yield dict(advance=_bytes_since_yield)
                 finally:
+                    if parent_tracked:
+                        _leave_parent_transfer()
                     if register is not None:
                         register(stream, False)
                     try:
@@ -1463,6 +1546,7 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
     A ``_speed_share`` in ``kwargs`` is the shared value that carries this child's share of a live speed limit.
     """
     stop_following = threading.Event()
+    mp_index = kwargs.pop("_mp_index", None)
     try:
         # spawn re-imports this module, dropping any timing constants the bench patched in
         # the parent (--fast-timeouts); the bench relays them via env as "NAME=SECONDS,..."
@@ -1495,7 +1579,7 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
         )
     finally:
         stop_following.set()
-        queue.put({"__mp_done__": True})
+        queue.put({"__mp_done__": mp_index if mp_index is not None else True})
 
 
 def download_multiprocess(
@@ -1554,10 +1638,21 @@ def download_multiprocess(
     mp_ctx = multiprocessing.get_context("spawn")
     queue: Any = mp_ctx.Queue()
     procs: list[Any] = []
-    shared_rate = child_rate_share(len(chunks))
-    # one writer and an aligned double: a raw value needs no lock, so no semaphore to leak
-    rate_share = mp_ctx.RawValue("d", shared_rate) if speed_limiter is not None else None
-    for offset, chunk in chunks:
+    batch_id: int | None = None
+    child_writers: dict[int, Any] = {}
+    child_readers: list[Any] = []
+    with SPEED_LIMIT_LOCK:
+        if speed_limiter is not None:
+            batch_id = next(_mp_batch_ids)
+            writers_list: list[Any] = []
+            for idx in range(len(chunks)):
+                reader, writer = mp_ctx.Pipe(duplex=False)
+                child_readers.append(reader)
+                child_writers[idx] = writer
+                writers_list.append(writer)
+            _mp_batches[batch_id] = writers_list
+            _rebalance_rate_shares()
+    for idx, (offset, chunk) in enumerate(chunks):
         child_kwargs = dict(
             urls=chunk,
             output_dir=output_dir,
@@ -1572,10 +1667,13 @@ def download_multiprocess(
             index_stride=processes,
             skip=skip,
             _session_spec=spec,
-            _speed_share=rate_share,
+            _speed_share=child_readers[idx] if child_readers else None,
+            _mp_index=idx,
         )
         p = mp_ctx.Process(target=mp_worker, args=(queue, child_kwargs), daemon=True)
         p.start()
+        if child_readers:
+            child_readers[idx].close()
         procs.append(p)
 
     yield dict(total=n)
@@ -1592,8 +1690,6 @@ def download_multiprocess(
     dead_ticks = 0
     try:
         while done_count < len(procs):
-            if rate_share is not None and (wanted := child_rate_share(len(procs) - done_count)) != shared_rate:
-                rate_share.value = shared_rate = wanted
             if DOWNLOAD_CANCELLED.is_set():
                 # cross-track cancel (e.g. a sibling track failed): spawned children carry
                 # their own fresh flag and can't see it, so terminate them like KeyboardInterrupt
@@ -1619,6 +1715,18 @@ def download_multiprocess(
                 dead_ticks = 0
                 if "__mp_done__" in event:
                     done_count += 1
+                    done_idx = event["__mp_done__"]
+                    if batch_id is not None and isinstance(done_idx, int) and done_idx in child_writers:
+                        writer = child_writers.pop(done_idx)
+                        with SPEED_LIMIT_LOCK:
+                            active = _mp_batches.get(batch_id)
+                            if active is not None and writer in active:
+                                active.remove(writer)
+                            _rebalance_rate_shares()
+                        try:
+                            writer.close()
+                        except OSError:
+                            pass
                     continue
                 if "__mp_error__" in event:
                     for p in procs:
@@ -1659,6 +1767,16 @@ def download_multiprocess(
         yield dict(downloaded="[yellow]CANCELLED")
         raise
     finally:
+        if batch_id is not None:
+            with SPEED_LIMIT_LOCK:
+                _mp_batches.pop(batch_id, None)
+                _rebalance_rate_shares()
+            for writer in child_writers.values():
+                try:
+                    writer.close()
+                except OSError:
+                    pass
+            child_writers.clear()
         for p in procs:
             p.join(timeout=1)
             if p.is_alive():
@@ -1731,8 +1849,9 @@ def requests(
             beat the single-interpreter throughput cap (GIL in the ssl read path). Engaged
             only when > 1 and there are at least MP_MIN_SEGMENTS urls. If not, the behaviour
             is byte-identical to a single process. Each child runs its own download worker pool.
-            Ignored while a download speed limit is set: spawned children cannot share the
-            process-global rate budget, so the batch stays in a single process.
+            A batch that starts with a speed limit already set falls back to a single process,
+            while a serve worker with a live speed limiter can fan out and divide any live cap
+            across all active child processes and in-process transfers.
         index_offset: Added to each url's enumerate index (after ``index_stride`` scaling)
             when formatting ``filename`` so a child handling part of a larger batch keeps
             its urls' original global indices/names. Internal: set by the multiprocess
