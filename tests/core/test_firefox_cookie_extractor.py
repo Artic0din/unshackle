@@ -3,12 +3,14 @@
 Every database here is a real SQLite file laid out the way Firefox writes it.
 """
 
+import logging
+import os
 import shutil
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -45,7 +47,7 @@ def _write(db: Path, schema: str, insert: str, rows: list[tuple]) -> None:
 
 
 @contextmanager
-def _live_wal(db: Path, schema: str, insert: str, rows: list[tuple]) -> Iterator[None]:
+def _live_wal(db: Path, schema: str, insert: str, rows: list[tuple]) -> Iterator[sqlite3.Connection]:
     """Hold a writer open with checkpoints off, as a running Firefox does, so the rows live only in the WAL."""
     db.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db)) as conn:
@@ -56,7 +58,7 @@ def _live_wal(db: Path, schema: str, insert: str, rows: list[tuple]) -> Iterator
         conn.commit()
         assert db.with_name(db.name + "-wal").stat().st_size > 0
         assert db.with_name(db.name + "-shm").exists()
-        yield
+        yield conn
 
 
 def _main_file_rows(db: Path, table: str, tmp: Path) -> list[tuple]:
@@ -68,6 +70,21 @@ def _main_file_rows(db: Path, table: str, tmp: Path) -> list[tuple]:
             return conn.execute(f"SELECT * FROM {table}").fetchall()
     except sqlite3.OperationalError:
         return []
+
+
+def _on_copy(monkeypatch: pytest.MonkeyPatch, of: Path, hook: Callable[[], None]) -> list[Path]:
+    """Record each file the snapshot copies, and run hook right after each copy of `of`, as a Firefox write would."""
+    copied: list[Path] = []
+    copyfile = shutil.copyfile
+
+    def copy(src, dst):
+        copyfile(src, dst)
+        copied.append(Path(src))
+        if Path(src) == of:
+            hook()
+
+    monkeypatch.setattr(ff.shutil, "copyfile", copy)
+    return copied
 
 
 def _jar(jar) -> dict[tuple[str, str], str]:
@@ -148,6 +165,124 @@ def test_snapshot_without_sidecars_copies_the_main_file(tmp_path: Path, scratch:
 
     assert sorted(p.name for p in scratch.iterdir()) == ["cookies.sqlite"]
     assert stat.S_IMODE((scratch / "cookies.sqlite").stat().st_mode) == 0o600
+
+
+def test_snapshot_of_a_closed_wal_database_is_owner_only(tmp_path: Path, scratch: Path) -> None:
+    # Firefox closed: the main file is in WAL mode but its sidecars are gone.
+    source = tmp_path / "live" / "cookies.sqlite"
+    with _live_wal(source, COOKIES, COOKIE_ROW, [("", "sid", "flushed", ".example.com")]):
+        pass
+    assert sorted(p.name for p in source.parent.iterdir()) == ["cookies.sqlite"]
+
+    ff._snapshot_sqlite(source, scratch / "cookies.sqlite")
+
+    assert {stat.S_IMODE(path.stat().st_mode) for path in scratch.iterdir()} == {0o600}
+    with closing(sqlite3.connect(scratch / "cookies.sqlite")) as conn:
+        assert conn.execute("SELECT value FROM moz_cookies").fetchall() == [("flushed",)]
+
+
+def test_snapshot_split_by_a_checkpoint_is_taken_again(
+    tmp_path: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "live" / "cookies.sqlite"
+    with _live_wal(source, COOKIES, COOKIE_ROW, [("", "sid", "old", ".example.com")]) as firefox:
+        firefox.execute("CREATE TABLE other (x)")
+        firefox.commit()
+        firefox.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        firefox.execute("UPDATE moz_cookies SET value = 'new'")
+        firefox.commit()
+
+        def checkpoint_and_restart_the_wal() -> None:
+            if copied.count(source) == 1:
+                # 'new' moves into the main file and a later write, to another page, restarts the WAL at the same
+                # size. Paired with the main file copied before this, the WAL would read as 'old' plus 'later'.
+                firefox.execute("PRAGMA wal_checkpoint(RESTART)")
+                firefox.execute("INSERT INTO other VALUES ('later')")
+                firefox.commit()
+
+        copied = _on_copy(monkeypatch, source, checkpoint_and_restart_the_wal)
+        ff._snapshot_sqlite(source, scratch / "cookies.sqlite")
+
+    assert copied.count(source) == 2
+    with closing(sqlite3.connect(scratch / "cookies.sqlite")) as conn:
+        assert conn.execute("SELECT value FROM moz_cookies").fetchall() == [("new",)]
+        assert conn.execute("SELECT x FROM other").fetchall() == [("later",)]
+
+
+def test_snapshot_sqlite_cannot_read_is_taken_again(
+    tmp_path: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "cookies.sqlite"
+    snapshot = scratch / "cookies.sqlite"
+    _write(source, COOKIES, COOKIE_ROW, [("", "sid", "flushed", ".example.com")])
+
+    def tear_the_first_copy() -> None:
+        if copied.count(source) == 1:
+            # A torn read that left the file sizes and times as they were.
+            snapshot.write_bytes(b"not a database")
+
+    copied = _on_copy(monkeypatch, source, tear_the_first_copy)
+    ff._snapshot_sqlite(source, snapshot)
+
+    assert copied.count(source) == 2
+    with closing(sqlite3.connect(snapshot)) as conn:
+        assert conn.execute("SELECT value FROM moz_cookies").fetchall() == [("flushed",)]
+
+
+def test_snapshot_retry_drops_sidecars_of_the_earlier_copy(
+    tmp_path: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "live" / "cookies.sqlite"
+    with _live_wal(source, COOKIES, COOKIE_ROW, [("", "sid", "in-wal", ".example.com")]) as firefox:
+
+        def leave_wal_mode() -> None:
+            if copied.count(source) == 1:
+                # The WAL is folded in and deleted, then a write goes straight to the main file.
+                firefox.execute("PRAGMA journal_mode=DELETE")
+                firefox.execute("UPDATE moz_cookies SET value = 'main-only'")
+                firefox.commit()
+
+        copied = _on_copy(monkeypatch, source.with_name("cookies.sqlite-shm"), leave_wal_mode)
+        ff._snapshot_sqlite(source, scratch / "cookies.sqlite")
+
+    assert copied.count(source) == 2
+    assert sorted(p.name for p in scratch.iterdir()) == ["cookies.sqlite"]
+    with closing(sqlite3.connect(scratch / "cookies.sqlite")) as conn:
+        assert conn.execute("SELECT value FROM moz_cookies").fetchall() == [("main-only",)]
+
+
+def test_snapshot_gives_up_on_a_database_that_keeps_changing(
+    tmp_path: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "live" / "cookies.sqlite"
+    with _live_wal(source, COOKIES, COOKIE_ROW, [("", "sid", "v0", ".example.com")]) as firefox:
+
+        def write() -> None:
+            firefox.execute("UPDATE moz_cookies SET value = ?", (f"v{len(copied)}",))
+            firefox.commit()
+
+        copied = _on_copy(monkeypatch, source, write)
+        with pytest.raises(sqlite3.DatabaseError):
+            ff._snapshot_sqlite(source, scratch / "cookies.sqlite")
+
+    assert copied.count(source) == ff.SNAPSHOT_ATTEMPTS
+    assert list(scratch.iterdir()) == []
+
+
+def test_snapshot_failing_mid_copy_leaves_no_files(
+    tmp_path: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "live" / "cookies.sqlite"
+    with _live_wal(source, COOKIES, COOKIE_ROW, [("", "sid", "in-wal", ".example.com")]):
+
+        def fail() -> None:
+            raise PermissionError("copy failed partway")
+
+        _on_copy(monkeypatch, source, fail)
+        with pytest.raises(PermissionError):
+            ff._snapshot_sqlite(source, scratch / "cookies.sqlite")
+
+    assert list(scratch.iterdir()) == []
 
 
 def test_cookies_still_in_the_wal_are_read(profile: Path, scratch: Path) -> None:
@@ -311,3 +446,42 @@ def test_snappy_decompress(compressed: bytes, expected: bytes) -> None:
 def test_snappy_decompress_rejects_corrupt_input(corrupt: bytes) -> None:
     with pytest.raises(ValueError):
         ff._snappy_decompress(corrupt)
+
+
+def test_sqlite_readonly_uri_handles_posix_drive_and_unc_paths() -> None:
+    assert (
+        ff._sqlite_readonly_uri(PurePosixPath("/tmp/a b/cookies.sqlite")) == "file:///tmp/a%20b/cookies.sqlite?mode=ro"
+    )
+    assert (
+        ff._sqlite_readonly_uri(PureWindowsPath(r"C:\Temp\cookies.sqlite")) == "file:///C:/Temp/cookies.sqlite?mode=ro"
+    )
+    assert (
+        ff._sqlite_readonly_uri(PureWindowsPath(r"\\server\share\temp\cookies.sqlite"))
+        == "file:////server/share/temp/cookies.sqlite?mode=ro"
+    )
+
+
+def test_file_state_detects_same_size_and_mtime_header_rewrite(tmp_path: Path) -> None:
+    wal = tmp_path / "cookies.sqlite-wal"
+    wal.write_bytes(b"\x37\x7f\x06\x82" + b"\x00" * 96)
+    st = wal.stat()
+    before = ff._file_state(wal)
+
+    wal.write_bytes(b"\x37\x7f\x06\x82" + b"\x01" * 96)
+    os.utime(wal, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    assert ff._file_state(wal) != before
+
+
+def test_snapshot_exhaustion_logs_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    src = tmp_path / "cookies.sqlite"
+    src.write_bytes(b"not a sqlite db")
+    dest = tmp_path / "copy.sqlite"
+    monkeypatch.setattr(ff, "SNAPSHOT_RETRY_DELAY", 0.0)
+
+    with caplog.at_level(logging.WARNING, logger=ff.__name__), pytest.raises(sqlite3.DatabaseError):
+        ff._snapshot_sqlite(src, dest)
+
+    assert any("cookies.sqlite" in r.getMessage() and "snapshot attempts" in r.getMessage() for r in caplog.records)

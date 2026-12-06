@@ -3,19 +3,27 @@ Firefox Cookie and LocalStorage Extractor Utility for unshackle.
 Provides a secure, read-only mechanism to extract authentication tokens from Firefox.
 """
 
+import logging
 import os
 import platform
 import re
 import shutil
 import sqlite3
 import tempfile
+import time
 from contextlib import closing
 from http.cookiejar import Cookie, CookieJar
-from pathlib import Path
+from pathlib import Path, PurePath
+
+log = logging.getLogger(__name__)
 
 # Ordinary http(s) LSNG origin directories, e.g. https+++www.example.com or http+++localhost+8080.
 # Container and partitioned origins carry a ^ suffix (^userContextId=1, ^partitionKey=...), which this rejects.
 LSNG_ORIGIN_DIR = re.compile(r"https?\+\+\+([^+^]+)(?:\+\d+)?")
+
+# A copy takes milliseconds, so a few tries spaced out a little get past a checkpoint or a burst of writes.
+SNAPSHOT_ATTEMPTS = 5
+SNAPSHOT_RETRY_DELAY = 0.05
 
 
 def get_firefox_root() -> Path:
@@ -54,18 +62,86 @@ def get_latest_profile_path(ff_root: Path) -> Path:
     return max(valid_profiles, key=lambda p: (p / "cookies.sqlite").stat().st_mtime)
 
 
-def _snapshot_sqlite(source: Path, dest: Path) -> None:
+def _sqlite_files(db: Path) -> list[Path]:
+    """A SQLite database file followed by its -wal and -shm sidecars."""
+    return [db.with_name(db.name + suffix) for suffix in ("", "-wal", "-shm")]
+
+
+def _file_state(path: Path) -> tuple[int, int, int, bytes] | None:
+    """Size, modification time, inode, and SQLite/WAL header bytes; None when the file is absent.
+
+    Reading the first 100 bytes covers both the full SQLite database header (change counter, version) and
+    the 32-byte WAL header (checkpoint sequence and salts), catching same-size writes even on coarse mtime
+    filesystems.
+    """
+    try:
+        with path.open("rb") as f:
+            st = os.fstat(f.fileno())
+            header = f.read(100)
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns, st.st_ino, header
+
+
+def _copy_sqlite_files(source: Path, dest: Path) -> None:
     """Copy a SQLite database and any -wal and -shm sidecars, owner-only, so the copy holds unflushed writes."""
-    for suffix in ("", "-wal", "-shm"):
-        target = dest.with_name(dest.name + suffix)
+    for src, target in zip(_sqlite_files(source), _sqlite_files(dest), strict=True):
+        # A sidecar left by an earlier copy would pair with this copy's main file.
+        target.unlink(missing_ok=True)
         try:
-            shutil.copyfile(source.with_name(source.name + suffix), target)
+            shutil.copyfile(src, target)
         except FileNotFoundError:
             # Sidecars exist only while Firefox has the database open, and can go at any moment.
-            if not suffix:
+            if src == source:
                 raise
             continue
         os.chmod(target, 0o600)
+
+
+def _sqlite_readonly_uri(db: PurePath) -> str:
+    """Build a read-only SQLite file URI, encoding Windows UNC shares without a URI authority."""
+    uri = db.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://") :]
+    return f"{uri}?mode=ro"
+
+
+def _opens_cleanly(db: Path) -> bool:
+    """Whether SQLite reads a copy as an intact database. Read-only, so closing it leaves the copied WAL in place."""
+    try:
+        with closing(sqlite3.connect(_sqlite_readonly_uri(db.absolute()), uri=True)) as conn:
+            return conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _snapshot_sqlite(source: Path, dest: Path) -> None:
+    """Copy a SQLite database and its sidecars as one database state, while Firefox may still be writing to it.
+
+    A checkpoint between the file copies pairs a main file from before it with a WAL from after it. A copy taken
+    while the main file or WAL changed, or that SQLite cannot read, is taken again. Plain file copies take no lock,
+    so Firefox is never blocked.
+    """
+    # Only the main file and -wal are watched; -shm is still copied (SQLite rebuilds it from the WAL if needed).
+    watched = _sqlite_files(source)[:2]
+    try:
+        for attempt in range(SNAPSHOT_ATTEMPTS):
+            if attempt:
+                time.sleep(SNAPSHOT_RETRY_DELAY)
+            before = [_file_state(path) for path in watched]
+            _copy_sqlite_files(source, dest)
+            if [_file_state(path) for path in watched] == before and _opens_cleanly(dest):
+                return
+        log.warning(
+            "Firefox database %s changed or was unreadable on all %d snapshot attempts",
+            source.name,
+            SNAPSHOT_ATTEMPTS,
+        )
+        raise sqlite3.DatabaseError(f"{source.name} changed or was unreadable on all {SNAPSHOT_ATTEMPTS} copies")
+    except BaseException:
+        for target in _sqlite_files(dest):
+            target.unlink(missing_ok=True)
+        raise
 
 
 def _ordinary_only(conn: sqlite3.Connection, table: str) -> str:

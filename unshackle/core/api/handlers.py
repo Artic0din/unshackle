@@ -3326,10 +3326,31 @@ async def create_session(
             await SessionStore.remove_cache_dirs([session_cache_tag])
         raise
 
+    if store.peek(session_id) is not session:
+        await asyncio.to_thread(session.close_service)
+        return web.json_response(
+            SessionCreated(
+                session_id=session.session_id,
+                service=normalized_service,
+                status=AuthStatus.FAILED,
+                **({"auth_only": True} if auth_only else {}),
+                server_account=server_account,
+                **licensing.created_fields(),
+            )
+        )
+
+    def _authenticate_and_cleanup() -> None:
+        try:
+            service_instance.authenticate(cookies, credential)
+        finally:
+            # If the session was retired (including after shutdown cancels the event loop), close on this worker thread.
+            if session.retired:
+                session.close_service()
+
     async def run_auth() -> None:
         try:
             baseline = login.snapshot_login_cookies(cookies) if local_server_auth else None
-            await asyncio.to_thread(service_instance.authenticate, cookies, credential)
+            await asyncio.to_thread(_authenticate_and_cleanup)
             # before the client hears "authenticated" and starts a download that reads them; a sign-in deleted or
             # expired while it ran saves nothing
             if local_server_auth and store.peek(session_id) is session:
@@ -3348,7 +3369,8 @@ async def create_session(
             if store.peek(session_id) is not session:
                 SessionStore.cleanup_cache_dir(session_cache_tag)
 
-    store.track_login(asyncio.create_task(run_auth()))
+    session.login = asyncio.create_task(run_auth())
+    store.track_login(session.login)
 
     return web.json_response(
         SessionCreated(
@@ -3380,15 +3402,15 @@ async def session_titles_handler(session_id: str, request: web.Request | None = 
                 titles = await asyncio.to_thread(service_instance.get_titles)
             finally:
                 session.touch()
-        session.titles = titles
+            session.titles = titles
 
-        titles_list = listed_titles(titles)
+            titles_list = listed_titles(titles)
 
-        serialized_titles = []
-        for t in titles_list:
-            tid = str(t.id) if hasattr(t, "id") else str(id(t))
-            session.title_map[tid] = t
-            serialized_titles.append(serialize_title(t, service_instance))
+            serialized_titles = []
+            for t in titles_list:
+                tid = str(t.id) if hasattr(t, "id") else str(id(t))
+                session.title_map[tid] = t
+                serialized_titles.append(serialize_title(t, service_instance))
         SessionStore.publish_update(session)
 
         reply = TitlesReply(session_id=session_id, titles=serialized_titles)

@@ -13,6 +13,7 @@ import builtins
 import contextlib
 import hmac
 import logging
+import threading
 import time
 import uuid
 from collections import Counter, deque
@@ -30,6 +31,7 @@ from unshackle.core.api.session_channel import SessionChannel, drain_message
 from unshackle.core.config import config
 from unshackle.core.remote_protocol import APIErrorCode, AuthStatus, ClientPlugin, LicensingMode, Licensor
 from unshackle.core.tracks import Track, Tracks
+from unshackle.core.utils.redact import redact_all
 
 if TYPE_CHECKING:
     from unshackle.core.api.key_policy import KeyPolicy
@@ -87,6 +89,10 @@ class SessionEntry:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_accessed: datetime = field(default_factory=lambda: datetime.now(UTC))
     idle_since: float = field(default_factory=time.monotonic)  # expiry reads no wall clock, which can step
+    login: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)  # the create's authenticate task
+    retired: bool = field(default=False, init=False, repr=False, compare=False)
+    _close_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _service_closed: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.input_bridge is not None:
@@ -143,9 +149,21 @@ class SessionEntry:
 
     def end(self) -> None:
         """Unblock the service threads that wait on the client, and close the remote session channel."""
+        self.retired = True
         if self.input_bridge:
             self.input_bridge.cancel()
         self.channel.end()
+
+    def close_service(self) -> None:
+        """Close the service of the ended remote session at most once. An error is logged: the session is gone either way."""
+        with self._close_lock:
+            if self._service_closed or self.service_instance is None:
+                return
+            self._service_closed = True
+        try:
+            self.service_instance.close()
+        except (Exception, SystemExit) as e:
+            log.warning(f"Could not close the service of session {sanitize_log(self.session_id)}: {redact_all(str(e))}")
 
     def summary(self, include_actions: bool = True) -> dict[str, Any]:
         """Dashboard view of the session: no service instance, no raw owner key."""
@@ -425,17 +443,26 @@ class SessionStore:
         """
         del self._sessions[entry.session_id]
         entry.end()
-        if entry.cache_tag and entry.lock.locked():
-            self.track_login(asyncio.create_task(self._remove_cache_after_work(entry)))
+        if entry.service_instance is not None or entry.login is not None or (entry.cache_tag and entry.lock.locked()):
+            self.track_login(asyncio.create_task(self._end_after_work(entry, busy=entry.lock.locked())))
         if reason is not None:
             _publish("delete", entry, reason)
             _schedule_pending_reload(entry.service_tag)
         return entry.cache_tag
 
-    async def _remove_cache_after_work(self, entry: SessionEntry) -> None:
-        """Remove the cache directory again after the service thread of a running request, which can still write it."""
+    async def _end_after_work(self, entry: SessionEntry, busy: bool) -> None:
+        """Close the service once its login and the request that holds the lock return, on a worker thread.
+
+        Only the store retires a remote session, once, so the service closes once. When a request was ``busy``, its
+        service thread can still write the cache directory, so that is removed again after the close.
+        """
+        if entry.login is not None:
+            await asyncio.wait({entry.login})
         async with entry.lock:
-            await self.remove_cache_dirs([entry.cache_tag])
+            if entry.service_instance is not None:
+                await asyncio.to_thread(entry.close_service)
+            if busy:
+                await self.remove_cache_dirs([entry.cache_tag])
 
     def track_login(self, task: asyncio.Task[None]) -> None:
         """Hold a strong reference to a task that can outlive its remote session, so that close() can wait for it."""
@@ -459,7 +486,7 @@ class SessionStore:
         log.info("Session cleanup loop started")
 
     async def close(self) -> None:
-        """End every remote session at server shutdown, wait LOGIN_WAIT seconds for the running work, stop the sweep.
+        """End every remote session at server shutdown, wait LOGIN_WAIT seconds for its work and service close, stop the sweep.
 
         A login thread can still write the remote session cache after its bridge ends. The store has forgotten
         the session by then, so the login task of create_session removes that cache directory again.
@@ -470,7 +497,11 @@ class SessionStore:
             log.info(f"Closed {len(cache_tags)} remote session(s) at shutdown")
         await self.remove_cache_dirs(cache_tags)
         if self._logins:
-            await asyncio.wait(set(self._logins), timeout=LOGIN_WAIT)
+            _, pending = await asyncio.wait(set(self._logins), timeout=LOGIN_WAIT)
+            if pending:
+                log.warning(
+                    f"Timed out waiting {LOGIN_WAIT:.1f}s for {len(pending)} session teardown task(s) to finish"
+                )
         if self._cleanup_task is not None:
             self._cleanup_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

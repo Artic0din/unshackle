@@ -19,6 +19,7 @@ import pytest
 import requests
 from pywidevine.pssh import PSSH
 
+from tests.core.test_all_drm import playready
 from tests.core.test_clearkey import encrypt as aes_cbc
 from tests.core.test_hls_licence_only_key_rotation import key_tag
 from tests.core.test_resume_hls_integration import _Handler
@@ -912,3 +913,119 @@ def test_a_lost_tag_is_bridged_with_the_first_init_segment(
     )
 
     assert licensed == [KID_A, KID_B]
+
+
+GONE_AES = '#EXT-X-KEY:METHOD=AES-128,URI="gone"'
+GONE_ID = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="gone",KEYFORMAT="identity"'
+
+
+@pytest.mark.parametrize("tag", [GONE_AES, GONE_ID], ids=["aes-128", "identity-sample-aes"])
+@pytest.mark.parametrize("licence_only", [True, False], ids=["licence-only", "download"])
+def test_only_a_download_fetches_the_first_uri_key(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, licence_only: bool, tag: str
+) -> None:
+    """A licence-only run needs no AES-128 or identity SAMPLE-AES key, so a key URI that answers 404 cannot fail it."""
+    if licence_only:
+        DOWNLOAD_LICENCE_ONLY.set()
+        download(server, tmp_path, monkeypatch, {0: [tag]}, cdm=cdm_type_stub("widevine"))
+    else:
+        with pytest.raises(requests.HTTPError, match="404"):
+            download(server, tmp_path, monkeypatch, {0: [tag]}, cdm=cdm_type_stub("widevine"))
+
+    assert ("/gone" in server.requests) is not licence_only
+    assert not [path for path in server.requests if path.endswith(".ts")]
+
+
+@pytest.mark.parametrize(
+    "tags, keys, kids, requested",
+    [
+        pytest.param({0: [K1], 3: [WV_B]}, ["k1"] * 3 + [None] * 3, [KID_B], ["k1"], id="aes-128-then-drm"),
+        pytest.param({0: [WV_A], 3: [K1]}, [None] * 3 + ["k1"] * 3, [KID_A], ["k1"], id="drm-then-aes-128"),
+    ],
+)
+@pytest.mark.parametrize("licence_only", [True, False], ids=["licence-only", "download"])
+def test_a_drm_span_beside_an_aes_128_span_is_licensed(
+    server: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    licence_only: bool,
+    tags: dict[int, list[str]],
+    keys: list[str | None],
+    kids: list[UUID],
+    requested: list[str],
+) -> None:
+    licensed: list[UUID | None] = []
+
+    def licence(drm: Widevine, track_kid: UUID | None = None) -> None:
+        licensed.append(track_kid)
+        drm.content_keys.update({kid: "01" * 16 for kid in drm.kids})
+
+    monkeypatch.setattr(hls_module, "decrypt_track", lambda *args, **kwargs: None)
+    if licence_only:
+        DOWNLOAD_LICENCE_ONLY.set()
+
+    download(server, tmp_path, monkeypatch, tags, keys, cdm=cdm_type_stub("widevine"), licence=licence)
+
+    assert licensed == kids
+    assert keys_requested(server) == ([] if licence_only else requested)
+
+
+@pytest.mark.parametrize(
+    "tags, kids",
+    [
+        pytest.param({0: [GONE_ID], 3: [WV_B]}, [KID_B], id="identity-then-drm"),
+        pytest.param({0: [WV_A], 3: [GONE_ID]}, [KID_A], id="drm-then-identity"),
+    ],
+)
+def test_a_licence_only_run_licenses_a_drm_span_beside_an_identity_span(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tags: dict[int, list[str]], kids: list[UUID]
+) -> None:
+    DOWNLOAD_LICENCE_ONLY.set()
+    licensed: list[UUID | None] = []
+
+    download(
+        server,
+        tmp_path,
+        monkeypatch,
+        tags,
+        cdm=cdm_type_stub("widevine"),
+        licence=lambda drm, track_kid=None: licensed.append(track_kid),
+    )
+
+    assert licensed == kids
+    assert "/gone" not in server.requests
+
+
+def test_a_licence_only_uri_lead_clears_inherited_session_drm(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    DOWNLOAD_LICENCE_ONLY.set()
+    stale = playready(KID_A)
+    server.routes |= {"/init.mp4": INIT, "/media.m3u8": playlist({0: [GONE_AES], 3: [WV_B]}).encode()}
+    track = Audio(
+        url=f"http://127.0.0.1:{server.server_address[1]}/media.m3u8",
+        language="en",
+        descriptor=Track.Descriptor.HLS,
+        drm=[stale],
+    )
+    seen_track_drm: list[list[Any]] = []
+    licensed: list[UUID | None] = []
+
+    def licence(drm: Widevine, track_kid: UUID | None = None) -> None:
+        seen_track_drm.append(list(track.drm or []))
+        licensed.append(track_kid)
+
+    ctx = DownloadContext(
+        save_path=tmp_path / "out.bin",
+        save_dir=tmp_path / "seg",
+        progress=lambda **kw: None,
+        session=requests.Session(),
+        cdm=cdm_type_stub("widevine"),
+        license_widevine=licence,
+    )
+    HLS.download_track(track, ctx)
+
+    assert licensed == [KID_B]
+    assert seen_track_drm == [[]]
+    assert track.drm == []
+    assert "/gone" not in server.requests

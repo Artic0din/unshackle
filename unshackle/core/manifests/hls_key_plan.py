@@ -12,7 +12,7 @@ from m3u8 import M3U8
 
 from unshackle.core.cdm.choice import drm_system
 from unshackle.core.cdm.detect import cdm_system
-from unshackle.core.constants import DOWNLOAD_ALL_DRM, AnyTrack
+from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY, AnyTrack
 from unshackle.core.drm import DRM_T, CustomDRM, PlayReady, Widevine, own_cipher
 from unshackle.core.manifests.hls import HLS
 from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, key_spans, uri_key
@@ -137,7 +137,7 @@ class HlsKeyPlan:
 
         The DRM of the first EXT-X-KEY tag replaces the track's DRM and keeps its content keys; under --all-drm the
         tag of the other system joins it. Without an EXT-X-KEY tag it licenses the track's own DRM, a bridge stub once
-        per Key ID.
+        per Key ID. Like `license_later`, a licence-only run fetches no AES-128 or SAMPLE-AES key.
         """
         span = next((span for span in self.spans if self.keys.get(span.start)), None)
         if span is None:
@@ -147,6 +147,10 @@ class HlsKeyPlan:
             return
         key = self.keys[span.start]
         assert key is not None
+        if DOWNLOAD_LICENCE_ONLY.is_set() and uri_key(key):
+            self.drm = None
+            self.track.drm = []
+            return
         kid = self.kid(key, span.init_section)
         drm, _ = self.key_drm(key, kid)
         if isinstance(drm, (Widevine, PlayReady)):

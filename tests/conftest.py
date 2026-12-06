@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import socket
 import socketserver
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,15 @@ def no_dl_run_state(monkeypatch: pytest.MonkeyPatch) -> None:
 def no_drm_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start with an empty DRM plugin registry, whatever the local plugin folder holds."""
     monkeypatch.setattr(plugins, "PLUGINS", {})
+
+
+@pytest.fixture(autouse=True)
+def no_dead_session_tasks() -> None:
+    """Drop the tasks an earlier test left in the shared session store on its closed loop, which no later loop can await."""
+    module = sys.modules.get("unshackle.core.api.session_store")
+    if module is not None and module.session_store is not None:
+        tasks = module.session_store._logins
+        tasks.difference_update({task for task in tasks if task.get_loop().is_closed()})
 
 
 @pytest.fixture
