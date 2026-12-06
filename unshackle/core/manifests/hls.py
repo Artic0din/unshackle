@@ -992,6 +992,8 @@ class HLS:
                 to_path = to_dir / f"{str(discon_i).zfill(name_len)}{files[-1].suffix}"
                 merge(to=to_path, via=files, delete=True)
 
+        # a span starts at each new key tag and at each new init segment, also on a track with no key tag
+        span_starts = {span.start for span in plan.spans}
         i = -1
         for real_i, segment in enumerate(master.segments):
             is_last_segment = (real_i + 1) == len(master.segments)
@@ -999,7 +1001,7 @@ class HLS:
 
             if segment not in unwanted_segments:
                 i += 1
-                new_span = i in plan.keys
+                new_span = i in span_starts
                 key = plan.keys.get(i)
 
                 # binary fVTT/fTTML segments stay as sent, or as the segment decrypter wrote them
@@ -1037,7 +1039,8 @@ class HLS:
                     init_content, range_offset = HLS.fetch_init_section(session, segment.init_section, range_offset)
                     map_data = (segment.init_section, init_content)
 
-            if new_span:
+            # with no key tag the plan maps no span, and the DRM of the track, or none, stays in force
+            if new_span and i in plan.keys:
                 if key is None:
                     encryption_data = (None, session_drm) if isinstance(session_drm, CustomDRM) else None
                 elif i or not encryption_data:

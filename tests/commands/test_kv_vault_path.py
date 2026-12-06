@@ -192,6 +192,53 @@ def test_kv_add_without_vault_stops_when_no_configured_vault_takes_pushes(
     assert result.exception.message == "No Key Vaults without no_push are configured."
 
 
+def record_http_pushes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the service of every add_keys call on an HTTP vault, and add nothing."""
+    pushed: list[str] = []
+
+    def add_keys(self: object, service: str, kid_keys: dict) -> int:
+        pushed.append(service)
+        return 0
+
+    monkeypatch.setattr(MODULES["HTTP"], "add_keys", add_keys)
+    return pushed
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_kv_add_without_vault_stops_when_every_loaded_vault_turns_no_push(
+    read_only: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    local_vaults(monkeypatch, no_push=tmp_path / "read_only.db" if read_only else None)
+    monkeypatch.setattr(kv_module.config, "key_vaults", [*kv_module.config.key_vaults, DECRYPT_LABS_VAULT])
+    pushed = record_http_pushes(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger="kv"):
+        result = CliRunner().invoke(kv_module.kv, ["add", f"{KID}:{KEY}", "-s", "EXAMPLE"], standalone_mode=False)
+
+    assert isinstance(result.exception, click.ClickException)
+    assert result.exception.message == "No Key Vaults without no_push are configured."
+    assert pushed == []
+    assert "Done!" not in [r.getMessage() for r in caplog.records]
+
+
+def test_kv_add_with_vault_still_writes_a_vault_that_turns_no_push(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(kv_module.config, "key_vaults", [DECRYPT_LABS_VAULT])
+    monkeypatch.setattr(kv_module.Services, "get_vault_tag", lambda name: name)
+    pushed = record_http_pushes(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger="kv"):
+        result = CliRunner().invoke(kv_module.kv, ["add", f"{KID}:{KEY}", "-s", "EXAMPLE", "-v", "labs"])
+
+    assert result.exit_code == 0, result.output
+    assert pushed == ["EXAMPLE"]
+    assert [r.getMessage() for r in caplog.records][-2:] == [
+        "labs HTTP: 0 newly added, 1 already existed (skipped)",
+        "Done!",
+    ]
+
+
 @pytest.mark.parametrize("arg", [f"{KID}:{KEY[:-1]}", f"{KID}{KEY}", "missing.txt"])
 def test_kv_add_rejects_an_argument_that_is_neither_a_pair_nor_a_file(
     arg: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
