@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import logging
+import re
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -22,6 +23,7 @@ SYNC_BYTE = 0x47
 TS_PACKET_SIZE = 188
 # Consecutive packet boundaries that must carry the sync byte to call a segment clear MPEG-TS.
 TS_SYNC_CHECKS = 4
+_HEX_IV_RE = re.compile(r"(?:0[xX])?[0-9a-fA-F]+")
 
 
 class ClearKey:
@@ -41,6 +43,8 @@ class ClearKey:
         if not iv:
             iv = b""
         elif isinstance(iv, str):
+            if not _HEX_IV_RE.fullmatch(iv):
+                raise ValueError(f"Invalid IV {iv!r}: expected a hexadecimal 128-bit unsigned integer")
             try:
                 iv = int(iv, 16).to_bytes(AES.block_size, "big")
             except (ValueError, OverflowError) as e:

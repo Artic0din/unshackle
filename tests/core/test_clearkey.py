@@ -236,6 +236,11 @@ def test_explicit_iv_is_a_128_bit_big_endian_integer(iv: str, expected: bytes) -
         pytest.param("0x", id="no-digits"),
         pytest.param("0xg1", id="not-hexadecimal"),
         pytest.param("0x01 02", id="space"),
+        pytest.param("+0x01", id="leading-plus"),
+        pytest.param("0x0_1", id="underscore"),
+        pytest.param(" 0x01", id="leading-whitespace"),
+        pytest.param("0x01\n", id="trailing-newline"),
+        pytest.param("   ", id="whitespace-only"),
     ],
 )
 def test_explicit_iv_that_is_not_a_128_bit_integer_is_rejected(iv: str) -> None:
