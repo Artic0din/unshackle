@@ -224,6 +224,18 @@ def test_lsng_values_decode_as_firefox_stores_them(profile: Path, scratch: Path)
     }
 
 
+def test_lsng_empty_value_stored_as_text_keeps_every_token(profile: Path, scratch: Path) -> None:
+    # Firefox binds an empty value as TEXT, since an empty BLOB would become NULL (dom/localstorage/ActorsParent.cpp).
+    _lsng(profile, "https+++a.example.com", [("token", UTF8, PLAIN, b"a-token"), ("region", UTF8, PLAIN, "")])
+    _lsng(profile, "https+++b.example.com", [("other", UTF8, PLAIN, b"b-token")])
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+        "token": "a-token",
+        "region": "",
+        "other": "b-token",
+    }
+
+
 def test_lsng_reads_only_ordinary_matching_origins(profile: Path, scratch: Path) -> None:
     _lsng(profile, "https+++www.example.com", [("token", UTF8, PLAIN, b"ordinary")])
     _lsng(profile, "https+++example.com+8443", [("port", UTF8, PLAIN, b"with-port")])

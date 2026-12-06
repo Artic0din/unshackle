@@ -110,8 +110,8 @@ replace the session you signed in with.
 !!! note "Firefox does not need to be closed"
     The extractor copies each database **with** its `-wal` and `-shm` files into a `0700` temp
     directory, owner-only, so the copy holds the writes Firefox has not yet flushed to the main DB.
-    Extraction fails only if Firefox holds an exclusive write lock at the instant of the copy. The
-    live profile is not modified.
+    Extraction can still fail, for example if Firefox holds an exclusive write lock at the instant
+    of the copy or a database is unreadable. The live profile is not modified.
 
 !!! warning "Extraction falls back silently to file cookies"
     If extraction yields no cookies or fails for **any** reason, unshackle silently falls back

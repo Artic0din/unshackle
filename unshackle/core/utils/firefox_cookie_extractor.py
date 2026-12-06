@@ -125,10 +125,13 @@ def _snappy_decompress(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _decode_lsng_value(value: bytes, conversion_type: int, compression_type: int) -> str:
+def _decode_lsng_value(value: bytes | str, conversion_type: int, compression_type: int) -> str:
     """Decode an LSNG value: Snappy when compression_type is 1, UTF-8 when conversion_type is 1, else raw UTF-16."""
     if conversion_type not in (0, 1) or compression_type not in (0, 1):
         raise ValueError(f"Unknown LSNG value types {conversion_type}/{compression_type}")
+    if isinstance(value, str):
+        # Firefox stores an empty value as TEXT, because an empty BLOB would become NULL.
+        value = value.encode()
     raw = _snappy_decompress(value) if compression_type == 1 else bytes(value)
     # Firefox keeps raw UTF-16 only for strings with a lone surrogate; surrogatepass keeps them as stored.
     return raw.decode("utf-8") if conversion_type == 1 else raw.decode("utf-16-le", "surrogatepass")
