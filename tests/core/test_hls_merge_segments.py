@@ -6,6 +6,7 @@ on screen. Real trigger: ffmpeg refuses DTS-UHD audio with "Cannot map stream #0
 """
 
 import os
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -184,3 +185,102 @@ def test_ffmpeg_timeout_grows_with_input_size(tmp_path: Path, segments: list[Pat
     HLS.merge_segments(segments=segments, save_path=tmp_path / "large.mp4")
 
     assert [call["timeout"] for call in ffmpeg_ok] == [300, 302]
+
+
+def box(kind: bytes, payload: bytes = b"") -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+
+def fmp4(path: Path, profile: bytes, sample: bytes) -> Path:
+    """An fMP4 span whose moov holds one avc1 sample entry for `profile`, then one mdat."""
+    stsd = box(b"stsd", struct.pack(">II", 0, 1) + box(b"avc1", box(b"avcC", b"\x01" + profile)))
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(box(b"ftyp", b"isom") + box(b"moov", box(b"trak", stsd)) + box(b"mdat", sample))
+    return path
+
+
+def ts(path: Path, pid: int) -> Path:
+    """Two MPEG-TS packets, which carry no box and so no stsd."""
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes((b"\x47" + pid.to_bytes(2, "big") + b"\x10" + b"\xff" * 184) * 2)
+    return path
+
+
+def ffmpeg_fails(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    """Patch in an FFmpeg that writes a partial output, then raises `error`."""
+
+    def fake_run(args, **kwargs):
+        Path(args[-1]).write_bytes(b"partial")
+        raise error
+
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", Path("ffmpeg"))
+    monkeypatch.setattr("unshackle.core.manifests.hls.subprocess.run", fake_run)
+
+
+FFMPEG_FAILURES = [
+    subprocess.CalledProcessError(1, ["ffmpeg"], output="", stderr=FFMPEG_ERROR),
+    subprocess.TimeoutExpired(["ffmpeg"], 300, stderr=FFMPEG_ERROR.encode()),
+    OSError(8, "Exec format error"),
+]
+
+
+def test_without_ffmpeg_spans_of_different_codec_configurations_do_not_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Byte concatenation keeps one moov per span and players read the first, so High and Baseline spans stop."""
+    spans = [
+        fmp4(tmp_path / "Video_segments" / "0.mp4", b"\x64", b"high"),
+        fmp4(tmp_path / "Video_segments" / "1.mp4", b"\x42", b"base"),
+    ]
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+    save_path = tmp_path / "Video.mp4"
+
+    with pytest.raises(OSError, match="FFmpeg") as error:
+        HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert "required" in str(error.value)
+    assert not save_path.exists()
+
+
+@pytest.mark.parametrize("failure", FFMPEG_FAILURES, ids=["exit-code", "timeout", "os-error"])
+def test_a_failed_ffmpeg_concat_of_different_codec_configurations_names_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    spans = [
+        fmp4(tmp_path / "Video_segments" / "0.mp4", b"\x64", b"high"),
+        fmp4(tmp_path / "Video_segments" / "1.mp4", b"\x42", b"base"),
+    ]
+    ffmpeg_fails(monkeypatch, failure)
+    save_path = tmp_path / "Video.mp4"
+
+    with pytest.raises(RuntimeError, match="FFmpeg") as error:
+        HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert str(failure) in str(error.value)
+    if getattr(failure, "stderr", None):
+        assert FFMPEG_ERROR in str(error.value)
+    assert error.value.__cause__ is failure
+    assert not save_path.exists()
+
+
+@pytest.mark.parametrize("failure", [None, *FFMPEG_FAILURES], ids=["no-ffmpeg", "exit-code", "timeout", "os-error"])
+@pytest.mark.parametrize("kind", ["one-stsd", "mpeg-ts"])
+def test_spans_of_one_codec_configuration_still_byte_concatenate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception | None, kind: str
+) -> None:
+    store = tmp_path / "Video_segments"
+    if kind == "one-stsd":
+        spans = [fmp4(store / "0.mp4", b"\x64", b"one"), fmp4(store / "1.mp4", b"\x64", b"two")]
+    else:
+        spans = [ts(store / "0.ts", 0x100), ts(store / "1.ts", 0x101)]
+    expected = b"".join(span.read_bytes() for span in spans)
+    if failure is None:
+        monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", None)
+    else:
+        ffmpeg_fails(monkeypatch, failure)
+    save_path = tmp_path / "Video.mp4"
+
+    size = HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert save_path.read_bytes() == expected
+    assert size == len(expected)

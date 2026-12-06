@@ -1206,6 +1206,8 @@ class HLS:
         fallback, which copies one segment at a time. A duration of a segment places the next
         segment that far after its start, in place of where FFmpeg reads its end.
 
+        Inputs with different codec configurations raise when FFmpeg is missing or fails, as no byte copy plays them.
+
         Returns the file size of the merged file.
         """
         segment_dirs = set()
@@ -1229,6 +1231,8 @@ class HLS:
                     except OSError:
                         pass  # Directory cleanup failed, but merge succeeded
 
+        ffmpeg_error: Exception | None = None
+        failure = ""
         if binaries.FFMPEG:
             demuxer_file = save_path.parent / f"ffmpeg_concat_demuxer_{save_path.stem}.txt"
             try:
@@ -1273,10 +1277,8 @@ class HLS:
                 stderr = getattr(e, "stderr", None) or ""
                 if isinstance(stderr, bytes):
                     stderr = stderr.decode("utf-8", "replace")
-                logging.getLogger("HLS").debug(
-                    f"FFmpeg concat failed ({e}), falling back to binary concatenation"
-                    + (f": {stderr.strip()}" if stderr.strip() else "")
-                )
+                ffmpeg_error, failure = e, f"{e}" + (f": {stderr.strip()}" if stderr.strip() else "")
+                logging.getLogger("HLS").debug(f"FFmpeg concat failed, falling back to binary concatenation: {failure}")
                 with suppress(OSError):
                     save_path.unlink(missing_ok=True)
             else:
@@ -1295,6 +1297,18 @@ class HLS:
             finally:
                 with suppress(OSError):
                     demuxer_file.unlink(missing_ok=True)
+
+        # a byte copy keeps one moov per input and players read the first, so inputs that change codec need FFmpeg
+        configs = [codec for codec in map(HLS.codec_config, segments) if codec is not None]
+        if any(codec != configs[0] for codec in configs):
+            if ffmpeg_error is None:
+                raise OSError(
+                    'FFmpeg executable "ffmpeg" was not found but is required to merge segments '
+                    "with different codec configurations."
+                )
+            raise RuntimeError(
+                f"FFmpeg failed to merge segments with different codec configurations: {failure}"
+            ) from ffmpeg_error
 
         logging.getLogger("HLS").debug(f"Using binary concatenation for {len(segments)} segments")
         with open(save_path, "wb") as output_file:
