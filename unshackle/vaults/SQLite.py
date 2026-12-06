@@ -5,7 +5,7 @@ from pathlib import Path
 from sqlite3 import Connection
 from uuid import UUID
 
-from unshackle.core.vault import GENERIC, Vault, is_null_key
+from unshackle.core.vault import Vault, is_null_key
 
 
 class SQLite(Vault):
@@ -194,9 +194,9 @@ class SQLite(Vault):
                 "INSERT OR IGNORE INTO `bad_keys` (service, kid, key_, source) VALUES (?, ?, ?, ?)",
                 (service, kid, key, source),
             )
-            # a lookup falls back to the generic table, so the pair may have come from there
-            tables = set() if self.no_push else {self.resolve_table(name) for name in (service, GENERIC)}
-            for table in tables - {None}:
+            # the generic row stays: every service shares it, and get_key hides it while the flag holds
+            table = None if self.no_push else self.resolve_table(service)
+            if table:
                 cursor.execute(f"DELETE FROM `{table}` WHERE `kid`=? AND `key_`=?", (kid, key))
         finally:
             conn.commit()

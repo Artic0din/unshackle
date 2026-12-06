@@ -101,7 +101,8 @@ class Vaults:
         Local vaults go first, one at a time: a hit there costs nothing and skips the network.
         A remote answer kept from an earlier call comes next, so a retry after a flagged pair
         reuses it instead of querying again. The remaining vaults then run at the same time,
-        and the first one with the content key wins.
+        and the first one with the content key wins. Only service-table answers are kept, so a
+        generic one cannot hide a service key that a licence stores later in the run.
         """
         local = [v for v in self.vaults if v.local]
         remote = [v for v in self._live() if not v.local]
@@ -120,7 +121,8 @@ class Vaults:
         try:
             futures = {pool.submit(self._query_vault, vault, kid, service): vault for vault in remote}
             for future, vault in futures.items():
-                future.add_done_callback(partial(self.remember_candidate, kid, vault))
+                if service == self.service:
+                    future.add_done_callback(partial(self.remember_candidate, kid, vault))
             for future in as_completed(futures):
                 key = future.result()
                 if key:

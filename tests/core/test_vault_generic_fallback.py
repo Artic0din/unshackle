@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from uuid import UUID
@@ -137,7 +138,7 @@ def test_a_flagged_generic_key_is_not_served(tmp_path: Path) -> None:
     assert vaults_of(local, remote).get_key(KID) == (None, None)
 
 
-def test_flagging_a_generic_key_flags_the_pair_and_takes_it_out_of_the_generic_table(tmp_path: Path) -> None:
+def test_flagging_a_generic_key_flags_the_pair_and_keeps_the_shared_generic_row(tmp_path: Path) -> None:
     local = SQLite("local", tmp_path / "local.db")
     local.add_key("generic", KID, BAD)
     vaults = vaults_of(local)
@@ -146,7 +147,7 @@ def test_flagging_a_generic_key_flags_the_pair_and_takes_it_out_of_the_generic_t
     vaults.flag_bad_key(KID, BAD)
 
     assert local.is_bad_key(KID, BAD)
-    assert generic_rows(local) == []
+    assert generic_rows(local) == [(KID.hex, BAD)]
     row = local.conn_factory.get().execute("SELECT service, kid, key_, source FROM bad_keys").fetchall()
     assert row == [("SVC", KID.hex, BAD, "local")]
     assert vaults.get_key(KID) == (None, None)
@@ -210,7 +211,7 @@ def test_a_generic_key_that_fails_to_decrypt_is_flagged_and_the_retry_takes_the_
     assert path.read_bytes() == b"plain:" + GOOD.encode()
     assert drm.decrypted_with == [{KID: BAD}, {KID: GOOD}]
     assert local.is_bad_key(KID, BAD)
-    assert generic_rows(local) == []
+    assert generic_rows(local) == [(KID.hex, BAD)]
     assert local.get_key(KID, "SVC") == GOOD  # the licensed key goes to the service table
 
 
@@ -221,3 +222,55 @@ def test_a_server_holds_a_kid_whose_key_is_only_in_generic(tmp_path: Path) -> No
     local.add_key("generic", KID, GOOD)
 
     assert vaults_of(local).holds(KID)
+
+
+def test_a_remote_generic_answer_kept_for_a_retry_does_not_hide_a_later_service_key(tmp_path: Path) -> None:
+    remote = Remote("remote", tmp_path / "remote.db")
+    remote.add_key("generic", KID, GOOD)
+    vaults = vaults_of(remote)
+    assert vaults.get_key(KID) == (GOOD, remote)
+    deadline = time.monotonic() + 0.5
+    while not vaults.candidates and time.monotonic() < deadline:  # a kept answer lands from the pool thread
+        time.sleep(0.01)
+
+    remote.add_key("SVC", KID, OWN)  # a licence later in the run stores the service key
+
+    assert vaults.get_key(KID) == (OWN, remote)
+
+
+def test_a_flag_the_licence_clears_keeps_the_generic_key_for_other_services(tmp_path: Path) -> None:
+    local = SQLite("local", tmp_path / "local.db")
+    local.add_key("generic", KID, GOOD)
+    vaults = vaults_of(local)
+    assert vaults.get_key(KID) == (GOOD, local)
+
+    vaults.flag_bad_key(KID, GOOD)  # a false decode verdict
+    assert vaults.get_key(KID) == (None, None)
+    vaults.relicensed({KID: GOOD}, {KID: GOOD}, {})  # the licence returns the same key
+    vaults.wait_writes()
+
+    assert vaults_of(local, service="OTHER").get_key(KID) == (GOOD, local)
+
+
+def test_a_bad_service_key_and_a_bad_generic_key_in_one_vault_leave_a_pass_for_the_licence_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = SQLite("local", tmp_path / "local.db")
+    local.add_key("SVC", KID, BAD)
+    local.add_key("generic", KID, OWN)  # wrong too
+    vaults = vaults_of(local)
+    assert vaults.get_key(KID) == (BAD, local)
+    keys = make_resolver(monkeypatch, vaults)
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"cipher")
+    drm = FakeDRM({KID: BAD})
+
+    def licence(drm: FakeDRM, track_kid: UUID) -> None:
+        key, _ = vaults.get_key(KID)  # the vaults first, then the CDM
+        drm.content_keys[KID] = key or GOOD
+
+    keys.decrypt_verified(drm, path, licence, KID)
+    keys.wait_vault_writes()
+
+    assert drm.decrypted_with == [{KID: BAD}, {KID: OWN}, {KID: GOOD}]
+    assert path.read_bytes() == b"plain:" + GOOD.encode()
