@@ -1,0 +1,367 @@
+"""The pre-download key probe judges a vault key on one encrypted fragment, with a real FFmpeg, before the bulk download.
+
+The fixture is a 12 s H.264 clip that Shaka Packager splits into six 2 s DASH segments and
+encrypts with CENC after a 4 s clear lead, so segments 1 and 2 are clear and 3 to 6 are
+encrypted. A local HTTP server serves them and records every request.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import threading
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+from pywidevine.pssh import PSSH
+
+from tests.core.key_resolver import MemoryVault, resolver
+from unshackle.core import binaries
+from unshackle.core.config import config
+from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
+from unshackle.core.drm import Widevine, key_probe
+from unshackle.core.drm.key_probe import INCONCLUSIVE, Probe, Verdict, probe_key, settle
+from unshackle.core.manifests import DASH, HLS
+from unshackle.core.tracks import Video
+from unshackle.core.tracks.track import DownloadContext
+from unshackle.core.utils.subprocess import ffmpeg_decodes
+from unshackle.core.vaults import Vaults
+from unshackle.vaults.SQLite import SQLite
+
+pytestmark = pytest.mark.skipif(
+    not (binaries.FFMPEG and binaries.ShakaPackager and binaries.Mp4decrypt),
+    reason="requires ffmpeg, shaka packager and mp4decrypt",
+)
+
+KID = UUID("00000000098ac6820000000000000000")
+KEY = "13c795e9383efc0387c0bad6a10df73f"
+BAD = "aa" * 16
+IV = "0123456789abcdef"  # the packager's random IV would change the wrong-key noise on each run
+SEGMENTS = 6
+CLEAR_LEAD = 2  # segments
+
+
+class Remote(SQLite):
+    """A SQLite file standing in for a remote vault."""
+
+    local = False
+
+
+@pytest.fixture(scope="module")
+def media(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A directory with the init segment and the six media segments of the encrypted clip."""
+    tmp = tmp_path_factory.mktemp("key_probe")
+    src = tmp / "src.mp4"
+    subprocess.run(
+        [str(binaries.FFMPEG), "-nostdin", "-v", "error", "-y", "-f", "lavfi"]
+        + ["-i", "testsrc2=size=320x180:rate=24:duration=12", "-c:v", "libx264", "-preset", "veryfast"]
+        + ["-pix_fmt", "yuv420p", "-x264-params", "keyint=48:min-keyint=48:scenecut=0", str(src)],
+        check=True,
+    )
+    out = tmp / "dash"
+    subprocess.run(
+        [
+            str(binaries.ShakaPackager),
+            f"in={src},stream=video,init_segment={out / 'init.mp4'},segment_template={out / 'seg_$Number$.m4s'}",
+            "--enable_raw_key_encryption",
+            "--keys",
+            f"label=:key_id={KID.hex}:key={KEY}",
+            "--iv",
+            IV,
+            "--clear_lead",
+            "4",
+            "--segment_duration",
+            "2",
+            "--fragment_duration",
+            "2",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert sorted(p.name for p in out.iterdir()) == ["init.mp4", *(f"seg_{i}.m4s" for i in range(1, SEGMENTS + 1))]
+    return out
+
+
+def segment(media: Path, i: int) -> bytes:
+    return (media / f"seg_{i + 1}.m4s").read_bytes()
+
+
+def widevine(key: str) -> Widevine:
+    drm = Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]))
+    drm.content_keys[KID] = key
+    return drm
+
+
+def real_ffmpeg_errors(path: Path) -> str:
+    """What ``ffmpeg -v error -i <path> -f null -`` prints: empty for a clean decode."""
+    run = subprocess.run(
+        [str(binaries.FFMPEG), "-nostdin", "-v", "error", "-i", str(path), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+    )
+    return run.stderr if run.returncode == 0 else f"exit {run.returncode}: {run.stderr}"
+
+
+@pytest.fixture(autouse=True)
+def probe_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    temp = tmp_path / "temp"
+    monkeypatch.setattr(config, "decryption", "mp4decrypt")
+    monkeypatch.setattr(config, "verify_keys_before_download", True)
+    monkeypatch.setattr(config.directories, "temp", temp)
+    return temp
+
+
+def test_right_key_passes(media: Path) -> None:
+    init = (media / "init.mp4").read_bytes()
+    assert probe_key(widevine(KEY), init, partial(segment, media), 4) == Probe(Verdict.PASSED, frozenset({KID}))
+
+
+def test_wrong_key_fails_on_the_first_encrypted_fragment(media: Path) -> None:
+    fetched: list[int] = []
+
+    def fragment(i: int) -> bytes:
+        fetched.append(i)
+        return segment(media, i)
+
+    init = (media / "init.mp4").read_bytes()
+    assert probe_key(widevine(BAD), init, fragment, 4) == Probe(Verdict.FAILED, frozenset({KID}))
+    assert fetched == [0, 1, 2]  # the two clear-lead fragments, then the first encrypted one
+
+
+def test_clear_lead_never_passes_a_wrong_key(media: Path, tmp_path: Path) -> None:
+    init = (media / "init.mp4").read_bytes()
+    # A clear-lead fragment decrypted with the wrong key decodes clean, so a pass on it would be false.
+    lead = tmp_path / "lead.mp4"
+    lead.write_bytes(init + segment(media, 0))
+    widevine(BAD).decrypt(lead)
+    assert real_ffmpeg_errors(lead) == ""
+    assert ffmpeg_decodes(lead, video=True)
+
+    assert probe_key(widevine(BAD), init, partial(segment, media), CLEAR_LEAD) == INCONCLUSIVE
+
+
+def test_no_ffmpeg_or_a_failed_fetch_is_inconclusive(media: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    init = (media / "init.mp4").read_bytes()
+
+    def broken(i: int) -> bytes:
+        raise OSError("connection reset")
+
+    assert probe_key(widevine(BAD), init, broken, 4) == INCONCLUSIVE
+    monkeypatch.setattr(binaries, "FFMPEG", None)
+    assert probe_key(widevine(BAD), init, partial(segment, media), 4) == INCONCLUSIVE
+
+
+def test_cancel_stops_the_probe_and_removes_its_files(media: Path, probe_config: Path) -> None:
+    init = (media / "init.mp4").read_bytes()
+
+    def fragment(i: int) -> bytes:
+        DOWNLOAD_CANCELLED.set()
+        return segment(media, i)
+
+    try:
+        with pytest.raises(DownloadCancelled):
+            probe_key(widevine(BAD), init, fragment, 4)
+    finally:
+        DOWNLOAD_CANCELLED.clear()
+    assert list(probe_config.iterdir()) == []
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        server: Any = self.server
+        with server.lock:
+            server.requests.append(self.path)
+        file = server.root / self.path.lstrip("/")
+        if self.path in server.routes:
+            body = server.routes[self.path]
+        elif file.is_file():
+            body = file.read_bytes()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+@pytest.fixture
+def server(media: Path) -> Any:
+    srv: Any = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv.lock = threading.Lock()
+    srv.requests = []
+    srv.root = media
+    srv.routes = {}
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    yield srv
+    srv.shutdown()
+    thread.join(timeout=5)
+
+
+def mpd(srv: Any) -> str:
+    return f"""<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">
+  <BaseURL>http://127.0.0.1:{srv.server_address[1]}/</BaseURL>
+  <Period id="0">
+    <AdaptationSet contentType="video" mimeType="video/mp4" lang="en">
+      <Representation id="v0" codecs="avc1.64000c" bandwidth="266268" width="320" height="180">
+        <SegmentTemplate timescale="12288" initialization="init.mp4" media="seg_$Number$.m4s" startNumber="1">
+          <SegmentTimeline><S t="0" d="24576" r="{SEGMENTS - 1}"/></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"""
+
+
+ALL = ["/init.mp4", *(f"/seg_{i}.m4s" for i in range(1, SEGMENTS + 1))]
+PROBED = ["/init.mp4", "/seg_1.m4s", "/seg_2.m4s", "/seg_3.m4s"]  # the clear lead and the first encrypted fragment
+
+
+def download(srv: Any, tmp_path: Path, vaults: Vaults, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[list[str]]]:
+    """Download the track with a vault-first licence, the CDM answering with the right key; return the output
+    and the server requests made before each licence call."""
+    monkeypatch.setattr(key_probe, "PROBE_HOOK", partial(settle, resolver(vaults, tag="SVC")))
+    track = DASH.from_text(mpd(srv), url=f"http://127.0.0.1:{srv.server_address[1]}/m.mpd").to_tracks("en").videos[0]
+    track.drm = [Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]))]
+    seen: list[list[str]] = []
+
+    def licence(drm: Widevine, track_kid: UUID | None = None) -> None:
+        with srv.lock:
+            seen.append(list(srv.requests))
+        key, _ = vaults.get_key(KID)
+        drm.content_keys[KID] = key or KEY
+
+    ctx = DownloadContext(
+        save_path=tmp_path / "out.mp4",
+        save_dir=tmp_path / "v0_segments",
+        progress=partial(lambda **kw: None),
+        license_widevine=licence,
+    )
+    DASH.download_track(track, ctx)
+    return ctx.save_path, seen
+
+
+@pytest.mark.parametrize("decrypt_segments", [False, True], ids=["whole-file", "decrypt_segments"])
+def test_bad_vault_key_is_replaced_before_the_bulk_download(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decrypt_segments: bool
+) -> None:
+    monkeypatch.setattr(config, "decrypt_segments", decrypt_segments)
+    local = SQLite("local", tmp_path / "local.db")
+    poisoned = Remote("poisoned", tmp_path / "poisoned.db")
+    poisoned.add_key("SVC", KID, BAD)
+    vaults = Vaults("SVC")
+    vaults.vaults = [local, poisoned]
+
+    out, seen = download(server, tmp_path, vaults, monkeypatch)
+    vaults.wait_writes()
+
+    # the licence step, then the fallback after the probe failed, with nothing past the probed fragment fetched
+    assert seen == [["/init.mp4"], PROBED]
+    assert local.is_bad_key(KID, BAD)
+    assert local.get_key(KID, "SVC") == KEY  # the CDM key went to the local vault
+    assert sorted(set(server.requests)) == sorted(ALL)
+    assert real_ffmpeg_errors(out) == ""
+    assert ffmpeg_decodes(out, video=True)
+
+
+def test_bad_vault_key_with_no_other_source_stops_before_the_bulk_download(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    poisoned = Remote("poisoned", tmp_path / "poisoned.db")
+    poisoned.add_key("SVC", KID, BAD)
+    vaults = Vaults("SVC")
+    vaults.vaults = [poisoned]  # no local vault keeps the flag, so the licence gets the same pair again
+
+    with pytest.raises(ValueError, match="no other source"):
+        download(server, tmp_path, vaults, monkeypatch)
+
+    assert server.requests == PROBED  # the re-probe reuses the fetched fragments
+    assert not (tmp_path / "out.mp4").exists()
+
+
+def test_valid_vault_key_passes_and_the_download_proceeds(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = SQLite("local", tmp_path / "local.db")
+    good = Remote("good", tmp_path / "good.db")
+    good.add_key("SVC", KID, KEY)
+    vaults = Vaults("SVC")
+    vaults.vaults = [local, good]
+
+    out, seen = download(server, tmp_path, vaults, monkeypatch)
+
+    assert len(seen) == 1  # no licence after the probe
+    assert not local.is_bad_key(KID, KEY)
+    assert sorted(set(server.requests)) == sorted(ALL)
+    assert real_ffmpeg_errors(out) == ""
+
+
+def test_off_by_default_runs_no_probe(server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "verify_keys_before_download", False)
+    poisoned = Remote("poisoned", tmp_path / "poisoned.db")
+    poisoned.add_key("SVC", KID, BAD)
+    vaults = Vaults("SVC")
+    vaults.vaults = [poisoned]
+
+    out, seen = download(server, tmp_path, vaults, monkeypatch)
+
+    assert len(seen) == 1
+    assert server.requests.count("/seg_3.m4s") == 1  # fetched only by the bulk download
+    assert real_ffmpeg_errors(out) != ""  # the post-download check, not run here, is what catches it
+
+
+def test_settle_ignores_licence_keys_and_inconclusive_probes() -> None:
+    keys = resolver(tag="SVC")
+    calls: list[str] = []
+
+    def probe() -> Probe:
+        calls.append("probe")
+        return Probe(Verdict.FAILED, frozenset({KID}))
+
+    settle(keys, widevine(BAD), None, KID, probe)  # a key from no vault: the licence is trusted
+    assert calls == []
+
+    poisoned = MemoryVault(local=False, name="poisoned")
+    vaults = keys.vaults
+    vaults.supplied(KID, BAD, poisoned)
+    settle(keys, widevine(BAD), None, KID, lambda: INCONCLUSIVE)
+    assert vaults.source_of(KID, BAD) is poisoned  # an inconclusive probe flags nothing
+
+
+def test_hls_probes_its_init_and_segment_requests_before_the_download(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = f"http://127.0.0.1:{server.server_address[1]}/"
+    playlist = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:2", '#EXT-X-MAP:URI="init.mp4"']
+    for i in range(1, SEGMENTS + 1):
+        playlist += ["#EXTINF:2.0,", f"seg_{i}.m4s"]
+    playlist.append("#EXT-X-ENDLIST")
+    server.routes = {"/v.m3u8": "\n".join(playlist).encode()}
+
+    class Probed(Exception):
+        pass
+
+    def preflight(drm: Any, licence: Any, track_kid: Any, init: Any, urls: Any, session: Any) -> None:
+        assert init() == (server.root / "init.mp4").read_bytes()
+        assert [u["url"] for u in urls] == [f"{base}seg_{i}.m4s" for i in range(1, SEGMENTS + 1)]
+        raise Probed
+
+    monkeypatch.setattr(key_probe, "preflight", preflight)
+    track = Video(url=f"{base}v.m3u8", language="en", descriptor=Video.Descriptor.HLS, codec=Video.Codec.AVC)
+    ctx = DownloadContext(
+        save_path=tmp_path / "out.mp4", save_dir=tmp_path / "seg", progress=partial(lambda **kw: None)
+    )
+
+    with pytest.raises(Probed):
+        HLS.download_track(track, ctx)
+    assert not any(path.startswith("/seg_") for path in server.requests)

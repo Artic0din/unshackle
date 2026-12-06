@@ -265,3 +265,23 @@ decrypted segments, and the next download reuses them when it has the same conte
 ```yaml
 decrypt_segments: true
 ```
+
+## `verify_keys_before_download`
+
+- **Type:** `bool` &nbsp;·&nbsp; **Default:** `false`
+
+Checks a content key that a key vault gave on one encrypted fragment before the rest of the
+track downloads. After the licence step, a DASH track, or an HLS track with one init segment, downloads
+its init segment and up to 4 of its first media segments. unshackle decrypts the first one that
+holds encrypted samples and FFmpeg decodes it. A segment of a clear lead never counts as a pass:
+when none of those segments is encrypted, the check gives no verdict and the download goes on.
+
+A content key that fails is flagged as in the [decode check](../../guide/vaults.md), and the
+remaining vaults and then the CDM are asked for the content key before the download starts. This
+also protects [`decrypt_segments`](#decrypt_segments), which keeps no ciphertext to retry with.
+Content keys from a licence are not checked here. The check after the download still runs.
+The check needs FFmpeg; without it, or when a segment cannot be fetched or decrypted, nothing is checked.
+
+```yaml
+verify_keys_before_download: true
+```

@@ -29,7 +29,7 @@ from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY, AnyTrack
 from unshackle.core.downloaders.ranges import Mode, range_answer
-from unshackle.core.drm import DRM_T, ClearKeyCENC, PlayReady, Widevine
+from unshackle.core.drm import DRM_T, ClearKeyCENC, PlayReady, Widevine, key_probe
 from unshackle.core.drm.cenc import COMMON_ID, PLACEHOLDER_KIDS, PLAYREADY_ID, common_pssh_kids
 from unshackle.core.drm.segment_decrypt import SegmentPool, can_use, make_decrypter
 from unshackle.core.drm.verify import has_encrypted_entry, has_encrypted_sample_entry, walk
@@ -699,6 +699,9 @@ class DASH:
         if DOWNLOAD_LICENCE_ONLY.is_set():
             progress(downloaded="[yellow]SKIPPED")
             return
+
+        probe_urls = [{"url": url, "headers": {"Range": f"bytes={r}"} if r else {}} for url, r in segments]
+        key_probe.preflight(drm, ctx.license_widevine, track_kid, lambda: init_data, probe_urls, session)
 
         progress(total=len(segments))
 

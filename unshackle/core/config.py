@@ -260,6 +260,7 @@ class Config:
             self.decryption = decryption_cfg or "shaka"
         self.decrypt_segments: bool = bool(kwargs.get("decrypt_segments", False))
         self.merge_segments: bool = bool(kwargs.get("merge_segments", False))
+        self.verify_keys_before_download: bool = bool(kwargs.get("verify_keys_before_download", False))
 
         self.theme: str = kwargs.get("theme") or "default"
         self.wide_output: bool = kwargs.get("wide_output", False)

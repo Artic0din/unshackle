@@ -31,7 +31,7 @@ from unshackle.core import binaries
 from unshackle.core.cdm.detect import cdm_type_stub, is_playready_cdm, is_widevine_cdm
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY, AnyTrack
-from unshackle.core.drm import DRM_T, ClearKey, CustomDRM, PlayReady, Widevine
+from unshackle.core.drm import DRM_T, ClearKey, CustomDRM, PlayReady, Widevine, key_probe
 from unshackle.core.drm.cenc import (
     PLACEHOLDER_KIDS,
     PLAYREADY_ID,
@@ -742,6 +742,16 @@ class HLS:
             )
 
         track.data["hls"]["segment_durations"] = segment_durations
+
+        if single_init and (first_init := wanted_segments[0].init_section):
+            key_probe.preflight(
+                session_drm,
+                license_widevine,
+                None,
+                lambda: HLS.fetch_init_section(session, first_init, 0)[0],
+                urls,
+                session,
+            )
 
         segment_save_dir = save_dir / "segments"
 

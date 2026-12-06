@@ -15,7 +15,7 @@ from unshackle.core import binaries, console, plugins, process_exit
 from unshackle.core import session as http_session
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY, RunCancel
-from unshackle.core.drm import verify
+from unshackle.core.drm import key_probe, verify
 from unshackle.core.providers import anilist
 from unshackle.core.proxies.proxy import CATALOGUES
 from unshackle.core.update_checker import UpdateChecker
@@ -103,8 +103,9 @@ def no_filename_replacements(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def no_dl_run_state(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start without the decrypt hook and the licence-only flag that a dl run of an earlier test leaves set."""
+    """Start without the decrypt and key probe hooks and the licence-only flag that a dl run of an earlier test leaves set."""
     monkeypatch.setattr(verify, "DECRYPT_HOOK", None)
+    monkeypatch.setattr(key_probe, "PROBE_HOOK", None)
     DOWNLOAD_LICENCE_ONLY.clear()
 
 
