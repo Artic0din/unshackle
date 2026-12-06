@@ -55,7 +55,7 @@ The download stops with an error instead of writing noise when no ciphertext is 
 
 Per-segment decryption gives up the retry. With `decrypt_segments` on, and always with a plugin that decrypts each segment, the plaintext replaces each segment as it arrives, so no ciphertext is left. A failed decode then flags the pair and stops the download. The next run skips the flagged pair.
 
-With [`verify_keys_before_download`](../reference/configuration/drm.md#verify_keys_before_download) on, a vault content key is also checked on one encrypted segment before the rest of a DASH or HLS track downloads. A content key that fails is flagged and replaced from the remaining vaults or the CDM at once, so neither the download nor the ciphertext of `decrypt_segments` is lost to it.
+With [`verify_keys_before_download`](../reference/configuration/drm.md#verify_keys_before_download) on, a vault content key is also checked on one encrypted segment before the rest of a DASH or HLS track downloads. A content key that fails is flagged and replaced from the remaining vaults or the CDM at once, so neither the download nor the ciphertext of `decrypt_segments` is lost to it. On a FairPlay-only track that the FairPlay bridge licensed, a licence content key is checked the same way, and one that fails is flagged and stops the track before its download.
 
 unshackle copies a content key from one vault to the others only after this check passes, so a content key that fails the check does not spread. Without FFmpeg, a content key from a vault is not copied at all. To see or clear the flags, open the SQLite file and read or delete rows in `bad_keys`.
 

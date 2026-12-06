@@ -63,6 +63,16 @@ def needs_no_cdm_system(tracks: list[AnyTrack]) -> bool:
     )
 
 
+def licence_key_refusal(drm: Any, kid: UUID, track: str | None = None) -> click.ClickException:
+    """The coded DRM error that stops a track whose licence content key of ``kid`` does not decrypt it."""
+    name = drm.label if isinstance(drm, CustomDRM) else "licence"
+    where = f"track {track}" if track else "the track"
+    return coded(
+        click.ClickException(f"The {name} content key of KID {kid.hex} does not decrypt {where}"),
+        APIErrorCode.DRM_ERROR,
+    )
+
+
 def truncate_pssh_for_display(pssh_string: str, drm_type: str) -> str:
     """Truncate PSSH string for display when not in debug mode."""
     if logging.root.level == logging.DEBUG or not pssh_string:
@@ -272,13 +282,7 @@ class ContentKeyResolver:
         def refuse(kid: UUID) -> None:
             """Delete the output and stop the track for the content key of ``kid``."""
             path.unlink(missing_ok=True)
-            name = drm.label if isinstance(drm, CustomDRM) else "licence"
-            raise coded(
-                click.ClickException(
-                    f"The {name} content key of KID {kid.hex} does not decrypt track {getattr(track, 'id', path.name)}"
-                ),
-                APIErrorCode.DRM_ERROR,
-            )
+            raise licence_key_refusal(drm, kid, getattr(track, "id", path.name))
 
         def refuse_bad_licence_keys() -> set[UUID]:
             """Stop a bridged or locally licensed plugin track whose licence key does not decode; flag the pair.

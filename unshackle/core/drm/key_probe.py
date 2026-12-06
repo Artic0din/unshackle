@@ -4,8 +4,9 @@
 ``decrypt_segments`` no ciphertext is left to retry with. With ``verify_keys_before_download`` on, the
 DASH and HLS steps call ``preflight`` after the licence step: it fetches the init segment's first
 media fragments, decrypts the first one that holds encrypted samples, and decodes it with FFmpeg.
-A wrong vault key is flagged and replaced before any other segment downloads. A clear fragment
-never counts as a pass. A pass is not proof, so the post-download check still runs unchanged.
+A wrong vault key is flagged and replaced before any other segment downloads, and a wrong licence key of
+a bridged track is flagged and stops the track. A clear fragment never counts as a pass. A pass is not
+proof, so the post-download check still runs unchanged.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from uuid import UUID
 from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
-from unshackle.core.drm import ClearKeyCENC, PlayReady, Widevine, needs_decode_check
+from unshackle.core.drm import ClearKeyCENC, PlayReady, Widevine, needs_decode_check, real_kids
 from unshackle.core.drm.verify import SENC, kid_windows, senc_protects_samples, walk
 from unshackle.core.utils.subprocess import ffmpeg_decodes
 
@@ -117,13 +118,19 @@ def settle(
 ) -> None:
     """Probe the vault content keys of ``drm`` and replace each one the probe fails, before the download.
 
-    Only a KID whose content key a vault (or the server's vault) gave is judged; a licence key is
-    trusted as ``decrypt_verified`` trusts it. A failed pair is flagged like a failed post-download check,
-    then the licence runs again, so the request reaches the remaining vaults and then the CDM. A key from
-    another vault is probed in its turn. ``Vaults.relicensed`` raises when the same pair comes back from
-    its vault, which stops the track before its download.
+    A KID whose content key a vault (or the server's vault) gave is judged, and on a ``needs_decode_check``
+    DRM a licence key too; any other licence key is trusted as ``decrypt_verified`` trusts it. A failed
+    vault pair is flagged like a failed post-download check, then the licence runs again, so the request
+    reaches the remaining vaults and then the CDM. A key from another vault is probed in its turn.
+    ``Vaults.relicensed`` raises when the same pair comes back from its vault, which stops the track before
+    its download. As in ``decrypt_verified``, the vault keys of a failed fragment are judged first: a licence
+    key is judged only by a failed fragment that no vault key encrypts, and then its pair is flagged and the
+    track stops with the error ``decrypt_verified`` raises.
     """
+    from unshackle.core.drm.key_resolution import licence_key_refusal
+
     vaults = resolver.vaults
+    bridged = needs_decode_check(drm)
     remote = 1 if resolver.source and resolver.source.key_arrival.needs_no_cdm else 0
     returned: set[tuple[UUID, str]] = set()  # flagged pairs a licence gave again, as decrypt_verified keeps them
     for _ in range((len(vaults) + remote) * len(vaults.tags) + 1):
@@ -133,17 +140,22 @@ def settle(
         judged: dict[UUID, KeySource] = {}
         if not bad:
             sourced = {kid: source for kid, key in keys.items() if (source := vaults.source_of(kid, key)) is not None}
-            if not sourced:
+            licensed = [kid for kid in real_kids(drm) if kid in keys and kid not in sourced] if bridged else []
+            if not sourced and not licensed:
                 return
             result = probe()
+            if result.verdict is not Verdict.FAILED:
+                return
             judged = {kid: source for kid, source in sourced.items() if kid in result.kids}
-            if result.verdict is not Verdict.FAILED or not judged:
+            if not judged:
+                if failed := [kid for kid in licensed if kid in result.kids]:
+                    for kid in failed:
+                        vaults.flag_bad_key(kid, drop(resolver, keys, kid), licence=True)
+                    raise licence_key_refusal(drm, failed[0])
                 return
             bad = {kid: keys[kid] for kid in judged}
         for kid, key in bad.items():
-            keys.pop(kid)
-            if resolver.LICENSE_KEY_CACHE.get(kid) == key:
-                resolver.LICENSE_KEY_CACHE.pop(kid)
+            drop(resolver, keys, kid)
             if kid in judged:
                 log.warning(f"{key} from {judged[kid].name} failed the pre-download check, trying other sources")
                 vaults.flag_bad_key(kid, key)
@@ -154,8 +166,16 @@ def settle(
             if kid != track_kid and kid not in drm.content_keys:
                 licence(drm, track_kid=kid)
         returned.update((kid, key) for kid, key in bad.items() if drm.content_keys.get(kid) == key)
-        vaults.relicensed(bad, drm.content_keys, judged, store=not needs_decode_check(drm))
+        vaults.relicensed(bad, drm.content_keys, judged, store=not bridged)
     raise ValueError("No vault or CDM produced a content key that decrypts the track")
+
+
+def drop(resolver: ContentKeyResolver, keys: dict[UUID, str], kid: UUID) -> str:
+    """Take the content key of ``kid`` off the DRM and out of the run cache; return it."""
+    key = keys.pop(kid)
+    if resolver.LICENSE_KEY_CACHE.get(kid) == key:
+        resolver.LICENSE_KEY_CACHE.pop(kid)
+    return key
 
 
 def preflight(
