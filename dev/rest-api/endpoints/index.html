@@ -4931,8 +4931,8 @@ answers the prompt within 10 minutes.</p>
 without a restart. A later change of the <a href="#post-apispeed-limit">global speed limit</a> leaves the job's
 own limit alone. Needs <code>admin: true</code> on the API key or the <code>api_secret</code> itself.</p>
 <p><code>speed_limit</code> is bytes/sec as a number, or a size such as <code>500k</code>, <code>5M</code> or <code>1.5G</code> (bytes, not bits).
-<code>0</code> or <code>null</code> removes the job's cap. Every transfer in the job's worker follows the change, except
-segments a multiprocess batch already handed to its child processes, which keep the cap they started with.</p>
+<code>0</code> or <code>null</code> removes the job's cap. Every transfer in the job's worker follows the change, including the
+child processes of a multiprocess segment batch, which split the cap between them.</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="14:2"><input checked="checked" id="__tabbed_14_1" name="__tabbed_14" type="radio" /><input id="__tabbed_14_2" name="__tabbed_14" type="radio" /><div class="tabbed-labels"><label for="__tabbed_14_1">Request</label><label for="__tabbed_14_2">Response <code>200</code></label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
