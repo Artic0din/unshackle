@@ -44,7 +44,8 @@ def entry(instream_id: str, language: str | None) -> dict[str, Any]:
         (" 1 = lang:eng ; 2 = lang:spa ; ", [entry("SERVICE1", "en"), entry("SERVICE2", "es")]),
         ("1=war:1", [entry("SERVICE1", None)]),
         ("1=lang:und", [entry("SERVICE1", None)]),
-        ("1=lang:not a tag", [entry("SERVICE1", None)]),
+        ("1=lang:UND", [entry("SERVICE1", None)]),
+        ("eng;;spa", [entry("SERVICE1", "en"), entry("SERVICE3", "es")]),
     ],
 )
 def test_cea708_values(value: str, expected: list[dict[str, Any]]) -> None:
@@ -68,13 +69,16 @@ def test_cea608_values(value: str, expected: list[dict[str, Any]]) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["CC5=eng", "CC0=eng", "0=eng", "SERVICE1=eng", "x=eng", "=eng", "", ";;"],
+    ["CC5=eng", "CC0=eng", "0=eng", "SERVICE1=eng", "x=eng", "=eng", "CC1=", "CC1=not a tag", "", ";;"],
 )
 def test_cea608_malformed_entries_skipped(value: str) -> None:
     assert captions(accessibility(CEA608, value)) == []
 
 
-@pytest.mark.parametrize("value", ["64=eng", "0=lang:eng", "SERVICE64=eng", "CC1=eng", "abc=lang:eng"])
+@pytest.mark.parametrize(
+    "value",
+    ["64=eng", "0=lang:eng", "SERVICE64=eng", "CC1=eng", "abc=lang:eng", "1=lang:not a tag", "9" * 5000 + "=eng"],
+)
 def test_cea708_malformed_entries_skipped(value: str) -> None:
     assert captions(accessibility(CEA708, value)) == []
 

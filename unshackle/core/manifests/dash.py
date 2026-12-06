@@ -1513,22 +1513,34 @@ class DASH:
             if not scheme:
                 continue
             prefix, last = scheme
-            entries = [e.strip() for e in (descriptor.get("value") or "").split(";") if e.strip()]
-            for position, item in enumerate(entries, start=1):
+            for position, raw in enumerate((descriptor.get("value") or "").split(";"), start=1):
+                item = raw.strip()
+                if not item:
+                    continue
                 channel, sep, params = (part.strip() for part in item.partition("="))
                 if not sep:
                     channel, params = str(position), item
                     if not tag_is_valid(params):
                         continue
+                elif not params:
+                    continue
                 digits = channel.upper().removeprefix(prefix)
-                if not digits.isdecimal() or not 1 <= int(digits) <= last:
+                if not (digits.isascii() and digits.isdigit() and len(digits) <= 2) or not 1 <= int(digits) <= last:
                     continue
                 language = None
+                invalid_lang = False
                 for param in params.split(","):
                     key, _, val = (x.strip() for x in param.rpartition(":"))
-                    if key in ("", "lang") and tag_is_valid(val) and not val.startswith("und"):
-                        language = str(Language.get(val))
+                    if key.lower() in ("", "lang"):
+                        if not tag_is_valid(val):
+                            invalid_lang = True
+                            continue
+                        if not val.lower().startswith("und"):
+                            language = str(Language.get(val))
+                        invalid_lang = False
                         break
+                if invalid_lang and language is None:
+                    continue
                 instream_id = f"{prefix}{int(digits)}"
                 captions.setdefault(
                     instream_id,
