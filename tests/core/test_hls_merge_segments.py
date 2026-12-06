@@ -5,6 +5,7 @@ terminal moves the cursor out from under rich, which leaves an orphaned copy of 
 on screen. Real trigger: ffmpeg refuses DTS-UHD audio with "Cannot map stream #0:0".
 """
 
+import json
 import os
 import struct
 import subprocess
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from unshackle.core import binaries
 from unshackle.core.manifests.hls import HLS
 
 FFMPEG_ERROR = "[out#0/mp4 @ 0x0] Cannot map stream #0:0 - unsupported type."
@@ -506,3 +508,130 @@ def test_muxed_spans_that_reorder_identical_trak_boxes_still_byte_concatenate(
 
     assert HLS.merge_segments(segments=spans, save_path=save_path) == len(expected)
     assert save_path.read_bytes() == expected
+
+
+needs_ffmpeg = pytest.mark.skipif(
+    binaries.FFMPEG is None or binaries.FFProbe is None, reason="requires ffmpeg and ffprobe"
+)
+ENCODER = {
+    "libx264": ("-x264-params", "keyint=10:min-keyint=10:scenecut=0"),
+    "libx265": ("-tag:v", "hvc1", "-x265-params", "keyint=10:min-keyint=10:scenecut=0:log-level=error"),
+}
+
+
+def encoded(path: Path, codec: str, size: str, timescale: int, *, audio: bool = False) -> Path:
+    """1 s of 10 fps `codec` video at `size` in fragmented MP4, its video track on `timescale`, after AAC when `audio`."""
+    path.parent.mkdir(exist_ok=True)
+    subprocess.run(
+        [
+            *(str(binaries.FFMPEG), "-nostdin", "-v", "error"),
+            *(("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1") if audio else ()),
+            *("-f", "lavfi", "-i", f"testsrc2=size={size}:rate=10:duration=1"),
+            *(("-map", "0:a", "-map", "1:v", "-c:a", "aac") if audio else ()),
+            *("-c:v", codec, "-preset", "veryfast", "-pix_fmt", "yuv420p", *ENCODER[codec]),
+            *("-video_track_timescale", str(timescale)),
+            *("-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(path)),
+        ],
+        check=True,
+    )
+    return path
+
+
+def frames(path: Path) -> tuple[str, list[tuple[float, int, int]]]:
+    """The errors FFmpeg prints decoding `path`, and each decoded video frame's time from the first, width and height."""
+    errors = subprocess.run(
+        [str(binaries.FFMPEG), "-nostdin", "-v", "error", "-i", str(path), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    probe = subprocess.run(
+        [str(binaries.FFProbe), "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time,width,height"]
+        + ["-of", "json", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    found = sorted((float(f["pts_time"]), f["width"], f["height"]) for f in json.loads(probe)["frames"])
+    return errors, [(round(t - found[0][0], 3), width, height) for t, width, height in found]
+
+
+def counted_ffmpeg_runs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The arguments of each FFmpeg run merge_segments makes, which still run."""
+    runs: list[list[str]] = []
+    run = subprocess.run
+
+    def record(args, **kwargs):
+        runs.append([str(arg) for arg in args])
+        return run(args, **kwargs)
+
+    monkeypatch.setattr("unshackle.core.manifests.hls.subprocess.run", record)
+    return runs
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("audio", [False, True], ids=["video", "muxed"])
+def test_inputs_on_different_timescales_keep_every_frame_time(tmp_path: Path, audio: bool) -> None:
+    """The concat demuxer times later inputs in the first one's time base, so 1/10000 frames landed near 0.7 s (#162)."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        encoded(store / "0.mp4", "libx264", "160x90", 90_000, audio=audio),
+        encoded(store / "1.mp4", "libx264", "160x90", 10_000, audio=audio),
+    ]
+    save_path = tmp_path / "Video.mp4"
+
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
+    assert list(tmp_path.iterdir()) == [save_path]
+
+
+@needs_ffmpeg
+def test_hvc1_inputs_with_different_parameter_sets_decode_at_their_own_size(tmp_path: Path) -> None:
+    """hvc1 keeps parameter sets in the stsd, of which the concat keeps the first, so 320x180 decoded at 160x90 (#162)."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        encoded(store / "0.mp4", "libx265", "160x90", 90_000),
+        encoded(store / "1.mp4", "libx265", "320x180", 90_000),
+    ]
+    save_path = tmp_path / "Video.mp4"
+
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert frames(save_path) == ("", [(k / 10, *((160, 90) if k < 10 else (320, 180))) for k in range(20)])
+    assert list(tmp_path.iterdir()) == [save_path]
+
+
+@needs_ffmpeg
+def test_inputs_of_one_timescale_and_hevc_configuration_concat_in_one_ffmpeg_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "Video_segments"
+    spans = [encoded(store / f"{i}.mp4", "libx265", "160x90", 90_000) for i in range(2)]
+    runs = counted_ffmpeg_runs(monkeypatch)
+    save_path = tmp_path / "Video.mp4"
+
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert len(runs) == 1 and "concat" in runs[0]
+    assert b"hvc1" in save_path.read_bytes()
+    assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
+
+
+@pytest.mark.parametrize("failure", FFMPEG_FAILURES, ids=["exit-code", "timeout", "os-error"])
+def test_a_failed_remux_of_inputs_on_different_timescales_names_ffmpeg_and_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    store = tmp_path / "Video_segments"
+    spans = [
+        muxed_init(store / f"{i}.mp4", [trak(1, timescale)], [trex(1, 1000)], b"one")
+        for i, timescale in enumerate((90_000, 10_000))
+    ]
+    ffmpeg_fails(monkeypatch, failure)
+    save_path = tmp_path / "Video.mp4"
+
+    with pytest.raises(RuntimeError, match="FFmpeg") as error:
+        HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert error.value.__cause__ is failure
+    assert [path.name for path in tmp_path.iterdir()] == ["Video_segments"]
