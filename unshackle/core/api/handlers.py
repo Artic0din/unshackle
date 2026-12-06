@@ -2097,6 +2097,7 @@ def dashboard_status() -> dict[str, Any]:
         "session_ttl": store.ttl,
         "jobs": dict(jobs),
         "draining": store.draining,
+        **speed_limits(),
     }
 
 
@@ -2686,6 +2687,66 @@ async def download_job_input_handler(
     if not manager.submit_input(job, str(response_text)):
         raise APIError(APIErrorCode.CONFLICT, "No prompt pending for this job", details={"job_id": job_id})
     return web.json_response({"status": "accepted"})
+
+
+def requested_speed_limit(data: dict[str, Any]) -> float | None:
+    """A request's ``speed_limit`` in bytes/sec: a number, a size such as ``"5M"``, or ``0``/``null`` for no cap."""
+    from unshackle.core.downloaders import parse_speed_limit
+
+    if "speed_limit" not in data:
+        raise APIError(APIErrorCode.INVALID_INPUT, "Missing required field: speed_limit")
+    value = data["speed_limit"]
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, type(None))):
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, "speed_limit must be a number, a size such as 5M, or null")
+    try:
+        return parse_speed_limit(value)
+    except ValueError as e:
+        raise APIError(APIErrorCode.INVALID_PARAMETERS, str(e)) from None
+
+
+def speed_limits() -> dict[str, float | None]:
+    """Serve's global speed limit and the share of it that each job slot gets, in bytes/sec; None for no cap."""
+    from unshackle.core.api.download_manager import get_download_manager
+    from unshackle.core.downloaders import parse_speed_limit
+
+    return {
+        "global_speed_limit": parse_speed_limit(config.serve.get("global_speed_limit")),
+        "job_speed_limit": get_download_manager().worker_speed_limit(),
+    }
+
+
+async def speed_limit_handler(request: web.Request | None = None) -> web.Response:
+    """Answer the read of serve's global speed limit."""
+    return web.json_response(speed_limits())
+
+
+async def set_speed_limit_handler(data: dict[str, Any], request: web.Request | None = None) -> web.Response:
+    """Change serve's global speed limit; running jobs without their own limit take their new share at once."""
+    from unshackle.core.api.download_manager import get_download_manager
+
+    get_download_manager().set_global_speed_limit(requested_speed_limit(data))
+    return web.json_response(speed_limits())
+
+
+async def set_job_speed_limit_handler(
+    data: dict[str, Any], job_id: str, request: web.Request | None = None
+) -> web.Response:
+    """Give a queued or running job its own speed limit; a running job's worker takes it at once."""
+    from unshackle.core.api.download_manager import TERMINAL_STATUSES, get_download_manager
+
+    rate = requested_speed_limit(data)
+    manager = get_download_manager()
+    job = manager.get_job(job_id)
+    if job is None:
+        raise APIError(APIErrorCode.JOB_NOT_FOUND, "Job not found", details={"job_id": job_id})
+    if job.status in TERMINAL_STATUSES:
+        raise APIError(
+            APIErrorCode.CONFLICT,
+            "Only a queued or running job takes a speed limit",
+            details={"job_id": job_id, "status": job.status.value},
+        )
+    manager.set_job_speed_limit(job, rate)
+    return web.json_response({"job_id": job_id, "speed_limit": rate})
 
 
 CONFIG_SECRET_KEY_RE = re.compile(

@@ -153,6 +153,22 @@ def cdm_entry_names_device(entry: Any, profile: str | None = None) -> bool:
     return bool(systems or entry.get(profile) or entry.get("default"))
 
 
+NFO_KEYS = ("enabled", "tvshow_nfo", "artwork")
+
+
+def nfo_settings(raw: Any) -> dict[str, bool]:
+    """The ``nfo`` config section with every key present, each off unless set; exits naming a bad key or value."""
+    raw = {} if raw is None else raw
+    if not isinstance(raw, dict):
+        raise SystemExit(f"ERROR: nfo must be a mapping, not {raw!r}")
+    for key, value in raw.items():
+        if key not in NFO_KEYS:
+            raise SystemExit(f"ERROR: nfo.{key} is not an option, use {', '.join(NFO_KEYS)}")
+        if not isinstance(value, bool):
+            raise SystemExit(f"ERROR: nfo.{key} must be true or false, not {value!r}")
+    return {key: raw.get(key, False) for key in NFO_KEYS}
+
+
 class Config:
     class _Directories:
         # default directories, do not modify here, set via config
@@ -306,6 +322,7 @@ class Config:
                 f"ERROR: existing_file_policy must be one of {', '.join(EXISTING_FILE_POLICIES)}, "
                 f"not {self.existing_file_policy!r}"
             )
+        self.nfo: dict[str, bool] = nfo_settings(kwargs.get("nfo"))
         self.output_template: dict = kwargs.get("output_template") or {}
         folder_cfg = self.output_template.pop("folder", "")
         self.folder_template: str = ""

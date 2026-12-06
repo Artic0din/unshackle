@@ -413,7 +413,9 @@ def test_hls_plugin_decrypts_every_segment_once(server, tmp_path, monkeypatch, e
         HLS,
         "merge_segments",
         staticmethod(
-            lambda segments, save_path, progress=None: save_path.write_bytes(b"".join(map(Path.read_bytes, segments)))
+            lambda segments, save_path, progress=None, durations=None: save_path.write_bytes(
+                b"".join(map(Path.read_bytes, segments))
+            )
         ),
     )
     runs: list[bytes] = []
