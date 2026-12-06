@@ -7,6 +7,9 @@ from uuid import UUID
 
 from unshackle.core.vault import Vault, is_null_key
 
+# a row of table alias `t` whose pair is not flagged; a flagged generic row stays in its table for the other services
+UNFLAGGED = "NOT EXISTS (SELECT 1 FROM `bad_keys` b WHERE b.`kid` = t.`kid` AND b.`key_` = t.`key_`)"
+
 
 class SQLite(Vault):
     """Key Vault using a locally-accessed sqlite DB file."""
@@ -50,11 +53,12 @@ class SQLite(Vault):
         if not table:
             return None
 
+        self.create_bad_keys_table()
         conn = self.conn_factory.get()
         cursor = conn.cursor()
 
         try:
-            cursor.execute(f"SELECT `kid`, `key_` FROM `{table}` WHERE `key_`!=?", ("0" * 32,))
+            cursor.execute(f"SELECT `kid`, `key_` FROM `{table}` t WHERE `key_`!=? AND {UNFLAGGED}", ("0" * 32,))
             yield from cursor.fetchall()
         finally:
             cursor.close()
@@ -134,7 +138,9 @@ class SQLite(Vault):
                 batch = kid_list[i : i + batch_size]
                 placeholders = ",".join(["?"] * len(batch))
                 try:
-                    cursor.execute(f"SELECT kid FROM `{service}` WHERE kid IN ({placeholders})", batch)
+                    cursor.execute(
+                        f"SELECT kid FROM `{service}` t WHERE kid IN ({placeholders}) AND {UNFLAGGED}", batch
+                    )
                     existing_kids.update(row[0].lower() for row in cursor.fetchall())
                     i += batch_size
                 except sqlite3.OperationalError as e:

@@ -477,7 +477,8 @@ def test_flag_on_a_read_only_vault_keeps_its_rows(tmp_path: Path) -> None:
     ro.flag_bad_key("SVC", KID, BAD, "poisoned")
     assert ro.is_bad_key(KID, BAD)
     assert ro.get_key(KID, "SVC") is None  # the lookup still skips the flagged pair
-    assert list(ro.get_keys("SVC")) == [(KID.hex, BAD)]  # but the row itself is untouched
+    assert list(ro.get_keys("SVC")) == []  # nor does kv copy or export
+    assert ro.conn_factory.get().execute("SELECT kid, key_ FROM SVC").fetchall() == [(KID.hex, BAD)]  # the row stays
 
 
 def test_flag_moves_the_row_and_blocks_it_coming_back(tmp_path: Path) -> None:

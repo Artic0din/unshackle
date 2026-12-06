@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -65,7 +66,8 @@ def vaults_of(*loaded: Vault, service: str = "SVC") -> Vaults:
 
 
 def generic_rows(vault: SQLite) -> list[tuple[str, str]]:
-    return list(vault.get_keys("generic") or ())
+    """The rows of the generic table, flagged ones included."""
+    return vault.conn_factory.get().execute("SELECT kid, key_ FROM generic").fetchall()
 
 
 @pytest.mark.parametrize("service", ["EXAMPLE", "OTHER"])
@@ -274,3 +276,23 @@ def test_a_bad_service_key_and_a_bad_generic_key_in_one_vault_leave_a_pass_for_t
 
     assert drm.decrypted_with == [{KID: BAD}, {KID: OWN}, {KID: GOOD}]
     assert path.read_bytes() == b"plain:" + GOOD.encode()
+
+
+def test_kv_copy_leaves_out_a_flagged_generic_key(tmp_path: Path) -> None:
+    source = SQLite("source", tmp_path / "source.db")
+    source.add_key("generic", KID, BAD)
+    vaults_of(source).flag_bad_key(KID, BAD)
+    backup = SQLite("backup", tmp_path / "backup.db")
+
+    kv_module.copy_service_data(backup, source, "generic", logging.getLogger("test"))
+
+    assert backup.get_key(KID, "generic") is None
+
+
+def test_kv_add_replaces_a_flagged_generic_key(tmp_path: Path) -> None:
+    local = SQLite("local", tmp_path / "local.db")
+    local.add_key("generic", KID, BAD)
+    vaults_of(local).flag_bad_key(KID, BAD)
+
+    assert local.add_keys("generic", {KID: GOOD}) == 1
+    assert local.get_key(KID, "generic") == GOOD
