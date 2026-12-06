@@ -281,7 +281,8 @@ class WebSocketChannel:
     async def connect(self) -> None:
         backoff = RECONNECT_DELAY
         retried = False
-        async with aiohttp.ClientSession(headers=self.headers) as http:
+        # trust_env: the same HTTP(S)_PROXY and NO_PROXY as the requests session of the HTTP calls
+        async with aiohttp.ClientSession(headers=self.headers, trust_env=True) as http:
             while True:
                 code = None
                 url = (

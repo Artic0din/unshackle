@@ -582,7 +582,8 @@ class TunnelClient:
 
     async def connect(self) -> None:
         backoff = 1
-        async with aiohttp.ClientSession(headers=self.headers) as http:
+        # trust_env: the same HTTP(S)_PROXY and NO_PROXY as the requests session of the HTTP calls
+        async with aiohttp.ClientSession(headers=self.headers, trust_env=True) as http:
             while True:
                 try:
                     url = f"{self.url}?id={self.id}" if self.id else self.url

@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Event, Semaphore, Thread
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 import click
@@ -34,15 +35,23 @@ from unshackle.core.approval import ApprovalNotice
 from unshackle.core.cdm import client_relay
 from unshackle.core.config import config
 from unshackle.core.console import console, qr_text
-from unshackle.core.remote_channel import WebSocketChannel
-from unshackle.core.remote_protocol import CHANNEL_ROUTE, SESSION_ROUTE, TITLES_ROUTE, APIErrorCode, ClientErrorKind
-from unshackle.core.remote_service import RemoteError, RemoteService
+from unshackle.core.remote_channel import WebSocketChannel, open_channel
+from unshackle.core.remote_protocol import (
+    CHANNEL_ROUTE,
+    SESSION_CREATE_ROUTE,
+    SESSION_ROUTE,
+    TITLES_ROUTE,
+    APIErrorCode,
+    ClientErrorKind,
+)
+from unshackle.core.remote_service import RemoteError, RemoteService, start_tunnel
 from unshackle.core.service import Service
 from unshackle.core.session import RnetSession, record_requests
 from unshackle.core.title_source import TitleSource
 from unshackle.core.titles.movie import Movie, Movies
 from unshackle.core.tracks import Audio, Chapters, Tracks
 from unshackle.core.tracks.track import Track
+from unshackle.core.tunnel import ROUTE as TUNNEL_ROUTE
 from unshackle.core.utilities import close_debug_logger, init_debug_logger
 
 pytestmark = pytest.mark.unit
@@ -666,3 +675,112 @@ def test_a_prompt_the_client_cannot_answer_fails_the_login_at_once(server: Simpl
         assert "the EXAMPLE caller left" in failed[0].message
     finally:
         service.close()
+
+
+PROXY_ONLY_HOST = "remote-only.invalid"  # never resolves (RFC 6761), so only the proxy reaches it
+
+
+@pytest.fixture
+def proxy(server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    """A forwarding HTTP proxy in the environment, the only route to the server under ``PROXY_ONLY_HOST``.
+
+    It answers 502 for any other host, and records the method and target of the first request on each connection.
+    """
+    upstream = urlsplit(server.url)
+    seen: list[tuple[str, str]] = []
+    writers: list[asyncio.StreamWriter] = []
+
+    async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writers.append(writer)
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            method, target = head.decode("latin-1").split(" ", 2)[:2]
+            seen.append((method, target))
+            if urlsplit(target).hostname != PROXY_ONLY_HOST:
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            up_reader, up_writer = await asyncio.open_connection(upstream.hostname, upstream.port)
+            writers.append(up_writer)
+            up_writer.write(head)
+            await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer), return_exceptions=True)
+        except (OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    relay_server = on_loop(server, asyncio.start_server(relay, "127.0.0.1", 0))
+    port = relay_server.sockets[0].getsockname()[1]
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "ws_proxy", "wss_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    url = f"http://127.0.0.1:{port}"
+    monkeypatch.setenv("HTTP_PROXY", url)
+    try:
+        yield SimpleNamespace(url=url, server_url=f"http://{PROXY_ONLY_HOST}:{upstream.port}", seen=seen)
+    finally:
+
+        async def stop() -> None:
+            relay_server.close()
+            for w in writers:
+                w.close()
+
+        on_loop(server, stop())
+
+
+def through(proxy: SimpleNamespace, method: str, route: str) -> bool:
+    """Whether the proxy carried a request for ``route`` on the proxy-only host."""
+    return any((m, urlsplit(t).hostname, urlsplit(t).path) == (method, PROXY_ONLY_HOST, route) for m, t in proxy.seen)
+
+
+def test_the_channel_reaches_a_proxy_only_server_through_the_environment_proxy(
+    proxy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The channel takes HTTP_PROXY as the HTTP calls do, and cannot reach the server without it."""
+    service = make_client(proxy.server_url)
+    try:
+        service.authenticate()
+        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
+        channel = CHANNEL_ROUTE.format(session_id=service._session_id)
+        assert through(proxy, "POST", SESSION_CREATE_ROUTE)
+        assert through(proxy, "GET", channel)
+
+        service.channel.close()
+        monkeypatch.delenv("HTTP_PROXY")
+        with pytest.raises(RemoteError) as direct:
+            open_channel(service)
+        assert direct.value.kind == ClientErrorKind.CONNECT
+        assert direct.value.message.startswith(f"Could not open the session channel to {proxy.server_url}: ")
+        monkeypatch.setenv("HTTP_PROXY", proxy.url)
+    finally:
+        service.close()
+
+
+def test_a_tunnel_reaches_a_proxy_only_server_through_the_environment_proxy(proxy: SimpleNamespace) -> None:
+    service = make_client(proxy.server_url)
+    tunnel = start_tunnel(service.client)
+    try:
+        assert tunnel.id
+        assert through(proxy, "GET", TUNNEL_ROUTE)
+    finally:
+        tunnel.stop()
+
+
+def test_no_proxy_keeps_the_channel_off_the_environment_proxy(
+    server: SimpleNamespace, proxy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NO_PROXY", urlsplit(server.url).hostname or "")
+    service = make_client(server.url)
+    try:
+        service.authenticate()
+        assert isinstance(service.channel, WebSocketChannel) and service.channel.connected.is_set()
+    finally:
+        service.close()
+    assert proxy.seen == []
