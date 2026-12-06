@@ -917,3 +917,15 @@ def test_ws_tls_uses_ca_bundle_for_https_proxy_to_ws_destination(
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
     assert isinstance(tunnel.ws_tls("ws://target.example/ws"), ssl.SSLContext)
+
+
+def test_ws_tls_preserves_default_system_trust_for_https_proxy_without_bundle_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE, plaintext ws:// via an https:// proxy keeps aiohttp's system trust."""
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "https://proxy.example:8443")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert tunnel.ws_tls("ws://target.example/ws") is True

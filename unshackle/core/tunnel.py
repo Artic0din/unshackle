@@ -465,12 +465,17 @@ async def env_proxy_hop(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandl
     return await handler(req)
 
 
-def ca_bundle() -> str:
-    """The CA file or directory requests verifies TLS with: REQUESTS_CA_BUNDLE, then CURL_CA_BUNDLE, then certifi's."""
+def ca_bundle_override() -> str | None:
+    """The explicit CA file or directory from REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE, or None when unset."""
     for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
         if path := os.environ.get(name):
             return path
-    return certifi.where()
+    return None
+
+
+def ca_bundle() -> str:
+    """The CA file or directory requests verifies TLS with: REQUESTS_CA_BUNDLE, then CURL_CA_BUNDLE, then certifi's."""
+    return ca_bundle_override() or certifi.where()
 
 
 @functools.cache
@@ -492,18 +497,20 @@ def bundle_context(bundle: str) -> ssl.SSLContext:
 
 
 def ws_tls(url: str) -> ssl.SSLContext | bool:
-    """The TLS check for a WebSocket to ``url``: ``tls_context`` for https://, wss://, or an https:// env proxy.
+    """The TLS check for a WebSocket to ``url``: ``tls_context`` for https://, wss://, or an https:// proxy with an override.
 
     A plain ws:// URL with no https:// proxy builds no context, so a CA bundle path that is gone breaks it no more
-    than it breaks the http:// calls of requests.
+    than it breaks the http:// calls of requests. When an https:// proxy is set without REQUESTS_CA_BUNDLE or
+    CURL_CA_BUNDLE, returning True preserves aiohttp's default system trust store for the proxy hop.
     """
     scheme = urlsplit(url).scheme.lower()
     if scheme in ("https", "wss"):
         return tls_context()
-    lookup = "http" + url[2:] if scheme == "ws" else url
-    proxy = env_proxy(lookup)
-    if proxy and urlsplit(proxy).scheme.lower() == "https":
-        return tls_context()
+    if bundle := ca_bundle_override():
+        lookup = "http" + url[2:] if scheme == "ws" else url
+        proxy = env_proxy(lookup)
+        if proxy and urlsplit(proxy).scheme.lower() == "https":
+            return bundle_context(bundle)
     return True
 
 
