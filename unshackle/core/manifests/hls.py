@@ -999,11 +999,11 @@ class HLS:
                     codec = this
                 parts[-1].append(file)
             starts = [int(part[0].stem.split("-")[0]) for part in parts]
-            for part, start, end in zip(parts, starts, [*starts[1:], None], strict=True):
+            for part, start, end in zip(parts, starts, [*starts[1:], last_segment_i + 1], strict=True):
                 to_path = segment_save_dir.parent / f"{str(discon_i).zfill(name_len)}{part[-1].suffix}"
                 merge(to=to_path, via=part, delete=True)
-                if end is not None:
-                    # the next part goes on where the playlist does, not where FFmpeg reads the end of this one
+                if len(parts) > 1:
+                    # the next file goes on where the playlist does, not where FFmpeg reads the end of this one
                     part_durations[to_path.name] = sum(segment.duration or 0 for segment in wanted_segments[start:end])
                 discon_i += 1
 

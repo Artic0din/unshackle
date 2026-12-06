@@ -141,6 +141,30 @@ def test_a_codec_change_with_no_discontinuity_decodes_every_frame(server: Any, t
     assert decoded(output) == ("", EVERY_FRAME)
 
 
+def test_a_discontinuity_after_a_codec_change_starts_where_the_playlist_puts_it(server: Any, tmp_path: Path) -> None:
+    """The last span of a codec-split discontinuity passes its playlist duration, so the next discontinuity follows on."""
+    high, (first, _) = encode(tmp_path / "high", "high")
+    baseline, (_, second) = encode(tmp_path / "baseline", "baseline")
+    routes = {
+        "/high.mp4": high,
+        "/baseline.mp4": baseline,
+        **{f"/{name}": key for name, key in KEYS.items()},
+        "/s0.m4s": aes_cbc(first, KEYS["k1"], SEQUENCE.to_bytes(16, "big")),
+        "/s1.m4s": aes_cbc(second, KEYS["k2"], (SEQUENCE + 1).to_bytes(16, "big")),
+        "/s2.m4s": aes_cbc(first, KEYS["k1"], (SEQUENCE + 2).to_bytes(16, "big")),
+    }
+    k1, k2 = (f'#EXT-X-KEY:METHOD=AES-128,URI="{name}"' for name in KEYS)
+
+    output = download(
+        server,
+        tmp_path,
+        [("high.mp4", k1), ("baseline.mp4", k2), ("high.mp4", f"#EXT-X-DISCONTINUITY\n{k1}")],
+        routes,
+    )
+
+    assert decoded(output) == ("", [k / 10 for k in range(30)])
+
+
 @pytest.mark.skipif(not BENTO4, reason="requires mp4encrypt and mp4decrypt")
 def test_a_key_id_rotation_with_one_codec_configuration_stays_one_file(
     server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
