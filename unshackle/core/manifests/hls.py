@@ -1299,26 +1299,85 @@ class HLS:
         return tuple(entries)
 
     @classmethod
-    def concat_remux(
-        cls, configs: list[tuple[tuple[int | None, int | None, bytes, bytes | None], ...] | None]
-    ) -> list[list[str]] | None:
-        """The FFmpeg arguments that remux each input before the concat, or None when the inputs concat as they are.
+    def _video_codecs(cls, path: Path) -> tuple[bytes, ...]:
+        """Visual sample-entry FourCCs in ``moov`` ``trak`` order, matching FFmpeg's ``v:N`` output stream indices."""
+        moov = read_top_level_box(path, b"moov")
+        if moov is None:
+            return ()
+        codecs: list[bytes] = []
+        for kind, body, end in walk(moov):
+            if kind != b"trak":
+                continue
+            handler: bytes | None = None
+            fourcc = b""
+            for inner, start, stop in walk(moov, body, end):
+                if inner == b"hdlr" and start + 12 <= stop:
+                    handler = moov[start + 8 : start + 12]
+                elif inner == b"stsd" and start + 16 <= stop:
+                    fourcc = moov[start + 12 : start + 16]
+            if handler == b"vide" or (handler is None and fourcc in cls._VISUAL_SAMPLE_ENTRIES):
+                codecs.append(fourcc)
+        return tuple(codecs)
 
+    @classmethod
+    def concat_remux(
+        cls,
+        configs: list[tuple[tuple[int | None, int | None, bytes, bytes | None], ...] | None],
+        video_codecs: list[tuple[bytes, ...]] | None = None,
+    ) -> list[list[str] | None] | None:
+        """Per-input FFmpeg arguments to remux before concat, or None when the inputs concat as they are.
+
+        A ``None`` entry in the returned list means that input already matches and can skip remuxing.
         The concat demuxer times every packet in the first input's time base and keeps its out-of-band HEVC
-        parameter sets. So inputs whose timescales differ get one video timescale, and HEVC inputs whose sample
-        entries differ carry their parameter sets in-band as hev1. FFmpeg puts a new H.264 SPS and PPS in-band itself.
+        parameter sets. So inputs whose timescales differ get one video timescale, and HEVC streams whose sample
+        entries differ carry their parameter sets in-band as hev1 (scoped to each HEVC ``v:N`` stream in ``moov``
+        ``trak`` order). FFmpeg puts a new H.264 SPS and PPS in-band itself.
         """
         known = [config for config in configs if config]
         hevc = {tuple(stsd for _, _, stsd, _ in config if stsd[12:16] in cls._HEVC_SAMPLE_ENTRIES) for config in known}
-        if len({tuple(timescale for _, timescale, _, _ in config) for config in known}) < 2 and len(hevc) < 2:
+        timescales_differ = len({tuple(timescale for _, timescale, _, _ in config) for config in known}) > 1
+        hevc_differ = len(hevc) > 1
+        if not timescales_differ and not hevc_differ:
             return None
-        video = [t for config in known for _, t, stsd, _ in config if t and stsd[12:16] in cls._VISUAL_SAMPLE_ENTRIES]
-        timescale = ["-video_track_timescale", str(max(video))] if video else []
-        in_band = ["-bsf:v", "hevc_mp4toannexb", "-tag:v", "hev1"] if len(hevc) > 1 else []
-        return [
-            [*timescale, *(in_band if any(e[2][12:16] in cls._HEVC_SAMPLE_ENTRIES for e in config or ()) else [])]
-            for config in configs
+
+        video_ts = [
+            t for config in known for _, t, stsd, _ in config if t and stsd[12:16] in cls._VISUAL_SAMPLE_ENTRIES
         ]
+        target_video_ts = max(video_ts) if video_ts else None
+        non_video_ts_differ = (
+            len(
+                {
+                    tuple(t for _, t, stsd, _ in config if stsd[12:16] not in cls._VISUAL_SAMPLE_ENTRIES)
+                    for config in known
+                }
+            )
+            > 1
+        )
+        timescale_args = ["-video_track_timescale", str(target_video_ts)] if target_video_ts is not None else []
+        if video_codecs is None:
+            video_codecs = [
+                tuple(stsd[12:16] for _, _, stsd, _ in config or () if stsd[12:16] in cls._VISUAL_SAMPLE_ENTRIES)
+                for config in configs
+            ]
+
+        plan: list[list[str] | None] = []
+        for span_config, vcodecs in zip(configs, video_codecs, strict=True):
+            hevc_args: list[str] = []
+            if hevc_differ:
+                for i, fourcc in enumerate(vcodecs):
+                    if fourcc in cls._HEVC_SAMPLE_ENTRIES:
+                        hevc_args.extend([f"-bsf:v:{i}", "hevc_mp4toannexb", f"-tag:v:{i}", "hev1"])
+            needs_video_ts = span_config is None or (
+                target_video_ts is not None
+                and any(
+                    t != target_video_ts for _, t, stsd, _ in span_config if stsd[12:16] in cls._VISUAL_SAMPLE_ENTRIES
+                )
+            )
+            if not hevc_args and not non_video_ts_differ and not needs_video_ts:
+                plan.append(None)
+            else:
+                plan.append([*timescale_args, *hevc_args])
+        return plan if any(item is not None for item in plan) else None
 
     @staticmethod
     def merge_segments(
@@ -1370,15 +1429,56 @@ class HLS:
             try:
                 concat_timeout = 300 + sum(s.stat().st_size for s in segments) // (5 * 1024 * 1024)
                 concat_start = time.monotonic()
-                runs: list[list[Any]] = []
-                inputs = segments
-                if remux := HLS.concat_remux(configs):
+                deadline = concat_start + concat_timeout
+                ran_any = False
+
+                def run_ffmpeg(args: list[Any]) -> None:
+                    nonlocal ran_any
+                    cmd = [binaries.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", *args]
+                    timeout: float = deadline - time.monotonic() if ran_any else concat_timeout
+                    if timeout <= 0:
+                        raise subprocess.TimeoutExpired(cmd, concat_timeout)
+                    ran_any = True
+                    subprocess.run(
+                        cmd,
+                        check=True,
+                        timeout=timeout,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+
+                remux_runs: list[list[Any]] = []
+                inputs: list[Path] = []
+                if remux := HLS.concat_remux(configs, [HLS._video_codecs(segment) for segment in segments]):
                     remux_dir = Path(tempfile.mkdtemp(prefix=f"{save_path.stem}_remux_", dir=save_path.parent))
-                    inputs = [remux_dir / f"{i}.mp4" for i in range(len(segments))]
-                    runs = [
-                        ["-i", segment, "-map", "0", "-c", "copy", *args, "-f", "mp4", remuxed]
-                        for segment, args, remuxed in zip(segments, remux, inputs, strict=True)
-                    ]
+                    for i, (segment, args) in enumerate(zip(segments, remux, strict=True)):
+                        if args is None:
+                            inputs.append(segment)
+                        else:
+                            remuxed = remux_dir / f"{i}.mp4"
+                            inputs.append(remuxed)
+                            remux_runs.append(
+                                ["-i", segment, "-map", "0", "-c", "copy", "-copyinkf", *args, "-f", "mp4", remuxed]
+                            )
+                else:
+                    inputs = segments
+
+                for args in remux_runs:
+                    run_ffmpeg(args)
+                if remux_runs:
+                    remuxed_timescales = {
+                        tuple(t for _, t, _, _ in config) for path in inputs if (config := HLS.codec_config(path))
+                    }
+                    if len(remuxed_timescales) > 1:
+                        with suppress(OSError):
+                            save_path.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            "FFmpeg cannot stream-copy segments whose timescales still differ after remux: "
+                            + ", ".join(sorted(str(ts) for ts in remuxed_timescales))
+                        )
+
                 demuxer_file.write_text(
                     "\n".join(
                         f"file '{segment.absolute()}'" + (f"\nduration {duration}" if duration else "")
@@ -1387,18 +1487,7 @@ class HLS:
                     encoding="utf-8",
                     newline="",
                 )
-                runs.append(["-f", "concat", "-safe", "0", "-i", demuxer_file, "-map", "0", "-c", "copy", save_path])
-
-                for args in runs:
-                    subprocess.run(
-                        [binaries.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", *args],
-                        check=True,
-                        timeout=concat_timeout,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                    )
+                run_ffmpeg(["-f", "concat", "-safe", "0", "-i", demuxer_file, "-map", "0", "-c", "copy", save_path])
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
                 stderr = getattr(e, "stderr", None) or ""
                 if isinstance(stderr, bytes):

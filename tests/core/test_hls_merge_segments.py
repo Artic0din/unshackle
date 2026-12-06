@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from unshackle.core import binaries
+from unshackle.core.drm.verify import children
 from unshackle.core.manifests.hls import HLS
 
 FFMPEG_ERROR = "[out#0/mp4 @ 0x0] Cannot map stream #0:0 - unsupported type."
@@ -537,7 +538,7 @@ def encoded(path: Path, codec: str, size: str, timescale: int, *, audio: bool = 
     return path
 
 
-def frames(path: Path) -> tuple[str, list[tuple[float, int, int]]]:
+def frames(path: Path, stream: str = "v:0") -> tuple[str, list[tuple[float, int, int]]]:
     """The errors FFmpeg prints decoding `path`, and each decoded video frame's time from the first, width and height."""
     errors = subprocess.run(
         [str(binaries.FFMPEG), "-nostdin", "-v", "error", "-i", str(path), "-f", "null", "-"],
@@ -546,8 +547,18 @@ def frames(path: Path) -> tuple[str, list[tuple[float, int, int]]]:
         check=True,
     ).stderr
     probe = subprocess.run(
-        [str(binaries.FFProbe), "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time,width,height"]
-        + ["-of", "json", str(path)],
+        [
+            str(binaries.FFProbe),
+            "-v",
+            "error",
+            "-select_streams",
+            stream,
+            "-show_entries",
+            "frame=pts_time,width,height",
+            "-of",
+            "json",
+            str(path),
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -571,17 +582,21 @@ def counted_ffmpeg_runs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 @needs_ffmpeg
 @pytest.mark.parametrize("audio", [False, True], ids=["video", "muxed"])
-def test_inputs_on_different_timescales_keep_every_frame_time(tmp_path: Path, audio: bool) -> None:
+def test_inputs_on_different_timescales_keep_every_frame_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audio: bool
+) -> None:
     """The concat demuxer times later inputs in the first one's time base, so 1/10000 frames landed near 0.7 s (#162)."""
     store = tmp_path / "Video_segments"
     spans = [
         encoded(store / "0.mp4", "libx264", "160x90", 90_000, audio=audio),
         encoded(store / "1.mp4", "libx264", "160x90", 10_000, audio=audio),
     ]
+    runs = counted_ffmpeg_runs(monkeypatch)
     save_path = tmp_path / "Video.mp4"
 
     HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
 
+    assert len(runs) == 2 and "concat" in runs[-1]
     assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
     assert list(tmp_path.iterdir()) == [save_path]
 
@@ -635,3 +650,260 @@ def test_a_failed_remux_of_inputs_on_different_timescales_names_ffmpeg_and_leave
 
     assert error.value.__cause__ is failure
     assert [path.name for path in tmp_path.iterdir()] == ["Video_segments"]
+
+
+@needs_ffmpeg
+def test_mid_gop_span_across_timescale_change_keeps_leading_non_keyframes(tmp_path: Path) -> None:
+    """Intermediate remux passes -copyinkf so a span starting mid-GOP keeps every packet."""
+    store = tmp_path / "Video_segments"
+    store.mkdir()
+    full = tmp_path / "full.mp4"
+    subprocess.run(
+        [
+            str(binaries.FFMPEG),
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-x264-params",
+            "keyint=100:min-keyint=100:scenecut=0:bframes=0",
+            "-video_track_timescale",
+            "90000",
+            "-movflags",
+            "+empty_moov+default_base_moof",
+            "-frag_duration",
+            "1000000",
+            str(full),
+        ],
+        check=True,
+    )
+    raw = full.read_bytes()
+    full.unlink()
+    boxes = [(kind, raw[body - 8 : end]) for kind, body, end in children(raw, 0)]
+    init = b"".join(data for kind, data in boxes if kind in (b"ftyp", b"moov"))
+    frags = [b1 + b2 for (k1, b1), (k2, b2) in zip(boxes, boxes[1:], strict=False) if k1 == b"moof" and k2 == b"mdat"]
+    span0 = store / "0.mp4"
+    span1_90k = tmp_path / "span1_90k.mp4"
+    span1 = store / "1.mp4"
+    span0.write_bytes(init + frags[0])
+    span1_90k.write_bytes(init + frags[1])
+    subprocess.run(
+        [
+            str(binaries.FFMPEG),
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(span1_90k),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-copyinkf",
+            "-video_track_timescale",
+            "10000",
+            "-movflags",
+            "+empty_moov+default_base_moof",
+            str(span1),
+        ],
+        check=True,
+    )
+    span1_90k.unlink()
+
+    save_path = tmp_path / "Video.mp4"
+    HLS.merge_segments(segments=[span0, span1], save_path=save_path, durations=[1.0, 1.0])
+
+    assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
+    assert list(tmp_path.iterdir()) == [save_path]
+
+
+@needs_ffmpeg
+def test_mixed_avc_and_hevc_spans_scope_in_band_remux_to_hevc_stream(tmp_path: Path) -> None:
+    """When a span carries both AVC and HEVC video, hevc_mp4toannexb and hev1 apply only to the HEVC stream."""
+    store = tmp_path / "Video_segments"
+    store.mkdir()
+    spans: list[Path] = []
+    for i, hevc_size in enumerate(("160x90", "320x180")):
+        out = store / f"{i}.mp4"
+        subprocess.run(
+            [
+                str(binaries.FFMPEG),
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                f"testsrc2=size={hevc_size}:rate=10:duration=1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-c:v:0",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-x264-params",
+                "keyint=10:min-keyint=10:scenecut=0",
+                "-c:v:1",
+                "libx265",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-tag:v:1",
+                "hvc1",
+                "-x265-params",
+                "keyint=10:min-keyint=10:scenecut=0:log-level=error",
+                "-video_track_timescale",
+                "90000",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                str(out),
+            ],
+            check=True,
+        )
+        spans.append(out)
+
+    save_path = tmp_path / "Video.mp4"
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert frames(save_path, "v:0") == ("", [(k / 10, 160, 90) for k in range(20)])
+    assert frames(save_path, "v:1") == ("", [(k / 10, *((160, 90) if k < 10 else (320, 180))) for k in range(20)])
+    assert list(tmp_path.iterdir()) == [save_path]
+
+
+def test_concat_remux_uses_moov_trak_order_not_sorted_track_ids(tmp_path: Path) -> None:
+    """FFmpeg indexes v:N by moov trak order, not tkhd track_id order."""
+
+    def hvc1_trak(track_id: int, cfg: bytes) -> bytes:
+        tkhd = box(b"tkhd", struct.pack(">IIII", 0, 0, 0, track_id))
+        mdhd = box(b"mdhd", struct.pack(">IIII", 0, 0, 0, 90_000))
+        hdlr = box(b"hdlr", struct.pack(">II", 0, 0) + b"vide")
+        stsd = box(b"stsd", struct.pack(">II", 0, 1) + box(b"hvc1", b"\0" * 78 + box(b"hvcC", cfg)))
+        return box(b"trak", tkhd + box(b"mdia", mdhd + hdlr + stsd))
+
+    avc_trak = box(
+        b"trak",
+        box(b"tkhd", struct.pack(">IIII", 0, 0, 0, 2))
+        + box(
+            b"mdia",
+            box(b"mdhd", struct.pack(">IIII", 0, 0, 0, 90_000))
+            + box(b"hdlr", struct.pack(">II", 0, 0) + b"vide")
+            + box(b"stsd", struct.pack(">II", 0, 1) + box(b"avc1", b"\0" * 78 + box(b"avcC", b"\x01\x4d"))),
+        ),
+    )
+    # trak 0 is AVC (track_id=2), trak 1 is HEVC (track_id=1)
+    spans = [
+        muxed_init(tmp_path / f"{i}.mp4", [avc_trak, hvc1_trak(1, cfg)], [trex(1, 1000), trex(2, 1000)], b"one")
+        for i, cfg in enumerate((b"\x01\x01", b"\x01\x02"))
+    ]
+    configs = [HLS.codec_config(s) for s in spans]
+    video_codecs = [HLS._video_codecs(s) for s in spans]
+
+    assert video_codecs == [(b"avc1", b"hvc1"), (b"avc1", b"hvc1")]
+    plan = HLS.concat_remux(configs, video_codecs)
+    assert plan == [
+        ["-video_track_timescale", "90000", "-bsf:v:1", "hevc_mp4toannexb", "-tag:v:1", "hev1"],
+        ["-video_track_timescale", "90000", "-bsf:v:1", "hevc_mp4toannexb", "-tag:v:1", "hev1"],
+    ]
+
+
+@needs_ffmpeg
+def test_inputs_with_differing_audio_timescales_fail_clearly_without_concat(tmp_path: Path) -> None:
+    """Audio tracks with different sample rates cannot share a timescale via stream copy and must fail clearly."""
+    store = tmp_path / "Audio_segments"
+    store.mkdir()
+    spans: list[Path] = []
+    for i, rate in enumerate((48000, 44100)):
+        out = store / f"{i}.mp4"
+        subprocess.run(
+            [
+                str(binaries.FFMPEG),
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency=440:sample_rate={rate}:duration=1",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                str(out),
+            ],
+            check=True,
+        )
+        spans.append(out)
+
+    save_path = tmp_path / "Audio.mp4"
+    with pytest.raises(RuntimeError, match="timescales still differ"):
+        HLS.merge_segments(segments=spans, save_path=save_path)
+
+    assert not save_path.exists()
+    assert [path.name for path in tmp_path.iterdir()] == ["Audio_segments"]
+
+
+def test_remux_shares_one_overall_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Intermediate remux runs and the final concat share one concat_timeout budget."""
+    store = tmp_path / "Video_segments"
+    spans = [
+        muxed_init(store / f"{i}.mp4", [trak(1, timescale)], [trex(1, 1000)], b"one")
+        for i, timescale in enumerate((90_000, 10_000))
+    ]
+    now = [1000.0]
+    timeouts: list[float] = []
+
+    def fake_run(args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        now[0] += 200.0
+        Path(args[-1]).write_bytes(b"out")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr("unshackle.core.manifests.hls.binaries.FFMPEG", Path("ffmpeg"))
+    monkeypatch.setattr("unshackle.core.manifests.hls.subprocess.run", fake_run)
+    monkeypatch.setattr("unshackle.core.manifests.hls.time.monotonic", lambda: now[0])
+
+    HLS.merge_segments(segments=spans, save_path=tmp_path / "Video.mp4")
+
+    assert timeouts == [300, 100.0]
+
+    # When the first run consumes the entire budget, the next run raises TimeoutExpired before spawning FFmpeg.
+    store2 = tmp_path / "Video2_segments"
+    spans2 = [
+        muxed_init(store2 / f"{i}.mp4", [trak(1, timescale)], [trex(1, 1000)], b"one")
+        for i, timescale in enumerate((90_000, 10_000))
+    ]
+    now[0] = 2000.0
+    calls2 = 0
+
+    def slow_run(args, **kwargs):
+        nonlocal calls2
+        calls2 += 1
+        now[0] += 305.0
+        Path(args[-1]).write_bytes(b"out")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr("unshackle.core.manifests.hls.subprocess.run", slow_run)
+
+    with pytest.raises(RuntimeError, match="FFmpeg") as error:
+        HLS.merge_segments(segments=spans2, save_path=tmp_path / "Video2.mp4")
+
+    assert isinstance(error.value.__cause__, subprocess.TimeoutExpired)
+    assert calls2 == 1
