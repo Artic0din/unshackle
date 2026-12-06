@@ -458,7 +458,8 @@ async def env_proxy_hop(req: aiohttp.ClientRequest, handler: aiohttp.ClientHandl
     aiohttp keeps an explicit ``proxy=`` for every redirect hop, where requests picks the proxy again for each one.
     Looked up on every attempt too, as a network or VPN change can change the system proxy.
     """
-    proxy = await asyncio.to_thread(env_proxy, str(req.url))
+    url = req.url
+    proxy = await asyncio.to_thread(env_proxy, f"{url.scheme}://{url.raw_authority}{url.raw_path_qs}")
     req.update_proxy(URL(proxy) if proxy else None, None, None)
     return await handler(req)
 

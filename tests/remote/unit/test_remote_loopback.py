@@ -864,3 +864,30 @@ def test_a_redirect_takes_the_proxy_of_its_own_target(
                 w.close()
 
         on_loop(server, stop())
+
+
+def test_env_proxy_hop_keeps_an_explicit_default_port_for_no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit default ports like :443 stay in the lookup URL so port-specific NO_PROXY entries still match."""
+    from yarl import URL
+
+    from unshackle.core.tunnel import env_proxy_hop
+
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("NO_PROXY", "media.internal:443")
+
+    updated: list[Any] = []
+
+    class FakeReq:
+        url = URL("https://media.internal:443/api/session/1/channel")
+
+        def update_proxy(self, proxy: Any, auth: Any, headers: Any) -> None:
+            updated.append(proxy)
+
+    async def handler(req: Any) -> Any:
+        return "ok"
+
+    assert asyncio.run(env_proxy_hop(FakeReq(), handler)) == "ok"  # type: ignore[arg-type]
+    assert updated == [None]
