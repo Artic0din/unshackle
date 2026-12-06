@@ -274,19 +274,21 @@ def test_bad_vault_key_is_replaced_before_the_bulk_download(
     assert ffmpeg_decodes(out, video=True)
 
 
-def test_bad_vault_key_with_no_other_source_stops_before_the_bulk_download(
+def test_bad_remote_key_with_no_local_vault_is_replaced_before_the_bulk_download(
     server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     poisoned = Remote("poisoned", tmp_path / "poisoned.db")
     poisoned.add_key("SVC", KID, BAD)
     vaults = Vaults("SVC")
-    vaults.vaults = [poisoned]  # no local vault keeps the flag, so the licence gets the same pair again
+    vaults.vaults = [poisoned]  # no local vault keeps the flag, so the run's own flag skips the pair
 
-    with pytest.raises(ValueError, match="no other source"):
-        download(server, tmp_path, vaults, monkeypatch)
+    out, seen = download(server, tmp_path, vaults, monkeypatch)
+    vaults.wait_writes()
 
-    assert server.requests == PROBED  # the re-probe reuses the fetched fragments
-    assert not (tmp_path / "out.mp4").exists()
+    assert seen == [["/init.mp4"], PROBED]
+    assert vaults.proved_wrong(KID, BAD)
+    assert sorted(set(server.requests)) == sorted(ALL)
+    assert real_ffmpeg_errors(out) == ""
 
 
 def test_valid_vault_key_passes_and_the_download_proceeds(
@@ -449,3 +451,36 @@ def test_hls_probes_its_init_and_segment_requests_before_the_download(
     with pytest.raises(Probed):
         HLS.download_track(track, ctx)
     assert not any(path.startswith("/seg_") for path in server.requests)
+
+
+def test_remote_only_probe_skips_bad_service_and_generic_keys_to_reach_cdm(tmp_path: Path) -> None:
+    bad_generic = "bb" * 16
+    remote = Remote("remote", tmp_path / "remote.db")
+    remote.add_key("SVC", KID, BAD)
+    remote.add_key("generic", KID, bad_generic)
+    vaults = Vaults("SVC")
+    vaults.vaults = [remote]
+    res = resolver(vaults, tag="SVC")
+
+    drm = Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]))
+    cdm_calls = 0
+
+    def licence(target: Widevine, track_kid: UUID | None = None) -> None:
+        nonlocal cdm_calls
+        key, _ = vaults.get_key(KID)
+        if key:
+            target.content_keys[KID] = key
+            return
+        cdm_calls += 1
+        target.content_keys[KID] = KEY
+
+    licence(drm, track_kid=KID)
+    assert drm.content_keys[KID] == BAD
+
+    def probe() -> Probe:
+        verdict = Verdict.PASSED if drm.content_keys.get(KID) == KEY else Verdict.FAILED
+        return Probe(verdict, frozenset({KID}))
+
+    settle(res, drm, licence, KID, probe)
+    assert drm.content_keys[KID] == KEY
+    assert cdm_calls == 1

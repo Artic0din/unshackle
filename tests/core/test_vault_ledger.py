@@ -210,7 +210,8 @@ def test_the_same_key_again_from_its_vault_raises() -> None:
     vaults = vaults_of(remote)
     vaults.get_key(KID)
     vaults.flag_bad_key(KID, BAD)
-    assert vaults.get_key(KID) == (BAD, remote)
+    assert vaults.get_key(KID) == (None, None)  # the run's own flag skips the pair
+    vaults.supplied(KID, BAD, remote)  # a source that serves it outside the lookup, as the server vault does
 
     with pytest.raises(ValueError, match="from memory was bad and no other source has the key"):
         vaults.relicensed({KID: BAD}, {KID: BAD}, {KID: remote})

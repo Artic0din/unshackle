@@ -202,6 +202,79 @@ def test_data_uri_split_tolerates_commas_in_payload() -> None:
     assert drm.key == raw
 
 
+SHORT_IV = (1).to_bytes(16, "big")
+
+
+def iv_key(iv: str | None) -> Key:
+    """A data: URI AES-128 key of KEY with the IV attribute `iv`."""
+    uri = "data:text/plain;base64," + base64.b64encode(KEY).decode("ascii")
+    return Key(method="AES-128", uri=uri, base_uri="", keyformat=None, keyformatversions=None, iv=iv)
+
+
+@pytest.mark.parametrize(
+    "iv, expected",
+    [
+        pytest.param("0x01", SHORT_IV, id="short"),
+        pytest.param("0x1", SHORT_IV, id="odd-digit-count"),
+        pytest.param("0X01", SHORT_IV, id="uppercase-prefix"),
+        pytest.param("0x" + IV.hex(), IV, id="32-digits"),
+        pytest.param("0X" + IV.hex().upper(), IV, id="32-uppercase-digits"),
+        pytest.param("0x0", bytes(16), id="zero"),
+        pytest.param("0x" + "ff" * 16, b"\xff" * 16, id="largest"),
+    ],
+)
+def test_explicit_iv_is_a_128_bit_big_endian_integer(iv: str, expected: bytes) -> None:
+    """RFC 8216 §4.3.2.4: the IV attribute is a hexadecimal-sequence giving a 128-bit unsigned integer."""
+    assert ClearKey.from_m3u_key(iv_key(iv)).iv == expected
+
+
+@pytest.mark.parametrize(
+    "iv",
+    [
+        pytest.param("0x1" + "0" * 32, id="129-bits"),
+        pytest.param("-0x1", id="negative"),
+        pytest.param("0x", id="no-digits"),
+        pytest.param("0xg1", id="not-hexadecimal"),
+        pytest.param("0x01 02", id="space"),
+        pytest.param("+0x01", id="leading-plus"),
+        pytest.param("0x0_1", id="underscore"),
+        pytest.param(" 0x01", id="leading-whitespace"),
+        pytest.param("0x01\n", id="trailing-newline"),
+        pytest.param("   ", id="whitespace-only"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_explicit_iv_that_is_not_a_128_bit_integer_is_rejected(iv: str) -> None:
+    with pytest.raises(ValueError, match="hexadecimal 128-bit unsigned integer"):
+        ClearKey.from_m3u_key(iv_key(iv))
+
+
+def test_missing_iv_is_the_zero_default() -> None:
+    """HLS then sets each segment's IV from its media sequence number (test_hls_keys covers that download)."""
+    assert ClearKey.from_m3u_key(iv_key(None)).iv == bytes(16)
+
+
+def test_a_short_bytes_iv_is_zero_extended_on_the_left() -> None:
+    assert ClearKey(key=KEY, iv=b"\x01").iv == SHORT_IV
+    assert ClearKey(key=KEY, iv=b"\x01" * 15).iv == b"\x00" + b"\x01" * 15
+    assert ClearKey(key=KEY).iv == bytes(16)
+
+
+def test_a_bytes_iv_longer_than_a_block_is_rejected() -> None:
+    with pytest.raises(ValueError, match="at most 16 bytes"):
+        ClearKey(key=KEY, iv=bytes(17))
+
+
+def test_a_short_explicit_iv_decrypts(tmp_path: Path) -> None:
+    plaintext = b"the quick brown fox jumps over" * 4
+    seg = tmp_path / "0.ts"
+    seg.write_bytes(encrypt(plaintext, iv=SHORT_IV))
+
+    ClearKey.from_m3u_key(iv_key("0x1")).decrypt(seg)
+
+    assert seg.read_bytes() == plaintext
+
+
 SEQ_PLAYLIST = """#EXTM3U
 #EXT-X-VERSION:3
 #EXT-X-TARGETDURATION:6

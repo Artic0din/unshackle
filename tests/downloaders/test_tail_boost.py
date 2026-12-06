@@ -13,7 +13,9 @@ target, finalized by the last part worker via os.replace. The invariants:
 - a permanently failing part fails the batch and the boosted segment is never
   os.replace'd into place (no corrupt finalized segment);
 - a part that fails for a reason a retry could fix puts its segment back on the normal
-  single-worker path, without aborting the sibling segments or the track.
+  single-worker path, without aborting the sibling segments or the track;
+- after an ETag-less probe the parts of one segment share one validator, the first strong
+  ETag any of them carries, so parts of two versions never merge into one segment.
 
 Determinism: with ``max_workers`` < segment count <= 2*max_workers and adaptive=True,
 the leading ``max_workers`` segments submit upfront and the trailing few stay in
@@ -33,6 +35,7 @@ import pytest
 dl = importlib.import_module("unshackle.core.downloaders.requests")
 
 BODY = bytes((i * 7 + 11) % 256 for i in range(16384))  # 16 KiB, distinctive, range-sliceable
+NEWER = bytes(reversed(BODY))  # another version of the same length
 
 # lowered so a 16 KiB segment clears the min and splits into several 4 KiB parts
 BOOST_MIN = 4096
@@ -67,17 +70,26 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(BODY)
                 return
-            body = BODY[start : end + 1]
+            source, tag = BODY, None
+            if server.split_etags and rng != "bytes=0-0":
+                # an ETag-less probe, then v1 for the leading part and v2 for every later window
+                source, tag = (BODY, '"v1"') if start == 0 else (NEWER, '"v2"')
+            body = source[start : end + 1]
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(BODY)}")
+            if tag:
+                self.send_header("ETag", tag)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
+        body = NEWER if server.split_etags else BODY
         self.send_response(200)
-        self.send_header("Content-Length", str(len(BODY)))
+        if server.split_etags:
+            self.send_header("ETag", '"v2"')
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(BODY)
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -90,6 +102,7 @@ def server():
     srv.requests = []
     srv.break_offset_ranges = False
     srv.deny_offset_ranges = False
+    srv.split_etags = False
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     yield srv
@@ -220,3 +233,21 @@ def test_tail_boost_permanent_part_failure_still_fails_the_batch(server, tmp_pat
         assert not (tmp_path / f"seg_{i:04}.bin").exists()
     for f in tmp_path.glob("seg_*.bin"):
         assert f.read_bytes() == BODY
+
+
+def test_tail_boost_parts_with_two_etags_after_an_etagless_probe_fall_back(server, tmp_path, monkeypatch):
+    server.split_etags = True  # the leading part sees v1, every later window and every whole fetch v2
+    monkeypatch.setattr(dl, "RETRY_WAIT", 0.01)
+
+    files, advances = run(server, tmp_path, seg_urls(server))
+
+    assert boost_engaged(server), "tail boost never engaged; the shared validator is untested"
+    assert len(files) == SEG_COUNT
+    # a boosted segment that merged both versions would start with v1 bytes
+    assert all(f.read_bytes() == NEWER for f in files), "a boosted segment mixed parts of two versions"
+    assert advances == SEG_COUNT
+    with server.lock:
+        reqs = list(server.requests)
+    boosted_paths = {path for path, rng in reqs if rng and rng != "bytes=0-0"}
+    assert boosted_paths <= {path for path, rng in reqs if rng is None}, "each boosted segment must fall back"
+    assert not list(tmp_path.glob("*.!dev"))

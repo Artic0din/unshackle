@@ -233,8 +233,12 @@ class HTTP(Vault):
             return data.get("status_code") == 200
 
     def add_keys(self, service: str, kid_keys: dict[UUID | str, str]) -> int:
-        if self.api_mode == "decrypt_labs":
+        if not kid_keys:
             return 0
+
+        if self.api_mode == "decrypt_labs":
+            # a refusal, so kv add and kv copy skip the vault instead of counting the keys as already stored
+            raise ValueError("DecryptLabs vaults are read-only")
 
         for key in kid_keys.values():
             if is_null_key(key):

@@ -762,6 +762,34 @@ def probe_ranged(url: str, session: Any, **kwargs: Any) -> tuple[int, bool, str 
             pass
 
 
+class SharedETag:
+    """The strong ETag every part of one ranged transfer must carry, shared by all its part workers.
+
+    It starts as the probe's strong ETag. Without one, the first strong ETag any part carries becomes it, so parts
+    of two versions of the resource never share one file.
+    """
+
+    def __init__(self, etag: str | None = None) -> None:
+        self.value = etag
+        self._saw_none = False
+        self._lock = threading.Lock()
+
+    def claim(self, etag: str | None) -> str | None:
+        """The validator after a part that carried ``etag`` offers it.
+
+        When unset, the first strong ETag claims the validator, unless an earlier part
+        already passed without a strong ETag (in which case a later strong ETag mismatches
+        so unvalidated and validated representations are never mixed).
+        """
+        with self._lock:
+            if self.value is None:
+                if etag is None:
+                    self._saw_none = True
+                elif not self._saw_none:
+                    self.value = etag
+            return self.value
+
+
 def split_ranges(size: int, max_parts: int | None, part_target: int) -> list[tuple[int, int]]:
     """Split ``[0, size)`` into inclusive ``[start, end]`` byte ranges with no gaps or overlaps.
 
@@ -836,6 +864,7 @@ def dispatch_parts(
     # local to this ranged download: a failed part must not poison the process-global
     # DOWNLOAD_CANCELLED (which would kill the sequential fallback and sibling tracks)
     abort = threading.Event()
+    shared_etag = SharedETag(etag)
 
     def worker(start: int, end: int) -> None:
         for ev in download(
@@ -845,7 +874,7 @@ def dispatch_parts(
             part_offset=start,
             part_end=end,
             abort=abort,
-            etag=etag,
+            etag=shared_etag,
             **kwargs,
         ):
             events.put(ev)
@@ -939,7 +968,7 @@ def download(
     abort: threading.Event | None = None,
     on_retry: Callable[[Exception], None] | None = None,
     register: Callable[[Body, bool], None] | None = None,
-    etag: str | None = None,
+    etag: SharedETag | str | None = None,
     **kwargs: Any,
 ) -> Generator[dict[str, Any], None, None]:
     """
@@ -988,9 +1017,10 @@ def download(
             downloader reads a response, and with active=False when that read ends. Lets the batch reach
             a superseded loser's socket to unblock its in-flight read at teardown (see Body.unblock) instead of
             waiting the slow read out.
-        etag: Strong ETag the transfer already holds, such as a ranged probe's. Every part response must carry
-            it. Without one, the first strong ETag a response carries becomes the validator: a resumed body must
-            carry it before it is appended, else the partial is discarded and the file restarts from byte 0.
+        etag: The validator the parts of one ranged transfer share. Every part response must carry its strong
+            ETag; while it holds none, the first strong ETag any part carries becomes it. Without one, the first
+            strong ETag a response carries becomes this download's own validator: a resumed body must carry it
+            before it is appended, else the partial is discarded and the file restarts from byte 0.
         kwargs: Any extra keyword arguments to pass to the session.get() call. Use this
             for one-time request changes like a header, cookie, or proxy. For example,
             to request Byte-ranges use e.g., `headers={"Range": "bytes=0-128"}`.
@@ -1026,7 +1056,8 @@ def download(
     started = _time()
     written = 0
     known_total: int | None = None
-    validator = etag
+    shared_etag = SharedETag(etag) if isinstance(etag, str) else etag
+    validator = shared_etag.value if shared_etag is not None else None
     progress_seeded = False
     while True:
         if claimed is not None and claimed():
@@ -1106,6 +1137,10 @@ def download(
             stream.raise_for_status()
             if answer.verdict is Verdict.REJECT:
                 raise OSError(answer.reason)
+            # after the verdict, not before the request: a sibling part may have claimed the validator meanwhile
+            if part_mode and shared_etag is not None and shared_etag.claim(answer.etag) != answer.etag:
+                expected_etag = shared_etag.value if shared_etag.value is not None else "no strong ETag"
+                raise OSError(f"part got ETag {stream.header('ETag')!r}, expected {expected_etag}")
             validator = answer.etag
             resumed = answer.verdict is Verdict.APPEND
             if not part_mode and not resumed:
@@ -2002,7 +2037,7 @@ def requests(
             parts_left: list[int],
             part_lock: threading.Lock,
             req_kwargs: dict[str, Any],
-            etag: str | None,
+            etag: SharedETag,
         ) -> None:
             failure: Exception | None = None
             try:
@@ -2105,6 +2140,7 @@ def requests(
                 part_aborts.append(abort)
                 parts_left = [len(parts)]
                 part_lock = threading.Lock()
+                shared_etag = SharedETag(etag)
                 for start, end in parts:
                     pending.add(
                         pool.submit(
@@ -2120,7 +2156,7 @@ def requests(
                             parts_left,
                             part_lock,
                             req_kwargs,
-                            etag,
+                            shared_etag,
                         )
                     )
                 boosted += 1

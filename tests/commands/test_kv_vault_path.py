@@ -6,6 +6,7 @@ from pathlib import Path
 import click
 import pytest
 from click.testing import CliRunner
+from requests import Session
 
 from unshackle.commands import kv as kv_module
 from unshackle.core.vaults import MODULES
@@ -221,22 +222,125 @@ def test_kv_add_without_vault_stops_when_every_loaded_vault_turns_no_push(
     assert "Done!" not in [r.getMessage() for r in caplog.records]
 
 
-def test_kv_add_with_vault_still_writes_a_vault_that_turns_no_push(
+def no_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any HTTP request a vault sends."""
+
+    def request(self: object, *args: object, **kwargs: object) -> None:
+        raise AssertionError("unexpected vault request")
+
+    monkeypatch.setattr(Session, "request", request)
+
+
+def kv_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "kv"]
+
+
+def test_kv_add_with_vault_reports_that_a_decrypt_labs_vault_stores_no_keys(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(kv_module.config, "key_vaults", [DECRYPT_LABS_VAULT])
     monkeypatch.setattr(kv_module.Services, "get_vault_tag", lambda name: name)
-    pushed = record_http_pushes(monkeypatch)
+    no_requests(monkeypatch)
 
     with caplog.at_level(logging.INFO, logger="kv"):
         result = CliRunner().invoke(kv_module.kv, ["add", f"{KID}:{KEY}", "-s", "EXAMPLE", "-v", "labs"])
 
     assert result.exit_code == 0, result.output
-    assert pushed == ["EXAMPLE"]
-    assert [r.getMessage() for r in caplog.records][-2:] == [
-        "labs HTTP: 0 newly added, 1 already existed (skipped)",
+    assert kv_lines(caplog) == [
+        "Adding 1 Content Keys to labs HTTP",
+        "Could not write to labs HTTP (DecryptLabs vaults are read-only), skipped",
         "Done!",
     ]
+
+
+def test_kv_add_empty_file_on_decrypt_labs_vault_does_not_report_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    empty = tmp_path / "empty.txt"
+    empty.write_text("# comment only\n", encoding="utf-8")
+    monkeypatch.setattr(kv_module.config, "key_vaults", [DECRYPT_LABS_VAULT])
+    monkeypatch.setattr(kv_module.Services, "get_vault_tag", lambda name: name)
+    no_requests(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger="kv"):
+        result = CliRunner().invoke(kv_module.kv, ["add", str(empty), "-s", "EXAMPLE", "-v", "labs"])
+
+    assert result.exit_code == 0, result.output
+    assert kv_lines(caplog) == [
+        "Adding 0 Content Keys to labs HTTP",
+        "labs HTTP: 0 newly added, 0 already existed (skipped)",
+        "Done!",
+    ]
+
+
+def test_kv_add_with_vault_skips_a_decrypt_labs_vault_and_adds_to_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    dest = tmp_path / "local.db"
+    local_vaults(monkeypatch, dest)
+    monkeypatch.setattr(kv_module.config, "key_vaults", [*kv_module.config.key_vaults, DECRYPT_LABS_VAULT])
+    no_requests(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger="kv"):
+        result = CliRunner().invoke(kv_module.kv, ["add", f"{KID}:{KEY}", "-s", "EXAMPLE", "-v", "labs", "-v", "local"])
+
+    assert result.exit_code == 0, result.output
+    assert SQLite("check", dest).get_key(KID, "EXAMPLE") == KEY
+    lines = kv_lines(caplog)
+    assert "Could not write to labs HTTP (DecryptLabs vaults are read-only), skipped" in lines
+    assert "local SQLite: 1 newly added, 0 already existed (skipped)" in lines
+    assert not any(line.startswith("labs HTTP:") for line in lines)
+
+
+def test_kv_copy_warns_and_skips_a_decrypt_labs_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    source = tmp_path / "key_store.db"
+    SQLite("seed", source).add_key("EXAMPLE", KID, KEY)
+    monkeypatch.setattr(kv_module.config, "key_vaults", [DECRYPT_LABS_VAULT])
+    no_requests(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="kv"):
+        result = CliRunner().invoke(kv_module.kv, ["copy", "labs", str(source)])
+
+    assert result.exit_code == 0, result.output
+    assert kv_lines(caplog) == ["EXAMPLE: Could not write to labs HTTP (DecryptLabs vaults are read-only), skipped"]
+
+
+def test_kv_add_with_vault_writes_a_vault_the_config_marks_no_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    read_only = tmp_path / "read_only.db"
+    local_vaults(monkeypatch, no_push=read_only)
+
+    with caplog.at_level(logging.INFO, logger="kv"):
+        result = CliRunner().invoke(kv_module.kv, ["add", f"{KID}:{KEY}", "-s", "EXAMPLE", "-v", "read_only"])
+
+    assert result.exit_code == 0, result.output
+    assert SQLite("check", read_only).get_key(KID, "EXAMPLE") == KEY
+    assert kv_lines(caplog)[-2:] == ["read_only SQLite: 1 newly added, 0 already existed (skipped)", "Done!"]
+
+
+@pytest.mark.parametrize(("inserted", "counts"), [(True, "1 newly added, 0"), (False, "0 newly added, 1")])
+def test_kv_add_with_vault_counts_what_a_writable_http_vault_stores(
+    inserted: bool, counts: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(kv_module.config, "key_vaults", [QUERY_VAULT])
+    monkeypatch.setattr(kv_module.Services, "get_vault_tag", lambda name: name)
+    pushed: list[dict] = []
+
+    def answer(self: object, params: dict) -> dict:
+        pushed.append(params)
+        return {"status_code": 200, "inserted": inserted}
+
+    monkeypatch.setattr(MODULES["HTTP"], "_query", answer)
+
+    with caplog.at_level(logging.INFO, logger="kv"):
+        result = CliRunner().invoke(kv_module.kv, ["add", f"{KID}:{KEY}", "-s", "EXAMPLE", "-v", "shared"])
+
+    assert result.exit_code == 0, result.output
+    assert [(p["kid"], p["key"]) for p in pushed] == [(KID, KEY)]
+    assert kv_lines(caplog)[-2:] == [f"shared HTTP: {counts} already existed (skipped)", "Done!"]
 
 
 @pytest.mark.parametrize("arg", [f"{KID}:{KEY[:-1]}", f"{KID}{KEY}", "missing.txt"])

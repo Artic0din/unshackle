@@ -166,8 +166,8 @@ class Vaults:
             return (kid, key) in self.flagged
 
     def is_flagged(self, kid: UUID | str, key: str) -> bool:
-        """True when a local vault has flagged the KID:KEY as wrong."""
-        return any(v.is_bad_key(kid, key) for v in self.vaults if v.local)
+        """True when a decode in this run or a local vault has flagged the KID:KEY as wrong."""
+        return self.proved_wrong(kid, key) or any(v.is_bad_key(kid, key) for v in self.vaults if v.local)
 
     def _query_vault(self, vault: Vault, kid: UUID | str, service: str) -> str | None:
         """Ask one vault for a content key in the table of ``service``. A failure logs a warning and returns None.
@@ -283,7 +283,7 @@ class Vaults:
 
     def clear_licensed_flags(self, content_keys: dict[UUID, str]) -> list[UUID]:
         """Unflag each pair a licence returned, since the decode check was wrong. Returns their KIDs."""
-        cleared = [kid for kid, key in content_keys.items() if self.proved_wrong(kid, key) or self.is_flagged(kid, key)]
+        cleared = [kid for kid, key in content_keys.items() if self.is_flagged(kid, key)]
         for kid in cleared:
             self.unflag_bad_key(kid, content_keys[kid])
         return cleared

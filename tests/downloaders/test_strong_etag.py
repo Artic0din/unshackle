@@ -1,16 +1,17 @@
 """Strong-ETag validation on HTTP resume and ranged parts.
 
 A resumed body is appended to a partial file only when it carries the strong ETag the transfer recorded, and a
-ranged part is written into the shared file only when it carries the probe's strong ETag. A changed, weak or
-dropped ETag (or a 412 to the resume's If-Match) discards the partial and restarts from byte 0, so two versions of
-one resource never end up in one file. A server that never sends a strong ETag keeps resuming on the Content-Range
-and length checks alone.
+ranged part is written into the shared file only when it carries the probe's strong ETag, or, after an ETag-less
+probe, the first strong ETag any part of the transfer carried. A changed, weak or dropped ETag (or a 412 to the
+resume's If-Match) discards the partial and restarts from byte 0, so two versions of one resource never end up in
+one file. A server that never sends a strong ETag keeps resuming on the Content-Range and length checks alone.
 """
 
 from __future__ import annotations
 
 import importlib
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -119,13 +120,15 @@ def test_item_ignores_etags():
 class _Server:
     """One resource whose body and ETag header a test can change between requests.
 
-    ``versions`` is served by request number, the last one repeating. ``truncate_first`` requests send half their
-    body and close, so the next try resumes. ``honor_if_match`` answers a stale If-Match with a 412, and
-    ``status`` answers every request with that bodiless status.
+    ``versions`` is served by request number, the last one repeating, unless ``pick`` chooses the version from the
+    request's Range. ``truncate_first`` requests send half their body and close, so the next try resumes.
+    ``honor_if_match`` answers a stale If-Match with a 412, and ``status`` answers every request with that bodiless
+    status.
     """
 
     def __init__(self, versions: list[tuple[bytes, str | None]]) -> None:
         self.versions = versions
+        self.pick: Callable[[str | None], tuple[bytes, str | None]] | None = None
         self.truncate_first = 0
         self.honor_if_match = False
         self.status: int | None = None
@@ -142,7 +145,7 @@ class _Server:
                 with server.lock:
                     n = len(server.requests)
                     server.requests.append((rng, if_match))
-                    body, tag = server.versions[min(n, len(server.versions) - 1)]
+                    body, tag = server.pick(rng) if server.pick else server.versions[min(n, len(server.versions) - 1)]
                 if server.status is not None or (server.honor_if_match and if_match is not None and if_match != tag):
                     self.send_response(server.status or 412)
                     self.send_header("Content-Length", "0")
@@ -309,3 +312,102 @@ def test_dispatch_parts_rejects_a_part_with_another_etag(tmp_path, monkeypatch):
         with pytest.raises(OSError, match="part got ETag"):
             for _ in gen:
                 pass
+
+
+NEWER = bytes(reversed(OLD))  # another version of the same length, so the part plan still fits
+
+
+def split_versions(rng: str | None) -> tuple[bytes, str | None]:
+    """An ETag-less probe, v1 for the leading part, v2 for every later part and for a whole-file fetch."""
+    if rng == "bytes=0-0":
+        return OLD, None
+    return (OLD, V1) if rng is not None and rng.startswith("bytes=0-") else (NEWER, V2)
+
+
+def test_shared_etag_keeps_the_first_strong_etag_offered():
+    shared = dl.SharedETag()
+    assert shared.claim(V1) == V1
+    assert shared.claim(V2) == V1
+    assert shared.claim(None) == V1
+    assert dl.SharedETag(V2).claim(V1) == V2, "the probe's ETag is the validator from the start"
+
+    unvalidated = dl.SharedETag()
+    assert unvalidated.claim(None) is None
+    assert unvalidated.claim(V1) is None, "a strong ETag after an ETag-less part must mismatch"
+
+
+def test_shared_etag_has_one_winner_under_concurrent_claims():
+    shared = dl.SharedETag()
+    tags = [f'"v{i}"' for i in range(16)]
+    gate = threading.Barrier(len(tags))
+    won: list[str | None] = []
+    errors: list[BaseException] = []
+
+    def claim(tag: str) -> None:
+        try:
+            gate.wait()
+            won.append(shared.claim(tag))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=claim, args=(tag,)) for tag in tags]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert len(won) == len(tags)
+    assert len(set(won)) == 1 and won[0] in tags
+
+
+def test_ranged_parts_mixing_etagless_and_strong_etag_fall_back(tmp_path, monkeypatch):
+    def pick(rng: str | None) -> tuple[bytes, str | None]:
+        if rng == "bytes=0-0":
+            return OLD, None
+        if rng is None:
+            return NEWER, V2
+        return (OLD, None) if rng.startswith("bytes=0-") else (NEWER, V2)
+
+    with _Server([]) as srv:
+        srv.pick = pick
+        assert run_parallel(srv, tmp_path, monkeypatch) == NEWER
+    assert srv.requests[-1][0] is None, "must fall back instead of mixing an ETag-less part with a strong-ETag part"
+
+
+def test_download_accepts_a_string_etag(tmp_path):
+    with _Server([(OLD, V1)]) as srv:
+        target = tmp_path / "out.bin"
+        list(dl.download(url=srv.url, save_path=target, session=Session(), etag=V1))
+        assert target.read_bytes() == OLD
+
+
+@pytest.mark.parametrize("tag", [V1, None, 'W/"v1"'], ids=["strong", "no-etag", "weak-only"])
+def test_ranged_parts_after_an_etagless_probe_merge_when_they_agree(tmp_path, monkeypatch, tag):
+    with _Server([(OLD, tag)]) as srv:
+        srv.pick = lambda rng: (OLD, None if rng == "bytes=0-0" else tag)
+        assert run_parallel(srv, tmp_path, monkeypatch) == OLD
+    parts = [rng for rng, _ in srv.requests[1:]]
+    assert srv.requests[0][0] == "bytes=0-0" and len(parts) >= 2 and None not in parts, "no fallback expected"
+
+
+def test_ranged_parts_with_two_etags_after_an_etagless_probe_fall_back_instead_of_mixing(tmp_path, monkeypatch):
+    # whichever part claims the validator first, the other version's parts fail on every try
+    with _Server([]) as srv:
+        srv.pick = split_versions
+        assert run_parallel(srv, tmp_path, monkeypatch) == NEWER
+    assert srv.requests[0][0] == "bytes=0-0"
+    assert srv.requests[-1][0] is None, "the ranged download must fall back to one fresh sequential fetch"
+
+
+def test_dispatch_parts_without_a_probe_etag_rejects_a_part_with_another_etag(tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(dl, "RANGE_PARALLEL_MIN_PART_SIZE", 1024)  # two parts, one per version
+    with _Server([]) as srv:
+        srv.pick = split_versions
+        gen = dl.dispatch_parts(
+            url=srv.url, save_path=tmp_path / "out.bin", session=Session(), total_size=len(OLD), max_workers=2
+        )
+        with pytest.raises(OSError, match="part got ETag"):
+            for _ in gen:
+                pass
+    assert (tmp_path / "out.bin.!dev").exists(), "the control file must stay, so the file never finalizes"

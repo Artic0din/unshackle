@@ -28,12 +28,14 @@ class PlaybackScope:
     """The title dl plays back from ``source``: each one released once, then the source closed on exit.
 
     An error the release raises is logged, so it never hides the error of the title or stops the next one.
+    A close error is logged too once the run failed or was cancelled, so it never replaces that outcome.
     """
 
     def __init__(self, source: TitleSource, log: logging.Logger) -> None:
         self.source = source
         self.log = log
         self.title: Title_T | None = None
+        self.clean = True
 
     def begin(self, title: Title_T) -> None:
         """Release the title before ``title`` as completed, and hold ``title`` until its end."""
@@ -42,6 +44,7 @@ class PlaybackScope:
 
     def end(self, outcome: PlaybackOutcome) -> None:
         """Release the held title with ``outcome``; no title is held after, so a second end does nothing."""
+        self.clean = self.clean and outcome == "completed"
         title, self.title = self.title, None
         if title is None:
             return
@@ -59,7 +62,7 @@ class PlaybackScope:
         try:
             self.end(playback_outcome(exc))
         finally:
-            if exc is None:
+            if self.clean:
                 self.source.close()
             else:
                 try:
