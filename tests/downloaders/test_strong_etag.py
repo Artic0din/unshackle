@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from requests import Session
+from requests import HTTPError, Session
 
 from unshackle.core.downloaders.ranges import Answer, Mode, Verdict, range_answer, strong_etag
 
@@ -120,13 +120,15 @@ class _Server:
     """One resource whose body and ETag header a test can change between requests.
 
     ``versions`` is served by request number, the last one repeating. ``truncate_first`` requests send half their
-    body and close, so the next try resumes. ``honor_if_match`` answers a stale If-Match with a 412.
+    body and close, so the next try resumes. ``honor_if_match`` answers a stale If-Match with a 412, and
+    ``status`` answers every request with that bodiless status.
     """
 
     def __init__(self, versions: list[tuple[bytes, str | None]]) -> None:
         self.versions = versions
         self.truncate_first = 0
         self.honor_if_match = False
+        self.status: int | None = None
         self.requests: list[tuple[str | None, str | None]] = []
         self.lock = threading.Lock()
         server = self
@@ -141,8 +143,8 @@ class _Server:
                     n = len(server.requests)
                     server.requests.append((rng, if_match))
                     body, tag = server.versions[min(n, len(server.versions) - 1)]
-                if server.honor_if_match and if_match is not None and if_match != tag:
-                    self.send_response(412)
+                if server.status is not None or (server.honor_if_match and if_match is not None and if_match != tag):
+                    self.send_response(server.status or 412)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -256,6 +258,22 @@ def test_partial_from_an_earlier_run_records_the_first_strong_etag(tmp_path, mon
     assert [rng for rng, _ in srv.requests][0] == "bytes=1000-"
     assert srv.requests[1][1] == V1
     assert srv.requests[-1] == (None, None)
+
+
+def test_resume_412_without_a_validator_raises_and_keeps_the_partial(tmp_path, monkeypatch):
+    # no If-Match was sent, so a 412 is an ordinary HTTP error: download raises it and never discards the partial
+    monkeypatch.setattr(dl, "MAX_ATTEMPTS", 2)
+    save = tmp_path / "file.bin"
+    tmp = save.with_name("file.bin.!dev")
+    tmp.write_bytes(OLD[:1000])
+    with _Server([(OLD, V1)]) as srv:
+        srv.status = 412
+        with pytest.raises(HTTPError, match="412"):
+            for _ in dl.download(url=srv.url, save_path=save, session=Session()):
+                pass
+    assert srv.requests and all(req == ("bytes=1000-", None) for req in srv.requests)
+    assert tmp.read_bytes() == OLD[:1000]
+    assert not save.exists()
 
 
 def run_parallel(srv: _Server, tmp_path: Path, monkeypatch) -> bytes:
