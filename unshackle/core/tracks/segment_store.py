@@ -185,6 +185,11 @@ class SegmentStore:
         # keeps_segments first: it registers the store, whose resumed checkpoint counts as progress for a renewal
         return self._owned and (keeps_segments(self) or config.continue_downloads)
 
+    @property
+    def renewing(self) -> bool:
+        """True when a URL renewal retries this download in place and the merge output holds a checkpoint."""
+        return self._owned and keeps_segments(self) and "merge" in _sidecar_record(self.save_dir)
+
     def resumable(self, mode: DownloadMode) -> bool:
         """True when the segments of a download in this mode can cross a run boundary.
 

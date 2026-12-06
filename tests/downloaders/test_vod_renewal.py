@@ -40,6 +40,8 @@ from unshackle.core.tracks import Subtitle, Tracks, Video
 from unshackle.core.tracks.segment_store import SegmentStore
 
 SEGMENTS = [bytes([0x10 + i]) * (200 + i) for i in range(4)]
+INIT = b"\x00" * 64
+"""The init section: with one init for every segment, merge_segments makes the merge roll as segments land."""
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -73,7 +75,7 @@ media.m3u8?token={token}
 
 
 def media(token: str) -> bytes:
-    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:4"]
+    lines = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-TARGETDURATION:4", f'#EXT-X-MAP:URI="init.bin?token={token}"']
     for i in range(len(SEGMENTS)):
         lines += ["#EXTINF:4.0,", f"seg{i}.bin?token={token}"]
     return "\n".join([*lines, "#EXT-X-ENDLIST", ""]).encode()
@@ -88,6 +90,8 @@ class CDN:
     def __call__(self, path: str, token: str) -> bytes | int:
         if path == "/media.m3u8":
             return media(token)
+        if path == "/init.bin":
+            return INIT
         if path.startswith("/seg"):
             index = int(path.removeprefix("/seg").removesuffix(".bin"))
             if token not in self.expired and token not in ("t2", "t3", "t4"):
@@ -190,7 +194,7 @@ def test_expired_urls_renew_and_resume_without_refetching_kept_segments(
     download(track, service)
 
     assert service.renew_calls == 1
-    assert track.path is not None and track.path.read_bytes() == b"".join(SEGMENTS)
+    assert track.path is not None and track.path.read_bytes() == INIT + b"".join(SEGMENTS)
     fetches = segment_fetches(server)
     assert fetches["/seg0.bin"] == ["t1"] and fetches["/seg1.bin"] == ["t1"]
     # a worker can still have segment 3 in flight with t1 when segment 2 expires; t1 got 403 for both
@@ -317,7 +321,7 @@ def test_resumed_download_renews_when_its_first_missing_segment_expired(
     download(track, service)
 
     assert service.renew_calls == 1
-    assert track.path is not None and track.path.read_bytes() == b"".join(SEGMENTS)
+    assert track.path is not None and track.path.read_bytes() == INIT + b"".join(SEGMENTS)
     fetches = segment_fetches(server)
     assert "/seg0.bin" not in fetches and "/seg1.bin" not in fetches
     assert fetches["/seg2.bin"] == ["t5", "t2"]
