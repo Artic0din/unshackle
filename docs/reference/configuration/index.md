@@ -33,7 +33,7 @@ Where the file lives, how unshackle discovers it, and how to edit it:
 | [Services & authentication](services.md) | `services`, `credentials`, `firefox_cookies`, `remote_services`, `serve` |
 | [Download & processing](download.md) | `dl`, `continue_downloads`, `merge_segments`, `subtitle`, `audio`, `video`, `muxing`, `language_tags`, `dual_multi_mode`, `existing_file_policy`, `generate_dv_mode`, `hdr10plus_probe` |
 | [Output & naming options](output.md) | `output_template`, `tag`, `tag_rules`, `codec_names`, `tag_group_name`, `tag_imdb_tmdb`, `chapter_fallback_name`, `unicode_filenames`, `filename_replacements` |
-| [DRM & CDM](drm.md) | `cdm`, `remote_cdm`, `decryption`, `decrypt_segments` |
+| [DRM & CDM](drm.md) | `cdm`, `remote_cdm`, `decryption`, `decrypt_segments`, `verify_keys_before_download` |
 | [Network & proxy](network.md) | `network`, `headers`, `proxy_providers` |
 | [Key vault options](vaults.md) | `key_vaults`, `vault_timeout` |
 | [Post-scripts](post-scripts.md) | `post_scripts` |

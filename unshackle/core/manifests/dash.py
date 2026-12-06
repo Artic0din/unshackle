@@ -579,6 +579,7 @@ class DASH:
         segment_durations: list[int] = []
         segment_timescale: float = 0
         init_data: bytes | None = None
+        first_period_end = 0
         track_kid: UUID | None = None
         check_later_encryption = False
         first_period_encrypted = False
@@ -650,6 +651,8 @@ class DASH:
                 if seg not in seen_segments:
                     seen_segments.add(seg)
                     segments.append(seg)
+            if period_idx == 0:
+                first_period_end = len(segments)  # the probe pairs only these with the first period's init_data
             if len(segments) > first_segment:
                 out_start, duration = content_timing[period_idx]
                 if out_start is None or duration is None:
@@ -700,7 +703,9 @@ class DASH:
             progress(downloaded="[yellow]SKIPPED")
             return
 
-        probe_urls = [{"url": url, "headers": {"Range": f"bytes={r}"} if r else {}} for url, r in segments]
+        probe_urls = [
+            {"url": url, "headers": {"Range": f"bytes={r}"} if r else {}} for url, r in segments[:first_period_end]
+        ]
         key_probe.preflight(drm, ctx.license_widevine, track_kid, lambda: init_data, probe_urls, session)
 
         progress(total=len(segments))

@@ -29,6 +29,7 @@ from unshackle.core.utils.subprocess import ffmpeg_decodes
 
 if TYPE_CHECKING:
     from unshackle.core.drm.key_resolution import ContentKeyResolver
+    from unshackle.core.vaults import KeySource
 
 log = logging.getLogger("download")
 
@@ -124,27 +125,35 @@ def settle(
     """
     vaults = resolver.vaults
     remote = 1 if resolver.source and resolver.source.key_arrival.needs_no_cdm else 0
+    returned: set[tuple[UUID, str]] = set()  # flagged pairs a licence gave again, as decrypt_verified keeps them
     for _ in range(len(vaults) + remote + 1):
         keys: dict[UUID, str] = drm.content_keys
-        sourced = {kid: source for kid, key in keys.items() if (source := vaults.source_of(kid, key)) is not None}
-        if not sourced:
-            return
-        result = probe()
-        judged = {kid: source for kid, source in sourced.items() if kid in result.kids}
-        if result.verdict is not Verdict.FAILED or not judged:
-            return
-        bad = {kid: keys.pop(kid) for kid in judged}
+        # a pair another track's check proved wrong lost its vault source, so it is replaced without a probe
+        bad = {kid: key for kid, key in keys.items() if (kid, key) not in returned and vaults.proved_wrong(kid, key)}
+        judged: dict[UUID, KeySource] = {}
+        if not bad:
+            sourced = {kid: source for kid, key in keys.items() if (source := vaults.source_of(kid, key)) is not None}
+            if not sourced:
+                return
+            result = probe()
+            judged = {kid: source for kid, source in sourced.items() if kid in result.kids}
+            if result.verdict is not Verdict.FAILED or not judged:
+                return
+            bad = {kid: keys[kid] for kid in judged}
         for kid, key in bad.items():
+            keys.pop(kid)
             if resolver.LICENSE_KEY_CACHE.get(kid) == key:
                 resolver.LICENSE_KEY_CACHE.pop(kid)
-            log.warning(f"{key} from {judged[kid].name} failed the pre-download check, trying other sources")
-            vaults.flag_bad_key(kid, key)
+            if kid in judged:
+                log.warning(f"{key} from {judged[kid].name} failed the pre-download check, trying other sources")
+                vaults.flag_bad_key(kid, key)
         if licence is None:
             raise ValueError("The content key from the vault did not decrypt the track; run again")
         licence(drm, track_kid=track_kid)
         for kid in sorted(bad):
             if kid != track_kid and kid not in drm.content_keys:
                 licence(drm, track_kid=kid)
+        returned.update((kid, key) for kid, key in bad.items() if drm.content_keys.get(kid) == key)
         vaults.relicensed(bad, drm.content_keys, judged, store=not needs_decode_check(drm))
     raise ValueError("No vault or CDM produced a content key that decrypts the track")
 
@@ -172,7 +181,13 @@ def preflight(
         and binaries.FFMPEG
     ):
         return
-    init_data = init()
+    try:
+        init_data = init()
+    except DownloadCancelled:
+        raise
+    except Exception as e:
+        log.debug(f"Key probe could not fetch the init segment: {e!r}")
+        return
     if not init_data:
         return
     from unshackle.core.session import unrecorded

@@ -303,6 +303,8 @@ def test_valid_vault_key_passes_and_the_download_proceeds(
     assert len(seen) == 1  # no licence after the probe
     assert not local.is_bad_key(KID, KEY)
     assert sorted(set(server.requests)) == sorted(ALL)
+    assert server.requests[: len(PROBED)] == PROBED  # the probe ran before the bulk download
+    assert server.requests.count("/seg_3.m4s") == 2  # once by the probe, once by the bulk download
     assert real_ffmpeg_errors(out) == ""
 
 
@@ -334,8 +336,85 @@ def test_settle_ignores_licence_keys_and_inconclusive_probes() -> None:
     poisoned = MemoryVault(local=False, name="poisoned")
     vaults = keys.vaults
     vaults.supplied(KID, BAD, poisoned)
-    settle(keys, widevine(BAD), None, KID, lambda: INCONCLUSIVE)
+    probed: list[str] = []
+
+    def inconclusive() -> Probe:
+        probed.append("probe")
+        return INCONCLUSIVE
+
+    settle(keys, widevine(BAD), None, KID, inconclusive)
+    assert probed == ["probe"]
     assert vaults.source_of(KID, BAD) is poisoned  # an inconclusive probe flags nothing
+
+
+def test_settle_replaces_a_key_a_sibling_track_already_proved_wrong() -> None:
+    poisoned = MemoryVault({KID: BAD}, local=False, name="poisoned")
+    vaults = Vaults("SVC")
+    vaults.vaults = [poisoned]
+    keys = resolver(vaults, tag="SVC")
+    vaults.supplied(KID, BAD, poisoned)
+    vaults.flag_bad_key(KID, BAD)  # the other track's probe failed the pair it shares with this one
+    drm = widevine(BAD)
+    licensed: list[UUID | None] = []
+
+    def licence(drm: Widevine, track_kid: UUID | None = None) -> None:
+        licensed.append(track_kid)
+        drm.content_keys[KID] = KEY
+
+    settle(keys, drm, licence, KID, lambda: pytest.fail("a pair already proved wrong needs no probe"))
+
+    assert licensed == [KID]
+    assert drm.content_keys == {KID: KEY}
+
+
+def test_dash_probes_only_the_segments_of_the_first_period(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = f"http://127.0.0.1:{server.server_address[1]}/"
+    template = '<SegmentTemplate timescale="12288" initialization="init.mp4" media="seg_$Number$.m4s" startNumber="{n}" presentationTimeOffset="{t}"><SegmentTimeline><S t="{t}" d="24576" r="{r}"/></SegmentTimeline></SegmentTemplate>'
+    periods = [("0", "PT0S", "PT4S", 1, 0, CLEAR_LEAD - 1), ("1", "PT4S", "PT8S", CLEAR_LEAD + 1, 49152, 3)]
+    manifest = f"""<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">
+  <BaseURL>{base}</BaseURL>
+  {
+        "".join(
+            f'<Period id="{pid}" start="{start}" duration="{dur}"><AdaptationSet contentType="video" mimeType="video/mp4" lang="en">'
+            f'<Representation id="v0" codecs="avc1.64000c" bandwidth="266268" width="320" height="180">'
+            f"{template.format(n=n, t=t, r=r)}</Representation></AdaptationSet></Period>"
+            for pid, start, dur, n, t, r in periods
+        )
+    }
+</MPD>"""
+
+    class Probed(Exception):
+        pass
+
+    def preflight(drm: Any, licence: Any, track_kid: Any, init: Any, urls: Any, session: Any) -> None:
+        # a later period can have its own init segment, which the first period's init must not decrypt
+        assert [u["url"] for u in urls] == [f"{base}seg_{i}.m4s" for i in range(1, CLEAR_LEAD + 1)]
+        raise Probed
+
+    monkeypatch.setattr(key_probe, "preflight", preflight)
+    track = DASH.from_text(manifest, url=f"{base}m.mpd").to_tracks("en").videos[0]
+    track.drm = [Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID]))]
+    ctx = DownloadContext(
+        save_path=tmp_path / "out.mp4",
+        save_dir=tmp_path / "seg",
+        progress=partial(lambda **kw: None),
+        license_widevine=lambda drm, track_kid=None: drm.content_keys.__setitem__(KID, KEY),
+    )
+
+    with pytest.raises(Probed):
+        DASH.download_track(track, ctx)
+
+
+def test_a_failed_init_fetch_skips_the_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(key_probe, "PROBE_HOOK", lambda *a: pytest.fail("no init, no probe"))
+
+    def init() -> bytes:
+        raise OSError("connection reset")
+
+    key_probe.preflight(widevine(BAD), None, KID, init, [{"url": "a"}, {"url": "b"}], None)
 
 
 def test_hls_probes_its_init_and_segment_requests_before_the_download(
