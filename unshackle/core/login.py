@@ -16,6 +16,7 @@ from filelock import FileLock
 
 from unshackle.core.config import config
 from unshackle.core.credential import Credential
+from unshackle.core.utils.firefox_cookie_extractor import LOCAL_STORAGE_DOMAIN
 
 
 def get_cookie_path(service: str, profile: str | None) -> Path | None:
@@ -128,19 +129,20 @@ def save_cookies(
     newer value a sign-in saved to the file stays. With none, every cookie is written. With ``seed``, for a session
     whose cookies came from Firefox, not this file, a cookie is also written when the file holds no row for it
     (:func:`cookie_slot`). A save that writes no cookie leaves the file alone, so it never recreates one a sign-in
-    removed as an empty file that fails to load.
+    removed as an empty file that fails to load. A Firefox LocalStorage value is never written, and a write drops
+    the rows of them an earlier version saved (:func:`is_local_storage`).
     """
     if hasattr(cookies, "jar"):
         cookies = cookies.jar
 
-    valid = [cookie for cookie in cookies if cookie.name and cookie.domain]
+    valid = [cookie for cookie in cookies if cookie.name and cookie.domain and not is_local_storage(cookie)]
     slot_scopes: dict[CookieKey, set[CookieKey]] = {}
     for cookie in valid:
         slot_scopes.setdefault(cookie_slot(cookie), set()).add(cookie_scope_key(cookie))
 
     state: dict[CookieKey, tuple] = {}
     with cookie_file_lock(path):
-        cookie_jar = load_cookie_file(path) if path.exists() else MozillaCookieJar(path)
+        cookie_jar = drop_local_storage(load_cookie_file(path)) if path.exists() else MozillaCookieJar(path)
         held_slots = {cookie_slot(c) for c in cookie_jar}
         held_scopes = {cookie_scope_key(c) for c in cookie_jar}
         changed = False
@@ -165,6 +167,18 @@ def save_cookies(
 
 
 CookieKey = tuple[str, str, str]
+
+
+def is_local_storage(cookie: Cookie) -> bool:
+    """Whether ``cookie`` carries a Firefox LocalStorage value, which no cookie file keeps."""
+    return getattr(cookie, "domain", None) == LOCAL_STORAGE_DOMAIN
+
+
+def drop_local_storage(cookie_jar: MozillaCookieJar) -> MozillaCookieJar:
+    """``cookie_jar`` without the Firefox LocalStorage rows an earlier version saved to its cookie file."""
+    for cookie in [c for c in cookie_jar if is_local_storage(c)]:
+        cookie_jar.clear(cookie.domain, cookie.path, cookie.name)
+    return cookie_jar
 
 
 def cookie_key(cookie: Cookie) -> CookieKey:
@@ -206,10 +220,13 @@ def row_state(state: tuple) -> tuple:
 
 
 def login_jar(cookies: Any) -> Iterable[Cookie]:
-    """The cookies of a service's ``login_cookies`` that a sign-in saves, each with a name and a domain."""
+    """The cookies of a service's ``login_cookies`` that a sign-in saves, each with a name and a domain.
+
+    A Firefox LocalStorage value is left out (:func:`is_local_storage`).
+    """
     export = getattr(cookies, "persistable_jar", None)
     jar = export() if callable(export) else getattr(cookies, "jar", cookies)
-    return [c for c in jar if getattr(c, "name", None) and getattr(c, "domain", None)]
+    return [c for c in jar if getattr(c, "name", None) and getattr(c, "domain", None) and not is_local_storage(c)]
 
 
 def snapshot_login_cookies(cookies: Any) -> dict[CookieKey, tuple]:
@@ -240,7 +257,7 @@ def save_login_cookies(
         get_cookie_path(service, profile) or config.directories.cookies / service / f"{profile or 'default'}.txt"
     )
     with cookie_file_lock(cookie_file):
-        target = load_cookie_file(cookie_file) if cookie_file.exists() else None
+        target = drop_local_storage(load_cookie_file(cookie_file)) if cookie_file.exists() else None
         target_keys = {cookie_key(c) for c in target or ()}
         target_by_slot: dict[CookieKey, list[Cookie]] = {}
         for existing in target or ():

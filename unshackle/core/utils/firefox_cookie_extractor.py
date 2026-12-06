@@ -14,16 +14,32 @@ import time
 from contextlib import closing
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path, PurePath
+from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
 
 # Ordinary http(s) LSNG origin directories, e.g. https+++www.example.com or http+++localhost+8080.
 # Container and partitioned origins carry a ^ suffix (^userContextId=1, ^partitionKey=...), which this rejects.
-LSNG_ORIGIN_DIR = re.compile(r"https?\+\+\+([^+^]+)(?:\+\d+)?")
+LSNG_ORIGIN_DIR = re.compile(r"(https?)\+\+\+([^+^]+)(?:\+(\d+))?")
+DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 # A copy takes milliseconds, so a few tries spaced out a little get past a checkpoint or a burst of writes.
 SNAPSHOT_ATTEMPTS = 5
 SNAPSHOT_RETRY_DELAY = 0.05
+
+# The domain of the cookie a LocalStorage key becomes. No request host ends in it, so the cookie is never sent,
+# and a cookie file never keeps it (unshackle.core.login).
+LOCAL_STORAGE_DOMAIN = ".localstorage"
+
+
+class FirefoxCookieJar(CookieJar):
+    """Firefox cookies, plus in :attr:`local_storage` the LocalStorage of each matching origin, such as
+    ``{"https://www.example.com": {"token": "..."}}``, so a key that several origins hold keeps each origin's value.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.local_storage: dict[str, dict[str, str]] = {}
 
 
 def get_firefox_root() -> Path:
@@ -213,36 +229,45 @@ def _decode_lsng_value(value: bytes | str, conversion_type: int, compression_typ
     return raw.decode("utf-8") if conversion_type == 1 else raw.decode("utf-16-le", "surrogatepass")
 
 
-def _legacy_local_storage(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, str]:
-    """Read ordinary origins from the legacy webappsstore.sqlite."""
+def _origin(scheme: str, host: str, port: str | None) -> str:
+    """An origin as a browser writes it, such as https://example.com:8443, leaving out the scheme's default port."""
+    return f"{scheme}://{host}" + (f":{port}" if port and port != DEFAULT_PORTS.get(scheme) else "")
+
+
+def _legacy_local_storage(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, dict[str, str]]:
+    """Read ordinary origins from the legacy webappsstore.sqlite, by origin."""
     ls_db = profile_path / "webappsstore.sqlite"
     if not ls_db.exists():
         return {}
 
     temp_ls = tmp_dir_path / "webappsstore.sqlite"
-    extracted_storage: dict[str, str] = {}
+    extracted_storage: dict[str, dict[str, str]] = {}
     _snapshot_sqlite(ls_db, temp_ls)
     with closing(sqlite3.connect(temp_ls)) as conn:
-        query = "SELECT key, value FROM webappsstore2 WHERE originKey LIKE ?" + _ordinary_only(conn, "webappsstore2")
+        query = "SELECT originKey, key, value FROM webappsstore2 WHERE originKey LIKE ?" + _ordinary_only(
+            conn, "webappsstore2"
+        )
         for host in hosts:
             # Firefox stores LocalStorage as reversed host (e.g., moc.elpmaxe.:https:443)
             # Use strict prefix matching to prevent over-broad harvesting
-            extracted_storage.update(conn.execute(query, (f"{host[::-1]}.%",)).fetchall())
+            for origin_key, key, value in conn.execute(query, (f"{host[::-1]}.%",)):
+                reversed_host_scheme, _, port = origin_key.rpartition(":")
+                reversed_host, _, scheme = reversed_host_scheme.rpartition(":")
+                extracted_storage.setdefault(_origin(scheme, reversed_host[::-1].lstrip("."), port), {})[key] = value
     return extracted_storage
 
 
-def _lsng_local_storage(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, str]:
-    """Read ordinary origins from modern Firefox LocalStorage, storage/default/<origin>/ls/data.sqlite."""
+def _lsng_local_storage(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, dict[str, str]]:
+    """Read ordinary origins from modern Firefox LocalStorage, storage/default/<origin>/ls/data.sqlite, by origin."""
     origins = profile_path / "storage" / "default"
     if not origins.is_dir():
         return {}
 
-    extracted_storage: dict[str, str] = {}
+    extracted_storage: dict[str, dict[str, str]] = {}
     for index, origin in enumerate(sorted(origins.iterdir())):
         match = LSNG_ORIGIN_DIR.fullmatch(origin.name)
-        host = match[1] if match else ""
         ls_db = origin / "ls" / "data.sqlite"
-        if not any(host == h or host.endswith(f".{h}") for h in hosts) or not ls_db.exists():
+        if not match or not any(match[2] == h or match[2].endswith(f".{h}") for h in hosts) or not ls_db.exists():
             continue
         temp_ls = tmp_dir_path / f"ls-{index}.sqlite"
         try:
@@ -251,33 +276,60 @@ def _lsng_local_storage(profile_path: Path, hosts: list[str], tmp_dir_path: Path
                 rows = conn.execute("SELECT key, value, conversion_type, compression_type FROM data").fetchall()
         except (sqlite3.Error, OSError):
             continue
+        values: dict[str, str] = {}
         for key, value, conversion_type, compression_type in rows:
             try:
-                extracted_storage[key] = _decode_lsng_value(value, conversion_type, compression_type)
+                values[key] = _decode_lsng_value(value, conversion_type, compression_type)
             except ValueError:
                 continue
+        if values:
+            extracted_storage.setdefault(_origin(*match.groups()), {}).update(values)
     return extracted_storage
 
 
-def get_local_storage_data(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, str]:
+def get_local_storage_data(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, dict[str, str]]:
     """
-    Extracts LocalStorage tokens of ordinary (not container or partitioned) origins with strict origin matching.
-    Reads the legacy webappsstore.sqlite, then modern LSNG stores, whose values win on a shared key.
+    Extracts LocalStorage tokens of ordinary (not container or partitioned) origins with strict origin matching,
+    keyed by origin (https://www.example.com), so origins that share a key each keep their own value.
+    Reads the legacy webappsstore.sqlite, then modern LSNG stores, whose values win on a key of the same origin.
     Operates within a secure temporary directory.
     """
-    extracted_storage: dict[str, str] = {}
+    extracted_storage: dict[str, dict[str, str]] = {}
     for read in (_legacy_local_storage, _lsng_local_storage):
         try:
-            extracted_storage.update(read(profile_path, hosts, tmp_dir_path))
+            for origin, values in read(profile_path, hosts, tmp_dir_path).items():
+                extracted_storage.setdefault(origin, {}).update(values)
         except Exception:
             pass
     return extracted_storage
 
 
-def get_firefox_cookies(service_settings: dict) -> CookieJar | None:
+def _preferred_local_storage(storage: dict[str, dict[str, str]], hosts: list[str]) -> dict[str, tuple[str, str]]:
+    """Each key's (origin, value) from the first origin that holds it.
+
+    Origins on a configured host exactly come first, in the order of ``hosts``, then the others; https before http,
+    then by origin.
+    """
+
+    def rank(origin: str) -> tuple[int, bool, str]:
+        host = urlsplit(origin).hostname or ""
+        return hosts.index(host) if host in hosts else len(hosts), not origin.startswith("https:"), origin
+
+    preferred: dict[str, tuple[str, str]] = {}
+    for origin in sorted(storage, key=rank):
+        for key, value in storage[origin].items():
+            preferred.setdefault(key, (origin, value))
+    return preferred
+
+
+def get_firefox_cookies(service_settings: dict) -> FirefoxCookieJar | None:
     """
     Extracts cookies and optionally localStorage from Firefox based on provided host patterns.
     Implements security hardening and data consistency (it copies the WAL and SHM sidecars) as per PR review.
+
+    Each LocalStorage key becomes one cookie on LOCAL_STORAGE_DOMAIN, valued from its preferred origin (see
+    _preferred_local_storage), which the cookie's ``origin`` attribute names. The jar's ``local_storage`` holds
+    every origin's values.
     """
     raw_hosts = service_settings.get("hosts", [])
     # Filter empty or dangerously short hosts to prevent full store dumps (Finding #3)
@@ -292,7 +344,7 @@ def get_firefox_cookies(service_settings: dict) -> CookieJar | None:
     except Exception:
         return None
 
-    cookie_jar = CookieJar()
+    cookie_jar = FirefoxCookieJar()
 
     with tempfile.TemporaryDirectory(prefix="unshackle_ff_") as tmp_dir:
         tmp_dir_path = Path(tmp_dir)
@@ -342,15 +394,15 @@ def get_firefox_cookies(service_settings: dict) -> CookieJar | None:
             conn.close()
 
             if use_local_storage:
-                storage_data = get_local_storage_data(profile_path, priority_hosts, tmp_dir_path)
-                for key, val in storage_data.items():
+                cookie_jar.local_storage = get_local_storage_data(profile_path, priority_hosts, tmp_dir_path)
+                for key, (origin, val) in _preferred_local_storage(cookie_jar.local_storage, priority_hosts).items():
                     c = Cookie(
                         version=0,
                         name=key,
                         value=val,
                         port=None,
                         port_specified=False,
-                        domain=".localstorage",
+                        domain=LOCAL_STORAGE_DOMAIN,
                         domain_specified=True,
                         domain_initial_dot=False,
                         path="/",
@@ -360,7 +412,7 @@ def get_firefox_cookies(service_settings: dict) -> CookieJar | None:
                         discard=True,
                         comment=None,
                         comment_url=None,
-                        rest={},
+                        rest={"origin": origin},
                         rfc2109=False,
                     )
                     cookie_jar.set_cookie(c)

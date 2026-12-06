@@ -301,7 +301,9 @@ def test_legacy_local_storage_still_in_the_wal_is_read(profile: Path, scratch: P
     with _live_wal(db, WEBAPPS, WEBAPPS_ROW, [("", "moc.elpmaxe.www.:https:443", "token", "in-wal")]):
         assert _main_file_rows(db, "webappsstore2", scratch) == []
 
-        assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "in-wal"}
+        assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+            "https://www.example.com": {"token": "in-wal"}
+        }
 
 
 def test_lsng_local_storage_still_in_the_wal_is_read(profile: Path, scratch: Path) -> None:
@@ -309,7 +311,9 @@ def test_lsng_local_storage_still_in_the_wal_is_read(profile: Path, scratch: Pat
     with _live_wal(db, LSNG, LSNG_ROW, [("token", UTF8, PLAIN, b"in-wal")]):
         assert _main_file_rows(db, "data", scratch) == []
 
-        assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "in-wal"}
+        assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+            "https://www.example.com": {"token": "in-wal"}
+        }
 
 
 def test_legacy_local_storage_skips_container_and_partitioned_origins(profile: Path, scratch: Path) -> None:
@@ -327,8 +331,8 @@ def test_legacy_local_storage_skips_container_and_partitioned_origins(profile: P
     )
 
     assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
-        "token": "ordinary",
-        "refresh": "null-attributes",
+        "https://www.example.com": {"token": "ordinary"},
+        "https://example.com": {"refresh": "null-attributes"},
     }
 
 
@@ -352,10 +356,12 @@ def test_lsng_values_decode_as_firefox_stores_them(profile: Path, scratch: Path)
     )
 
     assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
-        "utf8": "héllo",
-        "snappy": "abcabcabcabcX",
-        "utf16": "wide",
-        "lone-surrogate": "a\ud800",
+        "https://www.example.com": {
+            "utf8": "héllo",
+            "snappy": "abcabcabcabcX",
+            "utf16": "wide",
+            "lone-surrogate": "a\ud800",
+        }
     }
 
 
@@ -365,9 +371,8 @@ def test_lsng_empty_value_stored_as_text_keeps_every_token(profile: Path, scratc
     _lsng(profile, "https+++b.example.com", [("other", UTF8, PLAIN, b"b-token")])
 
     assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
-        "token": "a-token",
-        "region": "",
-        "other": "b-token",
+        "https://a.example.com": {"token": "a-token", "region": ""},
+        "https://b.example.com": {"other": "b-token"},
     }
 
 
@@ -379,7 +384,10 @@ def test_lsng_reads_only_ordinary_matching_origins(profile: Path, scratch: Path)
     _lsng(profile, "https+++notexample.com", [("other", UTF8, PLAIN, b"other-site")])
     _lsng(profile, "moz-extension+++0b6c1a4e-example.com", [("extension", UTF8, PLAIN, b"extension")])
 
-    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "ordinary", "port": "with-port"}
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+        "https://www.example.com": {"token": "ordinary"},
+        "https://example.com:8443": {"port": "with-port"},
+    }
 
 
 def test_lsng_wins_over_legacy_and_both_are_read(profile: Path, scratch: Path) -> None:
@@ -391,7 +399,9 @@ def test_lsng_wins_over_legacy_and_both_are_read(profile: Path, scratch: Path) -
     )
     _lsng(profile, "https+++www.example.com", [("token", UTF8, PLAIN, b"current")])
 
-    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "current", "legacy": "kept"}
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+        "https://www.example.com": {"token": "current", "legacy": "kept"}
+    }
 
 
 def test_unreadable_lsng_store_leaves_the_others(profile: Path, scratch: Path) -> None:
@@ -400,7 +410,7 @@ def test_unreadable_lsng_store_leaves_the_others(profile: Path, scratch: Path) -
     broken.parent.mkdir(parents=True)
     broken.write_bytes(b"not a database")
 
-    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"token": "ok"}
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {"https://a.example.com": {"token": "ok"}}
 
 
 def test_local_storage_joins_the_cookie_jar(profile: Path) -> None:
@@ -412,6 +422,95 @@ def test_local_storage_joins_the_cookie_jar(profile: Path) -> None:
 
     assert jar is not None
     assert _jar(jar) == {(".example.com", "sid"): "cookie", (".localstorage", "token"): "abcabcabcabcX"}
+    assert jar.local_storage == {"https://www.example.com": {"token": "abcabcabcabcX"}}
+
+
+def _legacy(profile: Path, rows: list[tuple[str, str, str]]) -> None:
+    _write(profile / "webappsstore.sqlite", WEBAPPS, WEBAPPS_ROW, [("", *row) for row in rows])
+
+
+# The same key on two origins, written to the store each test names. Neither origin's host is example.com exactly.
+TWO_ORIGINS = pytest.mark.parametrize(
+    "store",
+    [
+        pytest.param(
+            lambda profile: (
+                _lsng(profile, "https+++www.example.com", [("token", UTF8, PLAIN, b"www")]),
+                _lsng(profile, "https+++api.example.com", [("token", UTF8, PLAIN, b"api")]),
+            ),
+            id="lsng",
+        ),
+        pytest.param(
+            lambda profile: _legacy(
+                profile,
+                [("moc.elpmaxe.www.:https:443", "token", "www"), ("moc.elpmaxe.ipa.:https:443", "token", "api")],
+            ),
+            id="legacy",
+        ),
+    ],
+)
+
+
+@TWO_ORIGINS
+def test_a_key_two_origins_hold_keeps_each_origins_value(
+    profile: Path, scratch: Path, store: Callable[[Path], None]
+) -> None:
+    store(profile)
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+        "https://www.example.com": {"token": "www"},
+        "https://api.example.com": {"token": "api"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("hosts", "origin", "value"),
+    [
+        pytest.param(["example.com"], "https://api.example.com", "api", id="no-exact-host-first-origin"),
+        pytest.param(["example.com", "www.example.com"], "https://www.example.com", "www", id="exact-host"),
+        pytest.param(
+            ["api.example.com", "www.example.com"], "https://api.example.com", "api", id="first-configured-exact-host"
+        ),
+    ],
+)
+@TWO_ORIGINS
+def test_the_local_storage_cookie_takes_the_preferred_origin_and_names_it(
+    profile: Path, store: Callable[[Path], None], hosts: list[str], origin: str, value: str
+) -> None:
+    _write(profile / "cookies.sqlite", COOKIES, COOKIE_ROW, [("", "sid", "cookie", ".example.com")])
+    store(profile)
+
+    jar = ff.get_firefox_cookies({"hosts": hosts, "local_storage": True})
+
+    assert jar is not None
+    assert jar.local_storage == {
+        "https://www.example.com": {"token": "www"},
+        "https://api.example.com": {"token": "api"},
+    }
+    [cookie] = [c for c in jar if c.domain == ff.LOCAL_STORAGE_DOMAIN]
+    assert (cookie.name, cookie.value, cookie.get_nonstandard_attr("origin")) == ("token", value, origin)
+
+
+def test_local_storage_of_another_scheme_or_port_is_its_own_origin(profile: Path, scratch: Path) -> None:
+    _write(profile / "cookies.sqlite", COOKIES, COOKIE_ROW, [])
+    _legacy(
+        profile,
+        [
+            ("moc.elpmaxe.:http:80", "token", "http"),
+            ("moc.elpmaxe.:https:443", "token", "https"),
+            ("moc.elpmaxe.:https:8443", "token", "port"),
+        ],
+    )
+    _lsng(profile, "https+++example.com", [("token", UTF8, PLAIN, b"https-lsng")])
+
+    assert ff.get_local_storage_data(profile, ["example.com"], scratch) == {
+        "http://example.com": {"token": "http"},
+        "https://example.com": {"token": "https-lsng"},
+        "https://example.com:8443": {"token": "port"},
+    }
+    jar = ff.get_firefox_cookies({"hosts": ["example.com"], "local_storage": True})
+    assert jar is not None
+    assert [(c.value, c.get_nonstandard_attr("origin")) for c in jar] == [("https-lsng", "https://example.com")]
 
 
 @pytest.mark.parametrize(

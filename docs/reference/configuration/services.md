@@ -101,7 +101,15 @@ prevent a broad match dumping most of the profile. With an optional `local_stora
 unshackle also pulls matching LocalStorage entries from the legacy `webappsstore.sqlite` and from
 the per-site `storage/default/<origin>/ls/data.sqlite` stores current Firefox writes, which only
 services that keep auth tokens in localStorage rather than in HTTP cookies need. Where both hold a
-key, the per-site store wins. Extraction is read-only.
+key for the same origin, the per-site store wins. Extraction is read-only.
+
+Each LocalStorage key reaches the service as one cookie on the `.localstorage` domain, which is
+never sent to a site and never saved to the service's cookie file. When several matching origins
+(such as `https://www.example.com` and `https://api.example.com`) hold the key, the cookie takes the
+value of an origin whose host is exactly one of `hosts`, the first listed winning, and otherwise
+of the first origin in alphabetical order, preferring `https`. The cookie's `origin` attribute
+(`cookie.get_nonstandard_attr("origin")`) names that origin, and the jar's `local_storage`
+attribute maps every origin to its own keys and values.
 
 Only the ordinary browsing session is read. Cookies and LocalStorage that belong to a
 Multi-Account Container or to partitioned third-party storage are left out, so they cannot
