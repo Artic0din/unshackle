@@ -2580,7 +2580,9 @@ new process that reads the file on disk, so a job fails until you correct a reje
 <code>dashboard.key</code> on a server that started without one, or any command-line flag needs a
 restart, and the log says so. A reload that removes <code>dashboard.key</code> closes the dashboard: its
 routes answer <code>404</code> and an open <code>/api/dashboard/events</code> connection ends. A new
-<code>global_speed_limit</code> applies to jobs that start after the reload; running jobs keep their share.</p>
+<code>global_speed_limit</code> applies to jobs that start after the reload; running jobs keep their share.
+To change the limit for running jobs too, use
+<a href="../../../dev/rest-api/endpoints/#post-apispeed-limit"><code>POST /api/speed-limit</code></a>.</p>
 </div>
 <p><code>server_cdm</code> decides whether the server runs the CDM licensing for that API key. Set it to
 <code>true</code> to enable every service, or to a list of service tags to enable only those. It is <code>false</code>
