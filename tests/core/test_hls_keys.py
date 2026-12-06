@@ -7,6 +7,7 @@ AES-128 segments from a localhost server and compare the output with the plainte
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -387,7 +388,7 @@ def test_each_key_decrypts_behind_its_own_init_segment(
     monkeypatch.setattr(
         hls_module, "decrypt_track", lambda drm, path, *args, **kwargs: heads.append(path.read_bytes()[:5])
     )
-    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress: save_path.touch())
+    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress, durations: save_path.touch())
 
     download(
         server,
@@ -467,7 +468,9 @@ def test_a_clear_span_has_its_own_init_segment_unless_the_span_before_ends_on_th
     monkeypatch.setattr(
         HLS,
         "merge_segments",
-        lambda segments, save_path, progress: save_path.write_bytes(b"".join(s.read_bytes() for s in segments)),
+        lambda segments, save_path, progress, durations: save_path.write_bytes(
+            b"".join(s.read_bytes() for s in segments)
+        ),
     )
 
     result = download(
@@ -633,15 +636,17 @@ def test_a_clear_track_across_an_init_change_decodes_with_ffmpeg(
         text=True,
         check=True,
     ).stderr
-    frames = subprocess.run(
-        [str(binaries.FFProbe), "-v", "error", "-count_frames", "-select_streams", "v:0"]
-        + ["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(output)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    probe = json.loads(
+        subprocess.run(
+            [str(binaries.FFProbe), "-v", "error", "-count_frames", "-select_streams", "v:0"]
+            + ["-show_entries", "stream=nb_read_frames", "-of", "json", str(output)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
     assert errors == ""
-    assert int(frames) == 60
+    assert int(probe["streams"][0]["nb_read_frames"]) == 60
 
 
 @pytest.mark.parametrize("discontinuity", [[], ["#EXT-X-DISCONTINUITY"]], ids=["no-discontinuity", "discontinuity"])
@@ -678,7 +683,7 @@ def test_each_init_segment_under_one_key_tag_decrypts_with_the_key_of_its_own_ke
         "decrypt_track",
         lambda drm, path, *args, **kwargs: decrypted.append((path.read_bytes()[:5], set(drm.content_keys))),
     )
-    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress: save_path.touch())
+    monkeypatch.setattr(HLS, "merge_segments", lambda segments, save_path, progress, durations: save_path.touch())
 
     download(
         server,

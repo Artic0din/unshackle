@@ -24,6 +24,7 @@ from unshackle.core.console import console, prompt_user, publish_authentication,
 from unshackle.core.constants import DownloadCancelled
 from unshackle.core.credential import Credential
 from unshackle.core.launch import launch_keys
+from unshackle.core.notifications import notify_needs_auth
 from unshackle.core.proxies.resolve import pick_proxy
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.search_result import SearchResult
@@ -540,6 +541,7 @@ class Service(TitleSource):
         REST download job relays it through ``prompt_user`` to the job's ``input_prompt``.
         *qr* is the text of a QR code for the user to scan; the terminal that asks the user draws it.
         """
+        notify_needs_auth(self.__class__.__name__, "login input")
         if self._input_bridge is not None:
             return self._input_bridge.request_input(prompt, qr=qr)
         return prompt_user(prompt, qr)
@@ -576,6 +578,7 @@ class Service(TitleSource):
         """
         approval = ApprovalNotice(message, url, code, format_approval_expiry(expires_at), qr)
         self.log.info("Waiting for device approval")
+        notify_needs_auth(self.__class__.__name__, "a login approval")
         if self._input_bridge is not None:
             self._input_bridge.set_approval(approval)
         else:
