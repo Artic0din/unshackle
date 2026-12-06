@@ -15,8 +15,8 @@ from typing import Any
 from filelock import FileLock
 
 from unshackle.core.config import config
-from unshackle.core.credential import Credential
 from unshackle.core.constants import LOCAL_STORAGE_DOMAIN
+from unshackle.core.credential import Credential
 
 
 def get_cookie_path(service: str, profile: str | None) -> Path | None:
@@ -35,17 +35,18 @@ def get_cookie_path(service: str, profile: str | None) -> Path | None:
 
 
 def _cookie_save_path(service: str, profile: str | None) -> Path:
-    """Return the cookie file path for saving, reusing an existing (even dangling) profile symlink."""
+    """Return the cookie file path for saving, reusing an existing (even dangling) symlink for that profile."""
     if existing := get_cookie_path(service, profile):
         return existing
-    candidates = [config.directories.cookies / f"{service}.txt"]
     if profile:
-        candidates.append(config.directories.cookies / service / f"{profile}.txt")
-    candidates.append(config.directories.cookies / service / "default.txt")
-    for candidate in candidates:
+        return config.directories.cookies / service / f"{profile}.txt"
+    for candidate in (
+        config.directories.cookies / f"{service}.txt",
+        config.directories.cookies / service / "default.txt",
+    ):
         if candidate.is_symlink():
             return candidate
-    return config.directories.cookies / service / f"{profile or 'default'}.txt"
+    return config.directories.cookies / service / "default.txt"
 
 
 def get_cookie_jar(service: str, profile: str | None) -> CookieJar | None:

@@ -626,3 +626,32 @@ def test_expiring_last_http_cookie_in_shared_symlink_preserves_profile_links(
     assert shared.exists()
     assert _names(login.load_cookie_file(home_link)) == {"sid": "FRESH"}
     assert _names(login.load_cookie_file(work_link)) == {"sid": "FRESH"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+def test_named_profile_sign_in_does_not_revive_dangling_default_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Expiring a symlinked default file must not let a named profile without its own file overwrite default."""
+    monkeypatch.setattr(config.directories, "cookies", tmp_path)
+    shared_default = tmp_path / "default_shared.txt"
+    shared_default.write_text(HEADER + _row("sid", "default-old"), "utf8")
+    (tmp_path / "EXAMPLE").mkdir()
+    default_link = tmp_path / "EXAMPLE" / "default.txt"
+    default_link.symlink_to(shared_default)
+
+    class _ExpiredJar:
+        jar = CookieJar()
+        server_expired = {(".example.com", "/", "sid")}
+
+    login.save_login_cookies("EXAMPLE", None, _ExpiredJar())
+    assert not shared_default.exists()
+    assert default_link.is_symlink()
+
+    # Signing in as `work` (which has no cookie file) must write EXAMPLE/work.txt, not revive default_shared.txt.
+    login.save_login_cookies("EXAMPLE", "work", _jar(sid="WORK_ONLY"))
+    assert not shared_default.exists()
+    assert login.get_cookie_path("EXAMPLE", None) is None
+    work_file = tmp_path / "EXAMPLE" / "work.txt"
+    assert work_file.exists()
+    assert _names(login.load_cookie_file(work_file)) == {"sid": "WORK_ONLY"}
