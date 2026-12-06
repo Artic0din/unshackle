@@ -53,12 +53,13 @@ class SQLite(Vault):
         if not table:
             return None
 
-        self.create_bad_keys_table()
+        # a read must not write: a kv copy source may be read-only and have no flag table yet
+        flagged = f" AND {UNFLAGGED}" if self.has_table("bad_keys") else ""
         conn = self.conn_factory.get()
         cursor = conn.cursor()
 
         try:
-            cursor.execute(f"SELECT `kid`, `key_` FROM `{table}` t WHERE `key_`!=? AND {UNFLAGGED}", ("0" * 32,))
+            cursor.execute(f"SELECT `kid`, `key_` FROM `{table}` t WHERE `key_`!=?{flagged}", ("0" * 32,))
             yield from cursor.fetchall()
         finally:
             cursor.close()
