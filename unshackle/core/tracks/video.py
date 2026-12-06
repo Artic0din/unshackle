@@ -16,6 +16,7 @@ from langcodes import Language
 from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.drm.verify import has_second_view
+from unshackle.core.tracks import cea708
 from unshackle.core.tracks.subtitle import Subtitle
 from unshackle.core.tracks.track import Track
 from unshackle.core.utilities import FPS, get_boxes, log_event
@@ -750,6 +751,45 @@ class Video(Track):
                 return []
             return [cc_track]
         return []
+
+    def extract_cea708(self) -> list[Subtitle]:
+        """Decode each CEA-708 service the manifest declares (``SERVICE1`` to ``SERVICE63``) into a SubRip CC track.
+
+        A service with no captions is skipped, and a failed extraction logs a warning and returns no tracks,
+        so the download goes on without them.
+        """
+        declared = {n: cc for cc in self.closed_captions if (n := cea708.service_number(cc.get("instream_id")))}
+        if not declared:
+            return []
+        if not self.path:
+            raise ValueError("You must download the track first.")
+        log = logging.getLogger("Video")
+        try:
+            cues = cea708.extract(self.path, declared)
+        except (OSError, ValueError, subprocess.CalledProcessError) as e:
+            log.warning(f"Could not extract CEA-708 Closed Captions from {self.path.name}: {e}")
+            return []
+        tracks = []
+        for n, cc in sorted(declared.items()):
+            if not cues.get(n):
+                log.warning(f"CEA-708 SERVICE{n} has no captions in {self.path.name}; skipping it")
+                continue
+            language = cc.get("language") or self.language
+            track_id = f"cea708-{self.id}-{n}"
+            track = Subtitle(
+                id_=track_id,
+                url="",  # doesn't need to be downloaded
+                codec=Subtitle.Codec.SubRip,
+                language=language,
+                name=cc.get("name") or None,
+                cc=True,
+            )
+            track.sample_start = self.sample_start  # the cues count from the first frame of the sampled video
+            track.path = config.directories.temp / config.filenames.subtitle.format(id=track_id, language=language)
+            track.path.parent.mkdir(parents=True, exist_ok=True)
+            track.path.write_text(cea708.to_srt(cues[n]), encoding="utf8")
+            tracks.append(track)
+        return tracks
 
     def remove_eia_cc(self) -> bool:
         """
