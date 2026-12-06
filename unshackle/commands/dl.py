@@ -59,6 +59,7 @@ from unshackle.core.downloaders import (
     retries_exhausted,
     set_speed_limit,
 )
+from unshackle.core.downloaders.vod_renewal import download_renewing
 from unshackle.core.drm import held_key, own_cipher, verify
 from unshackle.core.drm.discovery import fairplay_only
 from unshackle.core.drm.key_resolution import ContentKeyResolver, needs_no_cdm_system
@@ -2764,19 +2765,24 @@ class dl:
                     ) -> None:
                         # read before the download, whose decrypt of a held-key DRM clears track.drm
                         held = next((drm for drm in track.drm or [] if held_key(drm)), None)
-                        track.download(
-                            session=track.session or service.session,
-                            no_proxy_download=no_proxy_download,
-                            proxy_download=proxy_download,
-                            prepare_drm=prepare_drm_for(track),
-                            cdm=self.cdm,
-                            max_workers=workers,
-                            adaptive_workers=adaptive_workers,
-                            download_processes=download_processes,
-                            progress=progress_callables[i],
-                            on_segments=disk_check.add_segments if disk_check else None,
-                            sample_decrypter=service.sample_decrypter(track),
-                            fairplay_bridge=service.fairplay_bridge() is not None,
+                        download_renewing(
+                            track,
+                            title,
+                            service,
+                            lambda: track.download(
+                                session=track.session or service.session,
+                                no_proxy_download=no_proxy_download,
+                                proxy_download=proxy_download,
+                                prepare_drm=prepare_drm_for(track),
+                                cdm=self.cdm,
+                                max_workers=workers,
+                                adaptive_workers=adaptive_workers,
+                                download_processes=download_processes,
+                                progress=progress_callables[i],
+                                on_segments=disk_check.add_segments if disk_check else None,
+                                sample_decrypter=service.sample_decrypter(track),
+                                fairplay_bridge=service.fairplay_bridge() is not None,
+                            ),
                         )
                         if self.export:
                             self.export.record(title, track, held)

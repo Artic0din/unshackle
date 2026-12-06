@@ -35,6 +35,7 @@ from rich import filesize
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
 from unshackle.core.downloaders.ranges import Mode, Verdict, has_range_header, range_answer
+from unshackle.core.downloaders.vod_renewal import holds_cancel
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import get_debug_logger, get_extension, log_event
 from unshackle.core.utils import run_proxy
@@ -2149,7 +2150,8 @@ def requests(
                             remaining.appendleft((err.index, urls[err.index]))
                         continue
                     elif err:
-                        DOWNLOAD_CANCELLED.set()
+                        if not holds_cancel(err):
+                            DOWNLOAD_CANCELLED.set()
                         yield dict(downloaded="[red]FAILING")
                         pool.shutdown(wait=False, cancel_futures=True)
                         yield dict(downloaded="[red]FAILED")
