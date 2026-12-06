@@ -3,12 +3,14 @@
 Every database here is a real SQLite file laid out the way Firefox writes it.
 """
 
+import logging
+import os
 import shutil
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -444,3 +446,42 @@ def test_snappy_decompress(compressed: bytes, expected: bytes) -> None:
 def test_snappy_decompress_rejects_corrupt_input(corrupt: bytes) -> None:
     with pytest.raises(ValueError):
         ff._snappy_decompress(corrupt)
+
+
+def test_sqlite_readonly_uri_handles_posix_drive_and_unc_paths() -> None:
+    assert (
+        ff._sqlite_readonly_uri(PurePosixPath("/tmp/a b/cookies.sqlite")) == "file:///tmp/a%20b/cookies.sqlite?mode=ro"
+    )
+    assert (
+        ff._sqlite_readonly_uri(PureWindowsPath(r"C:\Temp\cookies.sqlite")) == "file:///C:/Temp/cookies.sqlite?mode=ro"
+    )
+    assert (
+        ff._sqlite_readonly_uri(PureWindowsPath(r"\\server\share\temp\cookies.sqlite"))
+        == "file:////server/share/temp/cookies.sqlite?mode=ro"
+    )
+
+
+def test_file_state_detects_same_size_and_mtime_header_rewrite(tmp_path: Path) -> None:
+    wal = tmp_path / "cookies.sqlite-wal"
+    wal.write_bytes(b"\x37\x7f\x06\x82" + b"\x00" * 96)
+    st = wal.stat()
+    before = ff._file_state(wal)
+
+    wal.write_bytes(b"\x37\x7f\x06\x82" + b"\x01" * 96)
+    os.utime(wal, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    assert ff._file_state(wal) != before
+
+
+def test_snapshot_exhaustion_logs_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    src = tmp_path / "cookies.sqlite"
+    src.write_bytes(b"not a sqlite db")
+    dest = tmp_path / "copy.sqlite"
+    monkeypatch.setattr(ff, "SNAPSHOT_RETRY_DELAY", 0.0)
+
+    with caplog.at_level(logging.WARNING, logger=ff.__name__), pytest.raises(sqlite3.DatabaseError):
+        ff._snapshot_sqlite(src, dest)
+
+    assert any("cookies.sqlite" in r.getMessage() and "snapshot attempts" in r.getMessage() for r in caplog.records)
