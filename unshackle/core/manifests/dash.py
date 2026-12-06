@@ -1508,12 +1508,18 @@ class DASH:
         """
         prefixes = {CEA608_SCHEME: ("CC", 4), CEA708_SCHEME: ("SERVICE", 63)}
         captions: dict[str, dict[str, Any]] = {}
+        bare_schemes: list[str] = []
         for descriptor in DASH.find_elements("Accessibility", adaptation_set, representation, both=True):
             scheme = prefixes.get((descriptor.get("schemeIdUri") or "").strip().lower())
             if not scheme:
                 continue
             prefix, last = scheme
-            for position, raw in enumerate((descriptor.get("value") or "").split(";"), start=1):
+            raw_value = descriptor.get("value")
+            if raw_value is None:
+                if prefix not in bare_schemes:
+                    bare_schemes.append(prefix)
+                continue
+            for position, raw in enumerate(raw_value.split(";"), start=1):
                 item = raw.strip()
                 if not item:
                     continue
@@ -1546,6 +1552,15 @@ class DASH:
                     instream_id,
                     {"language": language, "name": None, "instream_id": instream_id, "characteristics": None},
                 )
+        for prefix in bare_schemes:
+            if not any(cid.startswith(prefix) for cid in captions):
+                instream_id = f"{prefix}1"
+                captions[instream_id] = {
+                    "language": None,
+                    "name": None,
+                    "instream_id": instream_id,
+                    "characteristics": None,
+                }
         return list(captions.values())
 
     @staticmethod

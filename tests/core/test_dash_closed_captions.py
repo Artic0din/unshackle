@@ -94,7 +94,6 @@ def test_malformed_entry_keeps_the_others() -> None:
         accessibility("urn:mpeg:dash:role:2011", "caption"),
         accessibility("urn:scte:dash:cc:cea-999:2015", "1=lang:eng"),
         '<Accessibility value="1=lang:eng"/>',
-        f'<Accessibility schemeIdUri="{CEA708}"/>',
         f'<Role schemeIdUri="{CEA708}" value="1=lang:eng"/>',
     ],
 )
@@ -174,3 +173,12 @@ def test_closed_captions_do_not_change_track_ids() -> None:
     with_cc = DASH.from_text(MPD, "https://example.invalid/m.mpd").to_tracks("en")
     without_cc = DASH.from_text(plain, "https://example.invalid/m.mpd").to_tracks("en")
     assert [v.id for v in with_cc.videos] == [v.id for v in without_cc.videos]
+
+
+def test_valueless_cea_descriptor_emits_default_channel_unless_specified() -> None:
+    assert captions(f'<Accessibility schemeIdUri="{CEA608}"/>') == [entry("CC1", None)]
+    assert captions(f'<Accessibility schemeIdUri="{CEA708}"/>') == [entry("SERVICE1", None)]
+    # Specific channel entries suppress the default fallback for the same scheme.
+    assert captions(f'<Accessibility schemeIdUri="{CEA608}"/>' + accessibility(CEA608, "CC3=spa")) == [
+        entry("CC3", "es")
+    ]
