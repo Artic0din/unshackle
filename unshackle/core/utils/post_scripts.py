@@ -9,7 +9,12 @@ interpreter lookup, so users name the interpreter themselves (``python upload.py
 Scripts are fire-and-forget by default: unshackle spawns them, logs the command, and moves
 on. With ``wait: true`` unshackle waits for the script to exit, which runs heavy scripts one
 at a time over a season pack. It logs the exit code, but a script never changes unshackle's
-own exit code, and unshackle never captures output or times a script out.
+own exit code, and unshackle never captures output. A waited script that outlives its
+``timeout`` is stopped, together with its process group.
+
+A script never inherits unshackle's environment: it gets the OS, path and locale variables in
+``SAFE_ENV``, the variables its entry names in ``pass_env``, and an ``UNSHACKLE_*`` variable
+for each post-script variable. Proxy credentials, API keys and tokens stay with unshackle.
 """
 
 from __future__ import annotations
@@ -18,11 +23,12 @@ import logging
 import os
 import re
 import shlex
+import signal
 import subprocess
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
 from unshackle.core import process_exit
 from unshackle.core.config import config
@@ -45,6 +51,44 @@ _NO_MEDIA = SimpleNamespace(video_tracks=[], audio_tracks=[])
 """Stands in for MediaInfo on the failure path: the title's template builder needs the two track lists."""
 
 _warned_entries: set[str] = set()
+
+SAFE_ENV = (
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LANGUAGE",
+    "TERM",
+    "TZ",
+)
+"""Parent variables every script gets: what a process needs to find programs, temp space and its locale."""
+
+DEFAULT_TIMEOUT = 120.0
+"""Seconds a ``wait: true`` script may run before unshackle stops it. ``timeout: 0`` or ``null`` disables it."""
+
+KILL_GRACE = 5.0
+"""Seconds between asking a timed-out script's process group to stop and killing it."""
+
+
+class Entry(NamedTuple):
+    command: str
+    wait: bool = False
+    timeout: float | None = DEFAULT_TIMEOUT
+    pass_env: tuple[str, ...] = ()
+
+
+def _warn_once(key: str, message: str, *args: Any) -> None:
+    if key not in _warned_entries:
+        _warned_entries.add(key)
+        log.warning(message, *args)
 
 
 def tokenize(command: str) -> list[str]:
@@ -176,11 +220,48 @@ def season_context(context: dict[str, str], folder: Path) -> dict[str, str]:
     return out | {"folder": str(folder)}
 
 
-def _entries(event: str, mode: str, overrides: Sequence[str] = ()) -> Iterator[tuple[str, bool]]:
-    """``(command, wait)`` pairs for this event and mode. --postscript replaces the config list."""
+def child_env(context: dict[str, str], event: str, mode: str, pass_env: Sequence[str] = ()) -> dict[str, str]:
+    """The whole environment a script runs with. Nothing else from ``os.environ`` reaches it."""
+    env = {name: os.environ[name] for name in (*SAFE_ENV, *pass_env) if name in os.environ}
+    metadata = {**context, "event": event, "mode": mode}
+    for key, value in metadata.items():
+        if re.fullmatch(r"\w+", key):
+            env[f"UNSHACKLE_{key.upper()}"] = str(value).replace("\0", "")  # NUL cannot cross exec
+    return env
+
+
+def _timeout(entry: dict[str, Any], command: str) -> float | None:
+    if "timeout" not in entry:
+        return DEFAULT_TIMEOUT
+    value = entry["timeout"]
+    if value is None or (not isinstance(value, bool) and value == 0):
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value)
+    _warn_once(
+        f"{command}\0timeout",
+        "Ignoring invalid post_scripts timeout %r, using %ss (use 0 or null to disable)",
+        value,
+        DEFAULT_TIMEOUT,
+    )
+    return DEFAULT_TIMEOUT
+
+
+def _pass_env(entry: dict[str, Any], command: str) -> tuple[str, ...]:
+    raw = entry.get("pass_env") or ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(name, str) and name for name in raw):
+        _warn_once(f"{command}\0pass_env", "Ignoring malformed post_scripts pass_env %r: expected a list of names", raw)
+        return ()
+    return tuple(raw)
+
+
+def _entries(event: str, mode: str, overrides: Sequence[str] = ()) -> Iterator[Entry]:
+    """The entries to run for this event and mode. --postscript replaces the config list."""
     if overrides:
         if event == "success" and mode == "file":
-            yield from ((command, False) for command in overrides)
+            yield from (Entry(command) for command in overrides)
         return
 
     raw = config.post_scripts
@@ -202,26 +283,44 @@ def _entries(event: str, mode: str, overrides: Sequence[str] = ()) -> Iterator[t
         entry_event = str(entry.get("event") or "success")
         entry_mode = str(entry.get("mode") or "file")
         if entry_event not in EVENTS or entry_mode not in MODES:
-            if command not in _warned_entries:
-                _warned_entries.add(command)
-                log.warning(
-                    "Ignoring post_scripts entry with unknown event/mode %r/%r (valid: %s / %s)",
-                    entry_event,
-                    entry_mode,
-                    "|".join(EVENTS),
-                    "|".join(MODES),
-                )
+            _warn_once(
+                command,
+                "Ignoring post_scripts entry with unknown event/mode %r/%r (valid: %s / %s)",
+                entry_event,
+                entry_mode,
+                "|".join(EVENTS),
+                "|".join(MODES),
+            )
             continue
         if entry_event != event or entry_mode != mode:
             continue
-        yield command, bool(entry.get("wait", False))
+        yield Entry(command, bool(entry.get("wait", False)), _timeout(entry, command), _pass_env(entry, command))
+
+
+def _stop(proc: subprocess.Popen[bytes]) -> None:
+    """Stop a timed-out script and everything it started: SIGTERM to its group, then SIGKILL."""
+    if os.name == "nt":
+        proc.kill()
+        proc.wait()
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)  # start_new_session made the script its own group leader
+        except OSError:  # the group is already gone
+            pass
+        try:
+            proc.wait(timeout=KILL_GRACE)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+    proc.wait()
 
 
 def dispatch(event: str, mode: str, context: dict[str, str], overrides: Sequence[str] = ()) -> None:
     """Spawn every post-script configured for `event` and `mode`, or none when a signal stops the process. Never raises."""
     if process_exit.stopping():
         return
-    for command, wait in _entries(event, mode, overrides):
+    for command, wait, timeout, pass_env in _entries(event, mode, overrides):
         try:
             tokens = tokenize(command)
         except ValueError as e:  # shlex: unbalanced quote in the command template
@@ -250,13 +349,29 @@ def dispatch(event: str, mode: str, context: dict[str, str], overrides: Sequence
             else {"start_new_session": True}
         )
         try:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, **detach)
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, env=child_env(context, event, mode, pass_env), **detach
+            )
         except (OSError, ValueError) as e:
             log.warning("Post-script failed to start (%s): %s", e, redact_text(redact_path(argv[0])))
             continue
         if wait:
             with console.status(f"Waiting for post-script ({redact_path(argv[0])})...", spinner="dots"):
-                rc = proc.wait()
+                try:
+                    rc = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _stop(proc)
+                    log.warning(
+                        "Post-script exceeded its %ss timeout and was stopped: %s",
+                        f"{timeout:g}",
+                        redact_text(redact_path(argv[0])),
+                    )
+                    log_event(
+                        "post_script_timeout",
+                        message=f"Post-script for {event}/{mode} timed out after {timeout:g}s",
+                        context={"event": event, "mode": mode, "command": safe_command, "timeout": timeout},
+                    )
+                    continue
             log.debug("Post-script exited %s: %s", rc, safe_command)
             log_event(
                 "post_script_exit",
