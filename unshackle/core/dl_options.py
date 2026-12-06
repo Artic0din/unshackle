@@ -137,6 +137,7 @@ DL_OPTIONS: dict[str, ApiOption | None] = {
     "real_video_bitrate": CLI_ONLY,
     "real_audio_bitrate": CLI_ONLY,
     "speed_limit": CLI_ONLY,
+    "nfo": CLI_ONLY,
 }
 """Every dl option, by its API and config name (``DL_OPTION_ALIASES`` gives the click name where it differs).
 

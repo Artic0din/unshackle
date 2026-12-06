@@ -597,6 +597,34 @@ A directory at the destination stops the run instead of being replaced.
 existing_file_policy: keep_both
 ```
 
+## `nfo`
+
+- **Type:** `dict` &nbsp;·&nbsp; **Default:** every key `false`
+
+Write Kodi, Jellyfin, Emby and Plex `.nfo` metadata files, and optionally artwork, beside each muxed movie and episode.
+Samples, `--no-mux` track files and songs get none.
+`--nfo` or `--no-nfo` overrides `enabled` for one run.
+
+| Key | Writes |
+|-----|--------|
+| `enabled` | `<video name>.nfo`: a `<movie>` with the title, year, plot and the run's TMDB, IMDb and TVDB IDs, or an `<episodedetails>` with the episode title, show title, season, episode, air date and plot. |
+| `tvshow_nfo` | `tvshow.nfo` with the show title, year and IDs, in the show folder: the folder the series folder template names with `{title}`, or the title folder when no folder template is set. A template with no such folder, or one below a folder that holds a variable, writes none. |
+| `artwork` | The image a service gives as `cover_url`: `<video name>-poster` for a movie, `<video name>-thumb` for an episode. A `series_cover_url` becomes `poster` in the show folder. |
+
+The `.nfo` and the poster or thumb follow [`existing_file_policy`](#existing_file_policy), also beside a video that `skip` left.
+Each file gets the read permissions of its video.
+`tvshow.nfo` and the show `poster` are only written when the show folder has none.
+Artwork comes from a new HTTPS request that carries no service cookies, headers, `.netrc` login or proxy.
+Only a JPEG, PNG or WebP image of at most 12 MiB, fetched within 60 seconds, is saved.
+A sidecar that cannot be fetched or written logs a warning, and the download still succeeds.
+
+```yaml
+nfo:
+  enabled: true
+  tvshow_nfo: true
+  artwork: true
+```
+
 ## `hdr10plus_probe`
 
 - **Type:** `bool` &nbsp;·&nbsp; **Default:** `true`

@@ -236,6 +236,44 @@ def test_speed_limit_forces_single_process(server, tmp_path, monkeypatch):
         assert f.read_bytes() == seg_body(int(f.stem.split("_")[1]))
 
 
+def test_an_uncapped_bucket_lets_the_batch_fan_out(server, tmp_path, monkeypatch):
+    """An uncap keeps the bucket for the transfers that hold it, but must not keep the fan-out off."""
+    fanned = []
+
+    def mp(**kwargs):
+        fanned.append(len(kwargs["urls"]))
+        return iter(())
+
+    monkeypatch.setattr(dl, "download_multiprocess", mp)
+    n = dl.MP_MIN_SEGMENTS
+    urls = [{"url": url(server, f"/seg/{i}.bin")} for i in range(n)]
+    dl.set_speed_limit(1_000_000_000)
+    dl.set_speed_limit(None)
+    for _ in dl.requests(urls, output_dir=tmp_path, filename="seg_{i:04}.bin", max_workers=4, processes=2):
+        pass
+    assert fanned == [n]
+
+
+def test_an_uncap_between_two_rate_reads_does_not_fail_the_download(server, tmp_path, monkeypatch):
+    """A live uncap can clear the rate between two reads of it; the chunk size must use one read."""
+
+    class Uncapped:
+        reads = 0
+
+        @property
+        def rate(self):
+            self.reads += 1
+            return 1_000_000_000 if self.reads % 2 else None  # every second read sees the uncap
+
+        def consume(self, n):
+            pass
+
+    monkeypatch.setattr(dl, "speed_limiter", Uncapped())
+    for _ in dl.requests([{"url": url(server, "/seg/0.bin")}], output_dir=tmp_path, filename="seg.bin", max_workers=1):
+        pass
+    assert (tmp_path / "seg.bin").read_bytes() == seg_body(0)
+
+
 def test_children_carry_session_params(server, tmp_path):
     """Services keep their access token in session.params. A child that loses it gets a 403 per segment."""
     server.require_query = "at=auth-token"

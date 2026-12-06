@@ -547,11 +547,16 @@ Show download jobs, with optional filtering and sorting.
           "notice": null,
           "qr": null,
           "approval": null,
-          "authentication": null
+          "authentication": null,
+          "speed_limit": 2000000.0
         }
       ]
     }
     ```
+
+`speed_limit` is the cap in bytes/sec that the job's worker runs with, or `null` for none. A queued
+job shows `null` until it starts, unless an admin gave it its own limit. The field is an addition, so
+the change is backward compatible: a client that ignores fields it does not know needs no change.
 
 With `full=true`, each job additionally includes `parameters` (with secrets redacted), `started_time`, `completed_time`, `output_files`, `error_message`, `error_details`, and `error_code`. When you start the server with `--debug-api`, each job also includes `error_traceback` and `worker_stderr`.
 
@@ -744,6 +749,37 @@ says where the login stands, with no free text; like `approval`, only the job's 
     The job keeps its download slot while it waits. It fails with `AUTH_FAILED` if nobody
     answers the prompt within 10 minutes.
 
+### `POST /api/download/jobs/{job_id}/speed-limit`
+
+Give a queued or running job its own speed limit. A running job takes it at once, mid-download,
+without a restart. A later change of the [global speed limit](#post-apispeed-limit) leaves the job's
+own limit alone. Needs `admin: true` on the API key or the `api_secret` itself.
+
+`speed_limit` is bytes/sec as a number, or a size such as `500k`, `5M` or `1.5G` (bytes, not bits).
+`0` or `null` removes the job's cap. Every transfer in the job's worker follows the change, except
+segments a multiprocess batch already handed to its child processes, which keep the cap they started with.
+
+=== "Request"
+
+    ```json
+    { "speed_limit": "5M" }
+    ```
+
+=== "Response `200`"
+
+    ```json
+    { "job_id": "b0f7c8e2-...", "speed_limit": 5000000.0 }
+    ```
+
+| Status | Error code | Meaning |
+| --- | --- | --- |
+| `200` | - | Limit applied. |
+| `400` | `INVALID_INPUT` | The body is not JSON, or it has no `speed_limit`. |
+| `400` | `INVALID_PARAMETERS` | `speed_limit` is negative, not a number or size, NaN, or infinite. |
+| `403` | `FORBIDDEN` | The API key is not an admin key. |
+| `404` | `JOB_NOT_FOUND` | No such job. |
+| `409` | `CONFLICT` | The job is completed, failed or cancelled. |
+
 ---
 
 ## Server management
@@ -861,6 +897,44 @@ Remove a single persisted history entry. Returns **`204 No Content`** (empty bod
 | --- | --- | --- |
 | `204` | - | Entry removed (empty body). |
 | `404` | `NOT_FOUND` | No such entry (or outside your allowlist). |
+
+### `GET /api/speed-limit`
+
+Read `serve.global_speed_limit` and the equal share of it that each download job slot gets, both in
+bytes/sec, `null` for no cap. Any API key may read it. `/api/dashboard/status` carries the same two fields.
+
+=== "Response `200`"
+
+    ```json
+    { "global_speed_limit": 8000000.0, "job_speed_limit": 4000000.0 }
+    ```
+
+### `POST /api/speed-limit`
+
+Change the global speed limit while the server runs. Each running job without its own limit takes its
+new share at once, mid-download; jobs that start later get it too. The change lasts until the next
+config reload or restart, which go back to the file's value. Needs `admin: true` on the API key or the
+`api_secret` itself. The body and the `400` replies are those of
+[`POST /api/download/jobs/{job_id}/speed-limit`](#post-apidownloadjobsjob_idspeed-limit); `0` or `null`
+removes the cap.
+
+=== "Request"
+
+    ```json
+    { "speed_limit": "20M" }
+    ```
+
+=== "Response `200`"
+
+    ```json
+    { "global_speed_limit": 20000000.0, "job_speed_limit": 10000000.0 }
+    ```
+
+| Status | Error code | Meaning |
+| --- | --- | --- |
+| `200` | - | Limit applied. |
+| `400` | `INVALID_INPUT` or `INVALID_PARAMETERS` | Bad body or speed limit. |
+| `403` | `FORBIDDEN` | The API key is not an admin key. |
 
 ### `POST /api/maintenance/clear-cache` and `POST /api/maintenance/clear-temp`
 
