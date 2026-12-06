@@ -253,6 +253,26 @@ def test_kv_add_with_vault_reports_that_a_decrypt_labs_vault_stores_no_keys(
     ]
 
 
+def test_kv_add_empty_file_on_decrypt_labs_vault_does_not_report_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    empty = tmp_path / "empty.txt"
+    empty.write_text("# comment only\n", encoding="utf-8")
+    monkeypatch.setattr(kv_module.config, "key_vaults", [DECRYPT_LABS_VAULT])
+    monkeypatch.setattr(kv_module.Services, "get_vault_tag", lambda name: name)
+    no_requests(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger="kv"):
+        result = CliRunner().invoke(kv_module.kv, ["add", str(empty), "-s", "EXAMPLE", "-v", "labs"])
+
+    assert result.exit_code == 0, result.output
+    assert kv_lines(caplog) == [
+        "Adding 0 Content Keys to labs HTTP",
+        "labs HTTP: 0 newly added, 0 already existed (skipped)",
+        "Done!",
+    ]
+
+
 def test_kv_add_with_vault_skips_a_decrypt_labs_vault_and_adds_to_the_next(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
