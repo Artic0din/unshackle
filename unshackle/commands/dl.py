@@ -3093,11 +3093,20 @@ class dl:
                                 )
                                 continue
                             try:
-                                cc_lang = (
-                                    Language.get(video_track.closed_captions[0]["language"])
-                                    if has_manifest_cc and video_track.closed_captions[0].get("language")
-                                    else title.language or video_track.language
+                                cc1_lang = (
+                                    next(
+                                        (
+                                            cc["language"]
+                                            for cc in video_track.closed_captions
+                                            if (cc.get("instream_id") or "").strip().strip('"').upper() == "CC1"
+                                            and cc.get("language")
+                                        ),
+                                        None,
+                                    )
+                                    if has_manifest_cc
+                                    else None
                                 )
+                                cc_lang = Language.get(cc1_lang) if cc1_lang else title.language or video_track.language
                                 track_id = f"ccextractor-{video_track.id}"
                                 cc = video_track.ccextractor(
                                     track_id=track_id,
