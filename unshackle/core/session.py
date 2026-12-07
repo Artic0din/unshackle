@@ -446,6 +446,8 @@ class RnetCookieAdapter(MutableMapping):
         if self._session is not None:
             hosts |= set(self._session._origins)
         if domain is not None:
+            if domain.lower() == LOCAL_STORAGE_DOMAIN:
+                return []
             host = domain.lstrip(".")
             hosts = {url for url in hosts if (urlparse(url).hostname or "") == host} | {f"https://{host}"}
         paths = {c.path for c in cookies if c.path and c.path != "/" and (name is None or c.name == name)}
