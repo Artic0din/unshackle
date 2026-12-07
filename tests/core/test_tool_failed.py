@@ -62,6 +62,19 @@ def test_a_failed_run_logs_the_reason_without_the_command(monkeypatch: pytest.Mo
     assert KEY not in str(logged[0])
 
 
+def test_run_tool_enforces_timeout_and_logs_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    logged: list[dict] = []
+    monkeypatch.setattr(
+        subprocess_module, "get_debug_logger", lambda: SimpleNamespace(log=lambda **kw: logged.append(kw))
+    )
+    cmd = [sys.executable, "-c", "import time; time.sleep(5)", KEY]
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tool("tool", cmd, "tool step", timeout=0.05)
+    assert len(logged) == 1 and logged[0]["level"] == "ERROR"
+    assert logged[0]["context"]["returncode"] is None and logged[0]["context"]["timed_out"] is True
+    assert KEY not in str(logged[0])
+
+
 def stub(tmp_path: Path, name: str, script: str) -> Path:
     """A shell script ``name`` in ``tmp_path`` that runs ``script``."""
     path = tmp_path / name

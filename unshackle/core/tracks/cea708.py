@@ -18,6 +18,8 @@ from unshackle.core import binaries
 from unshackle.core.utils.subprocess import run_tool
 
 SERVICE_ID = re.compile(r"SERVICE([1-9]|[1-5][0-9]|6[0-3])", re.IGNORECASE)
+PROBE_TIMEOUT = 30
+EXTRACT_TIMEOUT = 120
 
 AVC_SEI = 6
 HEVC_PREFIX_SEI = 39
@@ -437,6 +439,7 @@ def read_access_units(path: Path) -> tuple[bool, list[tuple[float, bytes]]]:
             path,
         ],
         "ffprobe cea708 codec",
+        timeout=PROBE_TIMEOUT,
     )
     streams = json.loads(probe.stdout or b"{}").get("streams") or [{}]
     codec = streams[0].get("codec_name")
@@ -470,6 +473,7 @@ def read_access_units(path: Path) -> tuple[bool, list[tuple[float, bytes]]]:
                 sei,
             ],
             "ffmpeg cea708 sei",
+            timeout=EXTRACT_TIMEOUT,
         )
         packets = run_tool(
             "ffprobe",
@@ -485,6 +489,7 @@ def read_access_units(path: Path) -> tuple[bool, list[tuple[float, bytes]]]:
                 sei,
             ],
             "ffprobe cea708 sei",
+            timeout=EXTRACT_TIMEOUT,
         )
     units = []
     for packet in json.loads(packets.stdout or b"{}").get("packets", []):

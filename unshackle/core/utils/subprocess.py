@@ -29,7 +29,7 @@ def log_tool_run(
     dl = get_debug_logger()
     if not dl:
         return
-    failed = bool(returncode)
+    failed = returncode != 0
     dl.log(
         level="ERROR" if failed and not handled else "DEBUG",
         operation="tool_run",
@@ -92,14 +92,33 @@ def is_handled(returncode: int, stderr: bytes, handled: tuple[int | str, ...]) -
 
 
 def run_tool(
-    tool: str, args: Sequence[str | Path], label: str, *, handled: tuple[int | str, ...] = (), **context: object
+    tool: str,
+    args: Sequence[str | Path],
+    label: str,
+    *,
+    timeout: float | None = None,
+    handled: tuple[int | str, ...] = (),
+    **context: object,
 ) -> subprocess.CompletedProcess:
     """Run args with its output captured as bytes, log a tool_run entry under label, and raise ToolFailed on a non-zero exit.
 
     A failure that ``handled`` names (an exit code or a stderr text) still raises, but logs at DEBUG.
     """
     start = time.monotonic()
-    p = subprocess.run(args, capture_output=True)
+    try:
+        p = subprocess.run(args, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log_tool_run(
+            label,
+            tool,
+            None,
+            duration_ms=round((time.monotonic() - start) * 1000, 1),
+            handled=False,
+            timed_out=True,
+            timeout=timeout,
+            **context,
+        )
+        raise
     error = ToolFailed(tool, p.returncode, args, p.stdout, p.stderr) if p.returncode else None
     if error:
         context["reason"] = error.reason

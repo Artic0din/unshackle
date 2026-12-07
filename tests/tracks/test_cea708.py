@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.tracks import Video, cea708
 from unshackle.core.tracks.cea708 import Cue
@@ -285,7 +288,14 @@ def test_extract_cea708_tracks_share_the_video_sample_start(tmp_path: Path, monk
     assert [t.sample_start for t in track.extract_cea708()] == [12.5, 12.5]
 
 
-@pytest.mark.parametrize("error", [OSError("ffmpeg missing"), subprocess.CalledProcessError(1, ["ffmpeg"])])
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("ffmpeg missing"),
+        subprocess.CalledProcessError(1, ["ffmpeg"]),
+        subprocess.TimeoutExpired(["ffmpeg"], 120),
+    ],
+)
 def test_extract_cea708_warns_and_goes_on_when_extraction_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
 ) -> None:
@@ -296,6 +306,61 @@ def test_extract_cea708_warns_and_goes_on_when_extraction_fails(
     with caplog.at_level(logging.WARNING):
         assert video(tmp_path, MANIFEST_CC).extract_cea708() == []
     assert "Could not extract CEA-708" in caplog.text
+
+
+def test_read_access_units_passes_bounded_timeouts_to_all_media_tool_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_run_tool(
+        tool: str, args: Any, label: str, *, timeout: float | None = None, **_: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        calls.append((tool, label, timeout))
+        if label == "ffprobe cea708 codec":
+            return subprocess.CompletedProcess(args, 0, b'{"streams":[{"codec_name":"h264"}]}', b"")
+        if label == "ffprobe cea708 sei":
+            return subprocess.CompletedProcess(args, 0, b'{"packets":[]}', b"")
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(binaries, "FFMPEG", Path("/usr/bin/ffmpeg"))
+    monkeypatch.setattr(binaries, "FFProbe", Path("/usr/bin/ffprobe"))
+    monkeypatch.setattr(cea708, "run_tool", fake_run_tool)
+
+    hevc, units = cea708.read_access_units(tmp_path / "v.mp4")
+    assert hevc is False
+    assert units == []
+    assert [tool for tool, _, _ in calls] == ["ffprobe", "ffmpeg", "ffprobe"]
+    assert all(isinstance(t, (int, float)) and math.isfinite(t) and t > 0 for _, _, t in calls)
+
+
+def test_extract_cea708_cleans_up_temp_files_when_media_tool_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sys_tmp = tmp_path / "sys_tmp"
+    app_tmp = tmp_path / "app_tmp"
+    sys_tmp.mkdir()
+    app_tmp.mkdir()
+
+    def fake_run_tool(
+        tool: str, args: list[Any], label: str, *, timeout: float | None = None, **_: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        if label == "ffprobe cea708 codec":
+            return subprocess.CompletedProcess(args, 0, b'{"streams":[{"codec_name":"h264"}]}', b"")
+        Path(args[-1]).write_bytes(b"partial")
+        raise subprocess.TimeoutExpired(args, timeout or 1)
+
+    monkeypatch.setattr(binaries, "FFMPEG", Path("/usr/bin/ffmpeg"))
+    monkeypatch.setattr(binaries, "FFProbe", Path("/usr/bin/ffprobe"))
+    monkeypatch.setattr(cea708, "run_tool", fake_run_tool)
+    monkeypatch.setattr(tempfile, "tempdir", str(sys_tmp))
+    monkeypatch.setattr(config.directories, "temp", app_tmp)
+
+    with caplog.at_level(logging.WARNING):
+        assert video(tmp_path, MANIFEST_CC).extract_cea708() == []
+    assert "Could not extract CEA-708" in caplog.text
+    assert list(sys_tmp.iterdir()) == []
+    assert list(app_tmp.iterdir()) == []
 
 
 def test_extract_cea708_does_nothing_without_declared_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
