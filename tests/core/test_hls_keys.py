@@ -1130,8 +1130,16 @@ def test_license_first_refuses_later_uri_key_403_before_any_segment(
         )
         HLS.download_track(t, ctx)
 
-    with pytest.raises(requests.HTTPError, match="403"):
-        license_before_download([track], 1, run_one, lambda _: None, skip_subtitle_errors=False)
+    from unshackle.core.events import events
+
+    def noop(*_: Any, **__: Any) -> None:
+        pass
+
+    try:
+        with pytest.raises(requests.HTTPError, match="403"):
+            license_before_download([track], 1, run_one, noop, skip_subtitle_errors=False)
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, noop)
 
     if first_path is not None:
         assert first_path in server.requests
@@ -1186,7 +1194,15 @@ def test_license_first_validates_and_reuses_uri_keys_in_download_pass(
         )
         HLS.download_track(t, ctx)
 
-    license_before_download([track], 1, run_one, lambda _: None, skip_subtitle_errors=False)
+    from unshackle.core.events import events
+
+    def noop(*_: Any, **__: Any) -> None:
+        pass
+
+    try:
+        license_before_download([track], 1, run_one, noop, skip_subtitle_errors=False)
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, noop)
     prepass_key_requests = [path for path in server.requests if path in key_paths]
     assert prepass_key_requests == key_paths
     assert not [path for path in server.requests if path.endswith(".ts")]
@@ -1241,7 +1257,15 @@ def test_license_first_ignores_refused_uri_key_on_filtered_span(
         )
         HLS.download_track(t, ctx)
 
-    license_before_download([track], 1, run_one, lambda _: None, skip_subtitle_errors=False)
+    from unshackle.core.events import events
+
+    def noop(*_: Any, **__: Any) -> None:
+        pass
+
+    try:
+        license_before_download([track], 1, run_one, noop, skip_subtitle_errors=False)
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, noop)
 
     assert "/k1" in server.requests
     assert "/k2" not in server.requests
