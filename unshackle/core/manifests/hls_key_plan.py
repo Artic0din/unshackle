@@ -6,7 +6,6 @@ import copy
 import logging
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin
 from uuid import UUID
 
 import m3u8
@@ -127,41 +126,24 @@ class HlsKeyPlan:
             return None
         return HLS.get_track_kid_from_init(self.track, read_init or self.read_init, init_section)
 
-    @staticmethod
-    def _uri_key_url(key: m3u8.model.Key) -> str | None:
-        if not key.uri or key.uri.startswith("data:"):
-            return None
-        return urljoin(key.base_uri or "", key.uri)
-
-    def _cached_uri_drm(self, key: m3u8.model.Key) -> DRM_T | None:
-        if not uri_key(key):
-            return None
-        url = self._uri_key_url(key)
-        if url is None:
-            return None
-        uri_keys = (self.track.data.get("hls") or {}).get("uri_keys")
-        if not isinstance(uri_keys, dict) or url not in uri_keys:
-            return None
-        cls = ClearKey if key.method == "AES-128" else SampleAES
-        return cls(key=uri_keys[url], iv=key.iv)
-
     def key_drm(self, key: m3u8.model.Key, kid: UUID | None) -> tuple[DRM_T, bool]:
         """The DRM of `key` with the init Key ID `kid`, and whether this call built it.
 
         The cache reads the extra attributes of the tag too: `str(key)` leaves out KEYID, and an m3u8 tag object is not
-        hashable. URI keys fetched during a ``--license-first`` prepass are cached by resolved URL on ``track.data`` so
-        the download pass reuses them without re-fetching.
+        hashable. URI keys fetched during a ``--license-first`` prepass are cached by full tag key so the download pass
+        reuses them without re-fetching.
         """
         at = (str(key), key.base_uri, tuple(sorted(key._extra_params.items())), kid)
         if at in self.drms:
             return self.drms[at], False
-        cached = self._cached_uri_drm(key)
-        if cached is not None:
-            self.drms[at] = cached
-            return cached, True
+        if uri_key(key) and not DOWNLOAD_LICENSE_FIRST.is_set():
+            cached_drms: dict[Any, DRM_T] | None = self.track.__dict__.get("_license_first_uri_drms")
+            if cached_drms is not None and (cached := cached_drms.pop(at, None)) is not None:
+                self.drms[at] = cached
+                return cached, True
         drm = self.drms[at] = HLS.get_drm(key, self.session, **({"kid": kid} if kid else {}))
-        if uri_key(key) and isinstance(drm, ClearKey) and (url := self._uri_key_url(key)) is not None:
-            self.track.data.setdefault("hls", {}).setdefault("uri_keys", {})[url] = drm.key
+        if uri_key(key) and DOWNLOAD_LICENSE_FIRST.is_set() and isinstance(drm, (ClearKey, SampleAES)):
+            self.track.__dict__.setdefault("_license_first_uri_drms", {})[at] = drm
         return drm, True
 
     def license(self, ctx: DownloadContext) -> None:
