@@ -8,20 +8,22 @@ from uuid import UUID
 import click
 import pytest
 from click.testing import CliRunner, Result
+from pywidevine.cdm import Cdm as WidevineCdm
+from pywidevine.pssh import PSSH
 
 from unshackle.commands import dl as dl_module
-from unshackle.core.constants import DOWNLOAD_CANCELLED
-from unshackle.core.drm import ClearKeyCENC
+from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY
+from unshackle.core.drm import ClearKeyCENC, Widevine
 from unshackle.core.drm.clearkey_cenc import b64url_encode_nopad
 from unshackle.core.drm.key_resolution import ContentKeyResolver
 from unshackle.core.manifests import url
 from unshackle.core.titles import Movie, Movies
-from unshackle.core.tracks import Audio, Chapters, Track, Tracks, Video
+from unshackle.core.tracks import Audio, Chapters, Subtitle, Track, Tracks, Video
 
 pytestmark = pytest.mark.usefixtures("example_service")
 
-KIDS = {"video": UUID(int=1), "audio": UUID(int=2)}
-SECONDARY_VIDEO_KID = UUID(int=3)
+KIDS = {"video": UUID(int=1), "audio": UUID(int=2), "sub": UUID(int=3)}
+SECONDARY_VIDEO_KID = UUID(int=4)
 
 
 class Run:
@@ -36,6 +38,8 @@ class Run:
         video_kids: list[UUID] | None = None,
         cached_keys: dict[UUID, str] | None = None,
         omit_kids: set[UUID] | None = None,
+        subtitles: list[Subtitle] | None = None,
+        cdm: Any = None,
     ) -> None:
         self.licences: list[str] = []
         self.fetched: list[str] = []
@@ -47,6 +51,8 @@ class Run:
         self.video_kids = video_kids or [KIDS["video"]]
         self.cached_keys = dict(cached_keys or {})
         self.omit_kids = set(omit_kids or ())
+        self.subtitles = subtitles or []
+        self.cdm = cdm
 
     def licence(self, *_: Any, challenge: bytes, track: Track, **__: Any) -> dict:
         self.licences.append(track.id)
@@ -63,7 +69,9 @@ class Run:
 
     def fetch(self, *, output_dir: Path, filename: str, **_: Any) -> Any:
         self.fetched.append(filename)
-        (output_dir / filename).write_bytes(b"media bytes")
+        (output_dir / filename).write_bytes(
+            b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhi\n" if filename.endswith(".vtt") else b"media bytes"
+        )
         yield {"file_downloaded": output_dir / filename}
 
     def complete(self, track: Track, ctx: Any, drm: Any, **_: Any) -> None:
@@ -81,6 +89,10 @@ class Run:
             kids = self.video_kids if track.id == "video" else [KIDS[track.id]]
             track.drm = [ClearKeyCENC(kids=kids)]
             track.downloader = self.fetch
+        for sub in self.subtitles:
+            if sub.descriptor == Track.Descriptor.URL:
+                sub.downloader = self.fetch
+            tracks.add(sub)
         return tracks
 
     def __call__(self, *args: str) -> Result:
@@ -95,15 +107,17 @@ class Run:
         patch(service, "get_tracks", lambda _, title: self.tracks())
         patch(service, "get_chapters", lambda self, title: Chapters())
         patch(service, "get_clearkey_license", self.licence)
+        patch(service, "get_widevine_license", self.licence)
         patch(service, "on_track_downloaded", lambda _, track: self.downloaded.append(track.path))
         patch(Track, "get_key_id", lambda track, *a, **k: KIDS[track.id])
+        patch(Widevine, "get_content_keys", lambda drm, *, licence, **_: licence(challenge=b""))
         patch(url, "complete_track", self.complete)
         patch(ContentKeyResolver, "LICENSE_KEY_CACHE", dict(self.cached_keys))
         patch(dl_module.TitleMetadata, "search", lambda self, *a, **k: None)
         patch(dl_module.config, "key_vaults", [])
         patch(dl_module.config, "output_template", {"movies": "{title}"})
         patch(dl_module.config.directories, "temp", self.tmp_path / "temp")
-        patch(dl_module.dl, "get_cdm", lambda self, *a, **k: None)
+        patch(dl_module.dl, "get_cdm", lambda _dl, *a, **k: self.cdm)
         patch(dl_module.dl.cli, "_result_callback", dl_module.dl.cli._result_callback)
         cli = (
             "-o",
@@ -263,3 +277,93 @@ def test_without_license_first_cached_primary_skips_secondary_advertised_key(
 
     assert result.exit_code == 0, result.output
     assert run.licences == []
+
+
+def _hls_encrypted_subtitle(tmp_path: Path) -> Subtitle:
+    pssh = PSSH.new(key_ids=[KIDS["sub"]], system_id=PSSH.SystemId.Widevine).dumps()
+    playlist = tmp_path / "sub.m3u8"
+    playlist.write_text(
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:6\n"
+        "#EXT-X-TARGETDURATION:6\n"
+        '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,'
+        f'{pssh}",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",KEYFORMATVERSIONS="1"\n'
+        "#EXTINF:6.0,\n"
+        "seg0.vtt\n"
+        "#EXT-X-ENDLIST\n",
+        encoding="utf-8",
+    )
+    subtitle = Subtitle(
+        id_="sub",
+        url="https://example.invalid/sub.m3u8",
+        language="en",
+        codec=Subtitle.Codec.WebVTT,
+        descriptor=Track.Descriptor.HLS,
+        from_file=playlist,
+    )
+    assert not subtitle.drm
+    return subtitle
+
+
+def _stub_widevine_cdm() -> WidevineCdm:
+    cdm = object.__new__(WidevineCdm)
+    cdm.system_id = 0
+    cdm.security_level = 3
+    return cdm
+
+
+def test_hls_playlist_encrypted_subtitle_refusal_stops_before_any_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    subtitle = _hls_encrypted_subtitle(tmp_path)
+    run = Run(monkeypatch, tmp_path, refuse="sub", subtitles=[subtitle], cdm=_stub_widevine_cdm())
+
+    result = run("--license-first")
+
+    assert "Licence refused for track sub" in result.output
+    assert result.exit_code == 1
+    assert run.licences == ["video", "audio", "sub"]
+    assert run.fetched == []
+
+
+def test_hls_playlist_encrypted_subtitle_refusal_is_skipped_with_skip_subtitle_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    subtitle = _hls_encrypted_subtitle(tmp_path)
+    run = Run(monkeypatch, tmp_path, refuse="sub", subtitles=[subtitle], cdm=_stub_widevine_cdm())
+
+    result = run("--license-first", "--skip-subtitle-errors")
+
+    assert result.exit_code == 0, result.output
+    assert sorted(run.fetched) == ["Audio_audio.mp4", "Video_video.mp4"]
+    assert "sub" in run.licences
+
+
+def test_unmarked_url_subtitle_is_skipped_in_licence_pass_and_downloads_normally(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    subtitle = Subtitle(
+        id_="sub",
+        url="https://example.invalid/s.vtt",
+        language="en",
+        codec=Subtitle.Codec.WebVTT,
+        descriptor=Track.Descriptor.URL,
+    )
+    assert not subtitle.drm
+
+    calls: list[tuple[str, bool]] = []
+    real_download_track = url.download_track
+
+    def spy_download_track(track: Any, ctx: Any, session: Any) -> None:
+        calls.append((track.id, DOWNLOAD_LICENCE_ONLY.is_set()))
+        real_download_track(track, ctx, session)
+
+    monkeypatch.setattr(url, "download_track", spy_download_track)
+    run = Run(monkeypatch, tmp_path, subtitles=[subtitle])
+
+    result = run("--license-first")
+
+    assert result.exit_code == 0, result.output
+    assert ("sub", True) not in calls
+    assert ("sub", False) in calls
+    assert "Subtitle_sub.vtt" in run.fetched

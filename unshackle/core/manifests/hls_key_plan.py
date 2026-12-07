@@ -13,8 +13,8 @@ from m3u8 import M3U8
 
 from unshackle.core.cdm.choice import drm_system
 from unshackle.core.cdm.detect import cdm_system
-from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY, AnyTrack
-from unshackle.core.drm import DRM_T, CustomDRM, PlayReady, Widevine, own_cipher
+from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_LICENCE_ONLY, DOWNLOAD_LICENSE_FIRST, AnyTrack
+from unshackle.core.drm import DRM_T, ClearKey, CustomDRM, PlayReady, SampleAES, Widevine, own_cipher
 from unshackle.core.manifests.hls import HLS
 from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, key_spans, uri_key
 from unshackle.core.manifests.segment_pipeline import license_drm, licensing
@@ -121,8 +121,8 @@ class HlsKeyPlan:
         init_section: m3u8.model.InitializationSection | None,
         read_init: ReadInit | None = None,
     ) -> UUID | None:
-        """The Key ID of the init segment of a span under `key`; an AES-128 key, or a span with no init, has none."""
-        if key.method == "AES-128" or init_section is None:
+        """The Key ID of the init segment of a span under `key`; a URI key, or a span with no init, has none."""
+        if uri_key(key) or init_section is None:
             return None
         return HLS.get_track_kid_from_init(self.track, read_init or self.read_init, init_section)
 
@@ -130,12 +130,20 @@ class HlsKeyPlan:
         """The DRM of `key` with the init Key ID `kid`, and whether this call built it.
 
         The cache reads the extra attributes of the tag too: `str(key)` leaves out KEYID, and an m3u8 tag object is not
-        hashable.
+        hashable. URI keys fetched during a ``--license-first`` prepass are cached by full tag key so the download pass
+        reuses them without re-fetching.
         """
         at = (str(key), key.base_uri, tuple(sorted(key._extra_params.items())), kid)
         if at in self.drms:
             return self.drms[at], False
+        if uri_key(key) and not DOWNLOAD_LICENSE_FIRST.is_set():
+            cached_drms: dict[Any, DRM_T] | None = self.track.__dict__.get("_license_first_uri_drms")
+            if cached_drms is not None and (cached := cached_drms.pop(at, None)) is not None:
+                self.drms[at] = cached
+                return cached, True
         drm = self.drms[at] = HLS.get_drm(key, self.session, **({"kid": kid} if kid else {}))
+        if uri_key(key) and DOWNLOAD_LICENSE_FIRST.is_set() and isinstance(drm, (ClearKey, SampleAES)):
+            self.track.__dict__.setdefault("_license_first_uri_drms", {})[at] = drm
         return drm, True
 
     def license(self, ctx: DownloadContext) -> None:
@@ -143,7 +151,8 @@ class HlsKeyPlan:
 
         The DRM of the first EXT-X-KEY tag replaces the track's DRM and keeps its content keys; under --all-drm the
         tag of the other system joins it. Without an EXT-X-KEY tag it licenses the track's own DRM, a bridge stub once
-        per Key ID. Like `license_later`, a licence-only run fetches no AES-128 or SAMPLE-AES key.
+        per Key ID. Like `license_later`, a ``--skip-dl`` licence-only run fetches no AES-128 or SAMPLE-AES key, while
+        a ``--license-first`` prepass validates and caches URI keys across all selected spans.
         """
         span = next((span for span in self.spans if self.keys.get(span.start)), None)
         if span is None:
@@ -153,12 +162,16 @@ class HlsKeyPlan:
             return
         key = self.keys[span.start]
         assert key is not None
-        if DOWNLOAD_LICENCE_ONLY.is_set() and uri_key(key):
+        if DOWNLOAD_LICENCE_ONLY.is_set() and not DOWNLOAD_LICENSE_FIRST.is_set() and uri_key(key):
             self.drm = None
             self.track.drm = []
             return
         kid = self.kid(key, span.init_section)
-        drm, _ = self.key_drm(key, kid)
+        if DOWNLOAD_LICENSE_FIRST.is_set() and uri_key(key):
+            with licensing(ctx):
+                drm, _ = self.key_drm(key, kid)
+        else:
+            drm, _ = self.key_drm(key, kid)
         if isinstance(drm, (Widevine, PlayReady)):
             for held in self.track.drm or []:
                 drm.content_keys.update(getattr(held, "content_keys", None) or {})
@@ -216,12 +229,18 @@ class HlsKeyPlan:
     def license_later(self, ctx: DownloadContext) -> None:
         """License each later pair of EXT-X-KEY tag and init Key ID once.
 
-        It fetches no AES-128 or SAMPLE-AES key: a licence-only run needs none. Under --all-drm, each later
-        Widevine or PlayReady span exposes its own matching alternate DRM on `track.drm` while licensing.
+        A ``--skip-dl`` licence-only run fetches no AES-128 or SAMPLE-AES key; a ``--license-first`` prepass validates
+        and caches each selected span's URI key before any segment downloads. Under --all-drm, each later Widevine or
+        PlayReady span exposes its own matching alternate DRM on `track.drm` while licensing.
         """
         for span in self.spans:
             key = self.keys.get(span.start)
-            if key is None or uri_key(key):
+            if key is None:
+                continue
+            if uri_key(key):
+                if DOWNLOAD_LICENSE_FIRST.is_set():
+                    with licensing(ctx):
+                        self.key_drm(key, None)
                 continue
             kid = self.kid(key, span.init_section)
             drm, new = self.key_drm(key, kid)

@@ -1067,3 +1067,206 @@ def test_a_licence_only_uri_lead_under_all_drm_licenses_matching_session_alterna
     assert licensed_systems == [("Widevine", [KID_B]), ("PlayReady", [KID_B])]
     assert track.drm == []
     assert "/gone" not in server.requests
+
+
+def _serve_with_403(server: Any, monkeypatch: pytest.MonkeyPatch, forbidden: set[str]) -> None:
+    """Make the localhost test server answer HTTP 403 for paths in `forbidden`."""
+    original_do_get = _Handler.do_GET
+
+    def do_get(handler: _Handler) -> None:
+        if handler.path in forbidden:
+            with handler.server.lock:
+                handler.server.requests.append(handler.path)
+            handler.send_response(403)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        original_do_get(handler)
+
+    monkeypatch.setattr(_Handler, "do_GET", do_get)
+
+
+@pytest.mark.parametrize(
+    ("tags", "first_path", "refused_path"),
+    [
+        pytest.param({0: [K1], 3: [K2]}, "/k1", "/k2", id="aes-128-later-span"),
+        pytest.param({0: [ID_A], 3: [ID_B]}, "/id-a", "/id-b", id="identity-sample-aes-later-span"),
+        pytest.param({0: [WV_A], 3: [K2]}, None, "/k2", id="drm-then-aes-128"),
+        pytest.param({0: [WV_A], 2: [NONE], 3: [ID_B]}, None, "/id-b", id="drm-then-identity-sample-aes"),
+    ],
+)
+def test_license_first_refuses_later_uri_key_403_before_any_segment(
+    server: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tags: dict[int, list[str]],
+    first_path: str | None,
+    refused_path: str,
+) -> None:
+    """With --license-first, a 403 on a later span's URI key fails in the prepass before any media segment downloads."""
+    from unshackle.commands.dl import license_before_download
+
+    _serve_with_403(server, monkeypatch, {refused_path})
+    server.routes |= {
+        "/media.m3u8": playlist(tags).encode(),
+        "/k1": KEYS["k1"],
+        "/id-a": KEYS["k1"],
+        **{f"/s{i}.ts": PLAIN[i] for i in range(len(PLAIN))},
+    }
+    track = Audio(
+        url=f"http://127.0.0.1:{server.server_address[1]}/media.m3u8",
+        language="en",
+        descriptor=Track.Descriptor.HLS,
+    )
+
+    def run_one(t: Any, _: int) -> None:
+        ctx = DownloadContext(
+            save_path=tmp_path / "out.bin",
+            save_dir=tmp_path / "seg",
+            progress=lambda **kw: None,
+            session=requests.Session(),
+            cdm=cdm_type_stub("widevine"),
+            license_widevine=lambda drm, track_kid=None: drm.content_keys.update({kid: "01" * 16 for kid in drm.kids}),
+        )
+        HLS.download_track(t, ctx)
+
+    from unshackle.core.events import events
+
+    def noop(*_: Any, **__: Any) -> None:
+        pass
+
+    try:
+        with pytest.raises(requests.HTTPError, match="403"):
+            license_before_download([track], 1, run_one, noop, skip_subtitle_errors=False)
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, noop)
+
+    if first_path is not None:
+        assert first_path in server.requests
+    assert refused_path in server.requests
+    assert not [path for path in server.requests if path.endswith(".ts")]
+
+
+@pytest.mark.parametrize(
+    ("tags", "key_paths", "keys"),
+    [
+        pytest.param({0: [K1], 3: [K2]}, ["/k1", "/k2"], ["k1"] * 3 + ["k2"] * 3, id="aes-128-rotation"),
+        pytest.param({0: [ID_A], 3: [ID_B]}, ["/id-a", "/id-b"], None, id="identity-sample-aes-rotation"),
+    ],
+)
+def test_license_first_validates_and_reuses_uri_keys_in_download_pass(
+    server: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tags: dict[int, list[str]],
+    key_paths: list[str],
+    keys: list[str] | None,
+) -> None:
+    """--license-first fetches each selected span's URI key once in the prepass and reuses it during download."""
+    from unshackle.commands.dl import license_before_download
+    from unshackle.core.drm import SampleAES
+
+    monkeypatch.setattr(binaries, "FFmpeg", None)
+    if keys is None:
+        monkeypatch.setattr(SampleAES, "decrypt", lambda self, path: None)
+    server.routes |= {
+        "/media.m3u8": playlist(tags).encode(),
+        "/k1": KEYS["k1"],
+        "/k2": KEYS["k2"],
+        "/id-a": KEYS["k1"],
+        "/id-b": KEYS["k2"],
+        **{f"/s{i}.ts": encrypt(i, keys[i] if keys else None) for i in range(len(PLAIN))},
+    }
+    track = Audio(
+        url=f"http://127.0.0.1:{server.server_address[1]}/media.m3u8",
+        language="en",
+        descriptor=Track.Descriptor.HLS,
+    )
+
+    def run_one(t: Any, _: int) -> None:
+        ctx = DownloadContext(
+            save_path=tmp_path / "out.bin",
+            save_dir=tmp_path / "seg",
+            progress=lambda **kw: None,
+            session=requests.Session(),
+            cdm=cdm_type_stub("widevine"),
+            license_widevine=lambda drm, track_kid=None: None,
+        )
+        HLS.download_track(t, ctx)
+
+    from unshackle.core.events import events
+
+    def noop(*_: Any, **__: Any) -> None:
+        pass
+
+    try:
+        license_before_download([track], 1, run_one, noop, skip_subtitle_errors=False)
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, noop)
+    prepass_key_requests = [path for path in server.requests if path in key_paths]
+    assert prepass_key_requests == key_paths
+    assert not [path for path in server.requests if path.endswith(".ts")]
+
+    run_one(track, 0)
+    all_key_requests = [path for path in server.requests if path in key_paths]
+    assert all_key_requests == key_paths
+    if keys is not None:
+        assert (tmp_path / "out.bin").read_bytes() == b"".join(PLAIN)
+
+
+def test_skip_dl_still_skips_uri_keys_even_when_later_span_is_403(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plain --skip-dl (DOWNLOAD_LICENCE_ONLY without --license-first) still skips all URI key fetches."""
+    _serve_with_403(server, monkeypatch, {"/k1", "/k2"})
+    DOWNLOAD_LICENCE_ONLY.set()
+    download(server, tmp_path, monkeypatch, {0: [K1], 3: [K2]}, cdm=cdm_type_stub("widevine"))
+
+    assert "/k1" not in server.requests
+    assert "/k2" not in server.requests
+    assert not [path for path in server.requests if path.endswith(".ts")]
+
+
+def test_license_first_ignores_refused_uri_key_on_filtered_span(
+    server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 403 key URL on a span dropped by OnSegmentFilter must not fail --license-first."""
+    from unshackle.commands.dl import license_before_download
+
+    _serve_with_403(server, monkeypatch, {"/k2"})
+    server.routes |= {
+        "/media.m3u8": playlist({0: [K1], 3: [K2]}).encode(),
+        "/k1": KEYS["k1"],
+        **{f"/s{i}.ts": encrypt(i, "k1") for i in range(3)},
+    }
+    track = Audio(
+        url=f"http://127.0.0.1:{server.server_address[1]}/media.m3u8",
+        language="en",
+        descriptor=Track.Descriptor.HLS,
+    )
+    track.OnSegmentFilter = lambda seg: seg.uri in {"s3.ts", "s4.ts", "s5.ts"}
+
+    def run_one(t: Any, _: int) -> None:
+        ctx = DownloadContext(
+            save_path=tmp_path / "out.bin",
+            save_dir=tmp_path / "seg",
+            progress=lambda **kw: None,
+            session=requests.Session(),
+            cdm=cdm_type_stub("widevine"),
+            license_widevine=lambda drm, track_kid=None: None,
+        )
+        HLS.download_track(t, ctx)
+
+    from unshackle.core.events import events
+
+    def noop(*_: Any, **__: Any) -> None:
+        pass
+
+    try:
+        license_before_download([track], 1, run_one, noop, skip_subtitle_errors=False)
+    finally:
+        events.unsubscribe(events.Types.TRACK_DOWNLOADED, noop)
+
+    assert "/k1" in server.requests
+    assert "/k2" not in server.requests
+    assert not [path for path in server.requests if path.endswith(".ts")]

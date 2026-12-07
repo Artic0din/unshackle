@@ -276,3 +276,245 @@ async def test_session_store_close_ends_pending_creations_and_refuses_new_sessio
             await store.create("EXAMPLE", object(), pending=pending)
 
     assert store.peek("in-flight") is None
+
+
+class PlaybackService(Service):
+    """Records release_playback and close calls in order, optionally raising on selected title IDs."""
+
+    LICENSE_FIRST = False
+
+    def __init__(self, release_errors: dict[str, type[BaseException]] | None = None) -> None:
+        super().__init__()
+        self.release_errors = release_errors or {}
+        self.events: list[tuple[str, ...]] = []
+        self.session = type("StubHttpSession", (), {"headers": {}, "cookies": []})()
+
+    def get_tracks(self, title: object) -> object:
+        from unshackle.core.tracks import Tracks
+
+        return Tracks()
+
+    def get_chapters(self, title: object) -> list[object]:
+        return []
+
+    def decrypts_samples(self, track: object) -> bool:
+        return False
+
+    def fairplay_bridge(self) -> None:
+        return None
+
+    def release_playback(self, title: object, outcome: str) -> None:
+        title_id = str(getattr(title, "id", title))
+        self.events.append(("release", title_id, outcome))
+        if err := self.release_errors.get(title_id):
+            raise err(f"release boom for {title_id}")
+
+    def close(self) -> None:
+        self.events.append(("close",))
+        super().close()
+
+
+def _movie(title_id: str) -> object:
+    from unshackle.core.titles.movie import Movie
+
+    return Movie(id_=title_id, service=object, name=f"Film {title_id}", year=2024, language=None)
+
+
+async def _session_with_titles(
+    store: SessionStore,
+    service: PlaybackService,
+    title_ids: tuple[str, ...] = ("title-1",),
+    session_id: str = "sess",
+) -> session_store_module.SessionEntry:
+    entry = await store.create("EXAMPLE", service, session_id=session_id)
+    for title_id in title_ids:
+        entry.title_map[title_id] = _movie(title_id)
+    entry.presence.attached()
+    return entry
+
+
+async def test_delete_without_release_releases_active_title_as_failed_before_close(
+    store: SessionStore,
+) -> None:
+    service = PlaybackService()
+    await _session_with_titles(store, service)
+
+    resp = await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    assert resp.status == 200
+
+    await handlers.session_delete_handler("sess")
+    await settled(store)
+
+    assert service.events == [("release", "title-1", "failed"), ("close",)]
+
+
+@pytest.mark.parametrize("via", ["get", "sweep"])
+async def test_expiry_without_release_releases_active_title_as_failed_before_close(
+    store: SessionStore, via: str
+) -> None:
+    service = PlaybackService()
+    entry = await _session_with_titles(store, service)
+
+    resp = await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    assert resp.status == 200
+    entry.idle_since = time.monotonic() - store.ttl - 100
+
+    if via == "get":
+        assert await store.get("sess") is None
+    else:
+        assert await store.cleanup_expired() == 1
+    await settled(store)
+
+    assert service.events == [("release", "title-1", "failed"), ("close",)]
+
+
+async def test_shutdown_without_release_releases_active_title_as_failed_before_close(
+    store: SessionStore,
+) -> None:
+    service = PlaybackService()
+    await _session_with_titles(store, service)
+
+    resp = await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    assert resp.status == 200
+
+    await store.close()
+
+    assert service.events == [("release", "title-1", "failed"), ("close",)]
+
+
+async def test_normal_release_clears_active_title_so_retirement_does_not_double_release(
+    store: SessionStore,
+) -> None:
+    service = PlaybackService()
+    await _session_with_titles(store, service)
+
+    await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    await handlers.session_release_handler({"title_id": "title-1", "outcome": "completed"}, "sess")
+    await store.delete("sess")
+    await settled(store)
+
+    assert service.events == [("release", "title-1", "completed"), ("close",)]
+
+
+async def test_failed_release_handler_keeps_active_title_for_retirement_retry(
+    store: SessionStore,
+) -> None:
+    service = PlaybackService(release_errors={"title-1": RuntimeError})
+    await _session_with_titles(store, service)
+
+    await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    await handlers.session_release_handler({"title_id": "title-1", "outcome": "completed"}, "sess")
+    await store.delete("sess")
+    await settled(store)
+
+    assert service.events == [
+        ("release", "title-1", "completed"),
+        ("release", "title-1", "failed"),
+        ("close",),
+    ]
+
+
+async def test_reused_track_id_across_episodes_does_not_reactivate_completed_episode(
+    store: SessionStore,
+) -> None:
+    from unshackle.core.tracks import Tracks, Video
+
+    service = PlaybackService()
+    entry = await _session_with_titles(store, service, title_ids=("ep-1", "ep-2"))
+
+    entry.add_tracks("ep-1", Tracks([Video(id_="v1", url="https://example.invalid/1.mp4", language="en")]))
+    entry.mark_track_active("v1")
+    await handlers.session_release_handler({"title_id": "ep-1", "outcome": "completed"}, "sess")
+
+    entry.add_tracks("ep-2", Tracks([Video(id_="v1", url="https://example.invalid/2.mp4", language="en")]))
+    entry.mark_track_active("v1")
+    await handlers.session_release_handler({"title_id": "ep-2", "outcome": "completed"}, "sess")
+
+    await store.delete("sess")
+    await settled(store)
+
+    assert service.events == [
+        ("release", "ep-1", "completed"),
+        ("release", "ep-2", "completed"),
+        ("close",),
+    ]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, SystemExit], ids=["raises", "exits"])
+async def test_failing_release_on_retirement_still_releases_other_titles_and_closes(
+    store: SessionStore, caplog: pytest.LogCaptureFixture, error: type[BaseException]
+) -> None:
+    service = PlaybackService(release_errors={"title-1": error})
+    await _session_with_titles(store, service, title_ids=("title-1", "title-2"))
+
+    await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    await handlers.session_tracks_handler({"title_id": "title-2"}, "sess")
+
+    with caplog.at_level(logging.WARNING, logger="api.session"):
+        await store.delete("sess")
+        await settled(store)
+
+    assert service.events == [
+        ("release", "title-1", "failed"),
+        ("release", "title-2", "failed"),
+        ("close",),
+    ]
+    assert "release boom for title-1" in caplog.text
+
+
+async def test_license_request_marks_title_active_for_retirement_release(
+    store: SessionStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from aiohttp import web
+
+    from unshackle.core.api import server_keys
+    from unshackle.core.remote_protocol import LicensingMode, Licensor
+
+    service = PlaybackService()
+    entry = await _session_with_titles(store, service, title_ids=("title-1", "title-2"))
+    entry.licensing = LicensingMode(Licensor.SERVER_CDM)
+    track1 = SimpleNamespace(id="trk-1", drm=None, data={})
+    track2 = SimpleNamespace(id="trk-2", drm=None, data={})
+    entry.tracks = {"trk-1": track1, "trk-2": track2}  # type: ignore[dict-item]
+    entry.tracks_by_title = {"title-1": {"trk-1": track1}, "title-2": {"trk-2": track2}}  # type: ignore[dict-item]
+
+    monkeypatch.setattr(handlers, "handle_proxy_license", lambda *a, **k: web.json_response({"license": "b2s="}))
+    monkeypatch.setattr(
+        server_keys, "resolve_batch", lambda *a, **k: server_keys.BatchKeys(keys={"trk-2": {"kid": "key"}})
+    )
+    monkeypatch.setattr(handlers, "request_policy", lambda _req: SimpleNamespace(allows=lambda *a: True))
+
+    handlers.license_response(
+        {"track_id": "trk-1", "challenge": "Qw==", "drm_type": "widevine", "mode": "proxy"},
+        entry,
+        "sess",
+        None,
+    )
+    handlers.license_response(
+        {"track_ids": ["trk-2"], "drm_type": "widevine", "mode": "server_cdm"},
+        entry,
+        "sess",
+        None,
+    )
+
+    await store.delete("sess")
+    await settled(store)
+
+    assert service.events == [
+        ("release", "title-1", "failed"),
+        ("release", "title-2", "failed"),
+        ("close",),
+    ]
+
+
+async def test_close_service_with_active_titles_is_idempotent(store: SessionStore) -> None:
+    service = PlaybackService()
+    entry = await _session_with_titles(store, service)
+
+    await handlers.session_tracks_handler({"title_id": "title-1"}, "sess")
+    entry.close_service()
+    entry.close_service()
+
+    assert service.events == [("release", "title-1", "failed"), ("close",)]

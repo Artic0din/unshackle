@@ -93,6 +93,8 @@ class SessionEntry:
     retired: bool = field(default=False, init=False, repr=False, compare=False)
     _close_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _service_closed: bool = field(default=False, init=False, repr=False, compare=False)
+    active_titles: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+    track_owners: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.input_bridge is not None:
@@ -110,6 +112,33 @@ class SessionEntry:
         title_tracks: dict[str, Track] = {str(t.id): t for t in [*tracks.videos, *tracks.audio, *tracks.subtitles]}
         self.tracks.update(title_tracks)
         self.tracks_by_title[title_id] = title_tracks
+        for track_id in title_tracks:
+            self.track_owners[track_id] = title_id
+
+    def mark_title_active(self, title_id: str, title: Any) -> None:
+        """Record a title that the client has started working on and not yet released."""
+        with self._close_lock:
+            if not self._service_closed:
+                self.active_titles[title_id] = title
+
+    def mark_track_active(self, track_id: str) -> None:
+        """Record the title that currently owns ``track_id`` as active."""
+        title_id = self.track_owners.get(track_id)
+        if title_id is None:
+            title_id = next(
+                (tid for tid, tracks_dict in reversed(list(self.tracks_by_title.items())) if track_id in tracks_dict),
+                None,
+            )
+        if title_id is None:
+            return
+        title = self.title_map.get(title_id)
+        if title is not None:
+            self.mark_title_active(title_id, title)
+
+    def clear_active_title(self, title_id: str) -> None:
+        """Forget a title the client has already released."""
+        with self._close_lock:
+            self.active_titles.pop(title_id, None)
 
     @contextlib.asynccontextmanager
     async def work(self) -> AsyncIterator[None]:
@@ -155,11 +184,25 @@ class SessionEntry:
         self.channel.end()
 
     def close_service(self) -> None:
-        """Close the service of the ended remote session at most once. An error is logged: the session is gone either way."""
+        """Release any active titles as failed and close the service of the ended remote session at most once."""
         with self._close_lock:
             if self._service_closed or self.service_instance is None:
                 return
             self._service_closed = True
+            remaining_titles = list(self.active_titles.items())
+            self.active_titles.clear()
+
+        release_playback = getattr(self.service_instance, "release_playback", None)
+        if callable(release_playback):
+            for title_id, title in remaining_titles:
+                try:
+                    release_playback(title, "failed")
+                except (Exception, SystemExit) as e:
+                    log.warning(
+                        f"Could not release the playback of {sanitize_log(title_id)} "
+                        f"for session {sanitize_log(self.session_id)}: {redact_all(str(e))}"
+                    )
+
         try:
             self.service_instance.close()
         except (Exception, SystemExit) as e:

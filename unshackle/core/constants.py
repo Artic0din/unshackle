@@ -6,6 +6,7 @@ if TYPE_CHECKING:
 
 DOWNLOAD_CANCELLED = Event()
 DOWNLOAD_LICENCE_ONLY = Event()
+DOWNLOAD_LICENSE_FIRST = Event()
 
 DEFAULT_SAMPLE = (120, 180)
 HTTP_LOGGERS = ("urllib3", "urllib3.connectionpool", "requests", "rnet", "httpx", "httpcore", "hpack", "h2")
