@@ -3291,6 +3291,7 @@ async def create_session(
     cache_data = data.get("cache", {})
     client = data.get("client")
     store = get_session_store()
+    service_instance: Any = None
     try:
         pending.require_live()
         service_instance, cookies, credential, launched_licensing = await asyncio.to_thread(build_service)
@@ -3322,6 +3323,11 @@ async def create_session(
             pending.refuse()
     except BaseException:
         entry = store.peek(session_id)
+        if service_instance is not None and (entry is None or entry.service_instance is not service_instance):
+            try:
+                await asyncio.to_thread(service_instance.close)
+            except (Exception, SystemExit):
+                pass
         if entry is None or entry.cache_tag != session_cache_tag:
             await SessionStore.remove_cache_dirs([session_cache_tag])
         raise

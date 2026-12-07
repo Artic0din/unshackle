@@ -260,3 +260,19 @@ async def test_graceful_shutdown_closes_sessions_before_disconnecting_tunnels(
     assert close_results == [200]
     assert hits == ["/release"]
     assert not tunnel.TUNNELS
+
+
+async def test_session_store_close_ends_pending_creations_and_refuses_new_sessions() -> None:
+    """In-flight session creations cannot register after SessionStore.close() begins."""
+    from unshackle.core.api.session_store import APIError, PendingCreate
+
+    store = SessionStore()
+    pending = PendingCreate("in-flight", "EXAMPLE", "alice", "127.0.0.1")
+
+    async with store.creating(pending):
+        await store.close()
+        assert pending.ended
+        with pytest.raises(APIError):
+            await store.create("EXAMPLE", object(), pending=pending)
+
+    assert store.peek("in-flight") is None

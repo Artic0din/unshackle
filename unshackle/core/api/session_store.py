@@ -260,6 +260,7 @@ class SessionStore:
         self._lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task | None = None
         self._logins: set[asyncio.Task[None]] = set()
+        self._closed = False
         self.draining = False
 
     @property
@@ -285,6 +286,9 @@ class SessionStore:
         """
         session_id = pending.session_id
         async with self._lock:
+            if self._closed:
+                pending.ended = True
+                pending.refuse()
             earlier = self._pending.get(session_id)
             for held in (earlier, self._sessions.get(session_id)):
                 if held is not None and not holds(held, pending.owner_key, pending.creator_ip):
@@ -340,6 +344,11 @@ class SessionStore:
         """
         ended_tags: list[str | None] = []
         async with self._lock:
+            if self._closed:
+                if pending is not None:
+                    pending.ended = True
+                    pending.refuse()
+                raise APIError(APIErrorCode.SESSION_NOT_FOUND, "The server is shutting down")
             if pending is not None:
                 pending.require_live()
                 session_id = pending.session_id
@@ -492,6 +501,9 @@ class SessionStore:
         the session by then, so the login task of create_session removes that cache directory again.
         """
         async with self._lock:
+            self._closed = True
+            for item in self._pending.values():
+                item.ended = True
             cache_tags = [self._retire(entry, None) for entry in list(self._sessions.values())]
         if cache_tags:
             log.info(f"Closed {len(cache_tags)} remote session(s) at shutdown")
