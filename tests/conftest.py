@@ -15,7 +15,7 @@ import pytest
 from unshackle.core import binaries, console, plugins, process_exit
 from unshackle.core import session as http_session
 from unshackle.core.config import config
-from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY, RunCancel
+from unshackle.core.constants import DOWNLOAD_LICENCE_ONLY, DOWNLOAD_LICENSE_FIRST, RunCancel
 from unshackle.core.drm import key_probe, verify
 from unshackle.core.providers import anilist
 from unshackle.core.proxies.proxy import CATALOGUES
@@ -114,6 +114,7 @@ def no_dl_run_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(verify, "DECRYPT_HOOK", None)
     monkeypatch.setattr(key_probe, "PROBE_HOOK", None)
     DOWNLOAD_LICENCE_ONLY.clear()
+    DOWNLOAD_LICENSE_FIRST.clear()
 
 
 @pytest.fixture(autouse=True)

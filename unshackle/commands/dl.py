@@ -47,6 +47,7 @@ from unshackle.core.constants import (
     DOWNLOAD_ALL_DRM,
     DOWNLOAD_CANCELLED,
     DOWNLOAD_LICENCE_ONLY,
+    DOWNLOAD_LICENSE_FIRST,
     AnyTrack,
     RunCancel,
     context_settings,
@@ -554,6 +555,7 @@ def license_before_download(
     The service gets no TRACK_DOWNLOADED event for a track that has no file yet.
     """
     DOWNLOAD_LICENCE_ONLY.set()
+    DOWNLOAD_LICENSE_FIRST.set()
     events.unsubscribe(events.Types.TRACK_DOWNLOADED, on_track_downloaded)
     try:
         download_tracks_in_passes(
@@ -564,6 +566,7 @@ def license_before_download(
             on_subtitle_skipped=lambda _: None,
         )
     finally:
+        DOWNLOAD_LICENSE_FIRST.clear()
         DOWNLOAD_LICENCE_ONLY.clear()
         events.subscribe(events.Types.TRACK_DOWNLOADED, on_track_downloaded)
 
