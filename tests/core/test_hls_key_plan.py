@@ -407,3 +407,86 @@ def test_license_later_attaches_alternate_drm_after_clearkey_lead_without_licenc
     assert isinstance(licensed_drm, Widevine)
     assert track_drm == [licensed_drm, matching]
     assert plan.track.drm == [lead_drm]
+
+
+def test_license_later_licenses_newly_added_alternate_when_primary_tag_is_reused(tmp_path: Path) -> None:
+    first_drm_span = LATER
+    second_drm_span = f"{pr_key_line(OTHER_KID)}\n{LATER}"
+    plan, _ = plan_of(playlist(AES_LEAD, first_drm_span, second_drm_span), cdm=cdm_type_stub("widevine"))
+    ctx, seen = _record_drm(tmp_path, plan.track)
+
+    DOWNLOAD_LICENCE_ONLY.set()
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        plan.license(ctx)
+        plan.license_later(ctx)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+        DOWNLOAD_LICENCE_ONLY.clear()
+
+    assert len(seen) == 2
+    assert [type(d) for d in seen[0][1]] == [Widevine]
+    assert [type(d) for d in seen[1][1]] == [Widevine, PlayReady]
+    assert seen[1][1][1].kids == [OTHER_KID]
+
+
+def test_switch_attaches_alternate_drm_under_all_drm_after_uri_lead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lead_drm = object()
+    real_get_drm = HLS.get_drm
+
+    def fake_get_drm(key: Any, session: Any = None, **kwargs: Any) -> Any:
+        if key.method == "AES-128":
+            return lead_drm
+        return real_get_drm(key, session, **kwargs)
+
+    monkeypatch.setattr(HLS, "get_drm", fake_get_drm)
+    matching = playready(OTHER_KID)
+    plan, _ = plan_of(playlist(AES_LEAD, LATER), cdm=cdm_type_stub("widevine"), drm=[matching])
+    ctx, seen = _record_drm(tmp_path, plan.track)
+    later_span = plan.spans[-1]
+    later_key = plan.keys[later_span.start]
+    assert later_key is not None
+    assert later_span.init_section is not None
+    map_data = (later_span.init_section, plan.read_init(later_span.init_section))
+
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        plan.license(ctx)
+        plan.switch(ctx, later_key, None, map_data)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+
+    assert len(seen) == 1
+    licensed_drm, track_drm = seen[0]
+    assert isinstance(licensed_drm, Widevine)
+    assert track_drm == [licensed_drm, matching]
+    assert plan.track.drm == [lead_drm]
+
+
+def test_license_later_scopes_multi_kid_inherited_session_drm_without_mutating_shared(tmp_path: Path) -> None:
+    from pywidevine.pssh import PSSH
+
+    shared = Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[KID, OTHER_KID]))
+    shared.content_keys = {KID: "11" * 16, OTHER_KID: "22" * 16}
+
+    later = f'#EXT-X-MAP:URI="b.mp4"\n{pr_key_line(OTHER_KID)}\n#EXTINF:6.0,\nseg.m4s\n'
+    plan, _ = plan_of(playlist(AES_LEAD, later), cdm=cdm_type_stub("playready"), drm=[shared])
+    ctx, seen = _record_drm(tmp_path, plan.track)
+
+    DOWNLOAD_LICENCE_ONLY.set()
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        plan.license(ctx)
+        plan.license_later(ctx)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+        DOWNLOAD_LICENCE_ONLY.clear()
+
+    assert len(seen) == 1
+    alt = seen[0][1][1]
+    assert alt is not shared
+    assert alt.own_kids() == [OTHER_KID]
+    assert shared._kid is None
+    assert shared.own_kids() == [KID, OTHER_KID]
