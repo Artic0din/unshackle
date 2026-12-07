@@ -19,6 +19,7 @@ import pytest
 import requests
 from pywidevine.pssh import PSSH
 
+from tests.core.key_resolver import MemoryVault, resolver, vaults_of
 from tests.core.test_all_drm import playready
 from tests.core.test_clearkey import encrypt as aes_cbc
 from tests.core.test_hls_licence_only_key_rotation import key_tag
@@ -27,7 +28,7 @@ from tests.core.test_resume_hls_integration import server as server  # noqa: F40
 from unshackle.core import binaries
 from unshackle.core.cdm.detect import cdm_type_stub
 from unshackle.core.config import config
-from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY
+from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY
 from unshackle.core.drm import ClearKey, Widevine
 from unshackle.core.manifests import hls as hls_module
 from unshackle.core.manifests.hls import HLS
@@ -1019,5 +1020,50 @@ def test_a_licence_only_uri_lead_clears_inherited_session_drm(
 
     assert licensed == [KID_B]
     assert seen_track_drm == [[]]
+    assert track.drm == []
+    assert "/gone" not in server.requests
+
+
+def test_a_licence_only_uri_lead_under_all_drm_licenses_matching_session_alternate_only(
+    server: Any, tmp_path: Path
+) -> None:
+    unrelated = playready(KID_A)
+    matching = playready(KID_B)
+    server.routes |= {"/init.mp4": INIT, "/media.m3u8": playlist({0: [GONE_AES], 3: [WV_B]}).encode()}
+    track = Audio(
+        url=f"http://127.0.0.1:{server.server_address[1]}/media.m3u8",
+        language="en",
+        descriptor=Track.Descriptor.HLS,
+        drm=[unrelated, matching],
+    )
+    licensed_systems: list[tuple[str, list[UUID]]] = []
+    keys = resolver(vaults_of(MemoryVault({}, no_push=True)), tag="EXAMPLE", cdm_only=True)
+
+    def fake_prepare(drm: Any, track_kid: UUID | None = None, **kwargs: Any) -> None:
+        licensed_systems.append((type(drm).__name__, list(drm.kids)))
+        drm.content_keys.update({kid: "01" * 16 for kid in drm.kids})
+
+    licence = keys._licence_all_drm
+
+    ctx = DownloadContext(
+        save_path=tmp_path / "out.bin",
+        save_dir=tmp_path / "seg",
+        progress=lambda **kw: None,
+        session=requests.Session(),
+        cdm=cdm_type_stub("widevine"),
+        license_widevine=lambda drm, track_kid=None: licence(
+            fake_prepare, track, False, drm, track_kid=track_kid, force=True
+        ),
+    )
+
+    DOWNLOAD_LICENCE_ONLY.set()
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        HLS.download_track(track, ctx)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+        DOWNLOAD_LICENCE_ONLY.clear()
+
+    assert licensed_systems == [("Widevine", [KID_B]), ("PlayReady", [KID_B])]
     assert track.drm == []
     assert "/gone" not in server.requests

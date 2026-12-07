@@ -9,10 +9,11 @@ from uuid import UUID
 import m3u8
 import pytest
 
+from tests.core.test_all_drm import playready, playready_object, widevine
 from tests.core.test_hls_kid_from_init import KEY_LINE, keyed_segment, no_kid_pssh, playlist
 from tests.core.test_hls_service_drm_keys import KID, OTHER_KID, SKD_KEY, encrypted_init
 from unshackle.core.cdm.detect import cdm_type_stub
-from unshackle.core.constants import DOWNLOAD_CANCELLED
+from unshackle.core.constants import DOWNLOAD_ALL_DRM, DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY
 from unshackle.core.drm import CustomDRM, PlayReady, Widevine, cenc
 from unshackle.core.manifests.hls import HLS
 from unshackle.core.manifests.hls_key_plan import HlsKeyPlan
@@ -30,11 +31,21 @@ def no_ffprobe(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cenc, "ffprobe", lambda data: {})
 
 
-def plan_of(text: str, cdm: Any = None, bridge: bool = False, skip: int = 0) -> tuple[HlsKeyPlan, list[str]]:
+def plan_of(
+    text: str,
+    cdm: Any = None,
+    bridge: bool = False,
+    skip: int = 0,
+    drm: list[Any] | None = None,
+) -> tuple[HlsKeyPlan, list[str]]:
     """The plan of `text` without its first `skip` segments, and the init segments it reads, in order of the first read."""
     manifest = m3u8.loads(text, uri="https://example.test/media.m3u8")
     track = Video(
-        url="https://example.test/media.m3u8", language="en", descriptor=Track.Descriptor.HLS, codec=Video.Codec.AVC
+        url="https://example.test/media.m3u8",
+        language="en",
+        descriptor=Track.Descriptor.HLS,
+        codec=Video.Codec.AVC,
+        drm=drm,
     )
     reads: list[str] = []
 
@@ -231,3 +242,168 @@ def test_a_key_tag_unshackle_cannot_use_is_refused_when_the_plan_is_built() -> N
 
     with pytest.raises(NotImplementedError, match="com.apple.streamingkeydelivery"):
         plan_of(text, cdm_type_stub("playready"))
+
+
+AES_LEAD = '#EXT-X-KEY:METHOD=AES-128,URI="https://example.invalid/k.bin"\n#EXTINF:6.0,\nlead.ts\n'
+IDENTITY_LEAD = (
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="https://example.invalid/k.bin",KEYFORMAT="identity"\n#EXTINF:6.0,\nlead.ts\n'
+)
+
+
+def pr_key_line(kid: UUID) -> str:
+    return (
+        '#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT="com.microsoft.playready",'
+        f'URI="data:text/plain;charset=UTF-16;base64,{playready_object(kid)}"'
+    )
+
+
+def _record_drm(tmp_path: Path, track: Track) -> tuple[DownloadContext, list[tuple[Any, list[Any]]]]:
+    seen: list[tuple[Any, list[Any]]] = []
+
+    def licence(drm: Any, track_kid: UUID | None = None) -> None:
+        seen.append((drm, list(track.drm or [])))
+
+    ctx = DownloadContext(
+        save_path=tmp_path / "video.mp4",
+        save_dir=tmp_path / "segments",
+        progress=lambda **_: None,
+        license_widevine=licence,
+        cdm=None,
+    )
+    return ctx, seen
+
+
+@pytest.mark.parametrize("lead", [AES_LEAD, IDENTITY_LEAD], ids=["aes-128", "identity-sample-aes"])
+@pytest.mark.parametrize(
+    "system, primary, alternate", [("widevine", Widevine, PlayReady), ("playready", PlayReady, Widevine)]
+)
+def test_license_later_attaches_span_alternate_drm_under_all_drm_after_uri_lead(
+    tmp_path: Path, lead: str, system: str, primary: type, alternate: type
+) -> None:
+    later = f"{pr_key_line(OTHER_KID)}\n{LATER}"
+    plan, _ = plan_of(playlist(lead, later), cdm=cdm_type_stub(system))
+    ctx, seen = _record_drm(tmp_path, plan.track)
+
+    DOWNLOAD_LICENCE_ONLY.set()
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        plan.license(ctx)
+        plan.license_later(ctx)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+        DOWNLOAD_LICENCE_ONLY.clear()
+
+    assert len(seen) == 1
+    licensed_drm, track_drm = seen[0]
+    assert isinstance(licensed_drm, primary)
+    assert [type(d) for d in track_drm] == [primary, alternate]
+    assert track_drm[1].kids == [OTHER_KID]
+    assert plan.track.drm == []
+
+
+@pytest.mark.parametrize("lead", [AES_LEAD, IDENTITY_LEAD], ids=["aes-128", "identity-sample-aes"])
+@pytest.mark.parametrize(
+    "system, primary, alternate_factory",
+    [("widevine", Widevine, playready), ("playready", PlayReady, widevine)],
+)
+def test_license_later_attaches_matching_inherited_session_drm_without_leaking_other_renditions(
+    tmp_path: Path, lead: str, system: str, primary: type, alternate_factory: Any
+) -> None:
+    unrelated = alternate_factory(KID)
+    matching = alternate_factory(OTHER_KID)
+    later = (
+        LATER if system == "widevine" else f'#EXT-X-MAP:URI="b.mp4"\n{pr_key_line(OTHER_KID)}\n#EXTINF:6.0,\nseg.m4s\n'
+    )
+    plan, _ = plan_of(playlist(lead, later), cdm=cdm_type_stub(system), drm=[unrelated, matching])
+    ctx, seen = _record_drm(tmp_path, plan.track)
+
+    DOWNLOAD_LICENCE_ONLY.set()
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        plan.license(ctx)
+        plan.license_later(ctx)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+        DOWNLOAD_LICENCE_ONLY.clear()
+
+    assert len(seen) == 1
+    licensed_drm, track_drm = seen[0]
+    assert isinstance(licensed_drm, primary)
+    assert track_drm == [licensed_drm, matching]
+    assert unrelated not in track_drm
+    assert plan.track.drm == []
+
+
+def test_license_later_does_not_leak_unrelated_session_drm_under_all_drm(tmp_path: Path) -> None:
+    unrelated = playready(KID)
+    plan, _ = plan_of(playlist(AES_LEAD, LATER), cdm=cdm_type_stub("widevine"), drm=[unrelated])
+    ctx, seen = _record_drm(tmp_path, plan.track)
+
+    DOWNLOAD_LICENCE_ONLY.set()
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        plan.license(ctx)
+        plan.license_later(ctx)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+        DOWNLOAD_LICENCE_ONLY.clear()
+
+    assert len(seen) == 1
+    licensed_drm, track_drm = seen[0]
+    assert isinstance(licensed_drm, Widevine)
+    assert track_drm == [licensed_drm]
+    assert plan.track.drm == []
+
+
+def test_license_later_isolates_alternate_drm_per_span(tmp_path: Path) -> None:
+    first_drm_span = f"{pr_key_line(KID)}\n{FIRST}"
+    second_drm_span = LATER
+    plan, _ = plan_of(playlist(AES_LEAD, first_drm_span, second_drm_span), cdm=cdm_type_stub("widevine"))
+    ctx, seen = _record_drm(tmp_path, plan.track)
+
+    DOWNLOAD_LICENCE_ONLY.set()
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        plan.license(ctx)
+        plan.license_later(ctx)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+        DOWNLOAD_LICENCE_ONLY.clear()
+
+    assert len(seen) == 2
+    assert [type(d) for d in seen[0][1]] == [Widevine, PlayReady]
+    assert seen[0][1][1].kids == [KID]
+    assert seen[1][1] == [seen[1][0]]
+    assert plan.track.drm == []
+
+
+def test_license_later_attaches_alternate_drm_after_clearkey_lead_without_licence_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lead_drm = object()
+    real_get_drm = HLS.get_drm
+
+    def fake_get_drm(key: Any, session: Any = None, **kwargs: Any) -> Any:
+        if key.method == "AES-128":
+            return lead_drm
+        return real_get_drm(key, session, **kwargs)
+
+    monkeypatch.setattr(HLS, "get_drm", fake_get_drm)
+    matching = playready(OTHER_KID)
+    unrelated = playready(KID)
+    plan, _ = plan_of(playlist(AES_LEAD, LATER), cdm=cdm_type_stub("widevine"), drm=[unrelated, matching])
+    ctx, seen = _record_drm(tmp_path, plan.track)
+
+    DOWNLOAD_ALL_DRM.set()
+    try:
+        plan.license(ctx)
+        assert plan.track.drm == [lead_drm]
+        plan.license_later(ctx)
+    finally:
+        DOWNLOAD_ALL_DRM.clear()
+
+    assert len(seen) == 1
+    licensed_drm, track_drm = seen[0]
+    assert isinstance(licensed_drm, Widevine)
+    assert track_drm == [licensed_drm, matching]
+    assert plan.track.drm == [lead_drm]
