@@ -175,10 +175,9 @@ class HlsKeyPlan:
         """The other DRM system for `span`: from its EXT-X-KEY tags, else inherited session DRM matching its KID."""
         if alternates := HLS.alternate_drm(span.keys, drm, self.session, kid):
             return alternates
-        span_kids = {kid} if kid else (set(drm.kids) if len(drm.kids) == 1 else set())
-        if not span_kids:
+        span_kid = kid or drm._kid or (drm.kids[0] if len(drm.kids) == 1 else None)
+        if span_kid is None:
             return []
-        span_kid = next(iter(span_kids))
         other_type = PlayReady if isinstance(drm, Widevine) else Widevine
         matched: list[DRM_T] = []
         for candidate in self.inherited_drm:
