@@ -766,7 +766,12 @@ class Video(Track):
         log = logging.getLogger("Video")
         try:
             cues = cea708.extract(self.path, declared)
-        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        except subprocess.TimeoutExpired as e:
+            log.warning(
+                f"Could not extract CEA-708 Closed Captions from {self.path.name}: timed out after {e.timeout}s"
+            )
+            return []
+        except (OSError, ValueError, subprocess.CalledProcessError) as e:
             log.warning(f"Could not extract CEA-708 Closed Captions from {self.path.name}: {e}")
             return []
         tracks = []
