@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from collections.abc import Iterable
 from contextlib import suppress
-from http.cookiejar import Cookie, CookieJar, MozillaCookieJar
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy, MozillaCookieJar
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -83,7 +83,7 @@ def load_cookie_file(cookie_file: Path) -> MozillaCookieJar:
 
 def parse_cookie_text(text: str, source: str) -> MozillaCookieJar:
     """Parse Netscape cookie text the way :func:`load_cookie_file` does; ``source`` names it in errors."""
-    cookie_jar = MozillaCookieJar()
+    cookie_jar = MozillaCookieJar(policy=DefaultCookiePolicy(blocked_domains=[LOCAL_STORAGE_DOMAIN]))
     cookie_data = text.splitlines(keepends=False)
     head = next((line.lstrip() for line in cookie_data if line.strip()), "")
     if head[:1] in ("[", "{"):
@@ -186,7 +186,7 @@ CookieKey = tuple[str, str, str]
 
 def is_local_storage(cookie: Cookie) -> bool:
     """Whether ``cookie`` carries a Firefox LocalStorage value, which no cookie file keeps."""
-    return getattr(cookie, "domain", None) == LOCAL_STORAGE_DOMAIN
+    return (getattr(cookie, "domain", None) or "").lower() == LOCAL_STORAGE_DOMAIN
 
 
 def drop_local_storage(cookie_jar: MozillaCookieJar) -> MozillaCookieJar:

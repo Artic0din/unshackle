@@ -14,9 +14,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+import requests
 import rnet
+from requests.cookies import create_cookie
 
-from unshackle.core.session import RnetCookieAdapter, RnetSession
+from unshackle.core.constants import LOCAL_STORAGE_DOMAIN
+from unshackle.core.session import RnetCookieAdapter, RnetSession, ServerExpiryJar
 
 pytestmark = pytest.mark.unit
 
@@ -474,3 +477,73 @@ def test_a_domain_server_cookie_leaves_the_parent_host_only_cookie_alone() -> No
 
     assert [(c.domain, c.path, c.name, c.value) for c in adapter.snapshot()] == [("example.com", "/", "sid", "host")]
     assert client.pushed == []
+
+
+def test_server_expiry_jar_keeps_local_storage_readable_without_sending_it() -> None:
+    jar = ServerExpiryJar()
+    jar.set_cookie(create_cookie("sid", "real", domain=".example.com"))
+    jar.set_cookie(create_cookie("token", "secret", domain=LOCAL_STORAGE_DOMAIN))
+
+    assert jar.get("token") == "secret"
+    assert jar.get("token", domain=LOCAL_STORAGE_DOMAIN) == "secret"
+    assert jar["token"] == "secret"
+
+    for url in (
+        "https://localstorage/",
+        "http://localstorage/",
+        "https://foo.localstorage/",
+        "http://foo.localstorage/",
+    ):
+        prep = requests.Request("GET", url).prepare()
+        prep.prepare_cookies(jar)
+        assert prep.headers.get("Cookie") is None
+
+    real_prep = requests.Request("GET", "https://www.example.com/").prepare()
+    real_prep.prepare_cookies(jar)
+    assert real_prep.headers.get("Cookie") == "sid=real"
+
+
+def test_rnet_cookie_adapter_keeps_local_storage_readable_without_pushing_to_client() -> None:
+    client = RecordingClient()
+    adapter = RnetCookieAdapter(client)
+    adapter.add(make_cookie("sid", "real", ".example.com"))
+    adapter.add(make_cookie("token", "secret", LOCAL_STORAGE_DOMAIN))
+
+    assert adapter.get("token") == "secret"
+    assert adapter.get("token", domain=LOCAL_STORAGE_DOMAIN) == "secret"
+    assert adapter["token"] == "secret"
+    assert "token" in adapter
+    assert client.pushed == [("https://example.com", "sid", "real")]
+
+    # A Set-Cookie response from a .localstorage host must not overwrite or expire the synthetic entry.
+    adapter.absorb(
+        SimpleNamespace(
+            url="https://foo.localstorage/login",
+            cookies=[rnet.Cookie("token", "evil", domain="localstorage", path="/")],
+        )
+    )
+    assert adapter.get("token", domain=LOCAL_STORAGE_DOMAIN) == "secret"
+
+
+def test_rnet_session_never_sends_or_exports_local_storage_cookies() -> None:
+    jar = CookieJar()
+    jar.set_cookie(create_cookie("sid", "real", domain=".example.com"))
+    jar.set_cookie(create_cookie("token", "secret", domain=LOCAL_STORAGE_DOMAIN))
+
+    session = RnetSession()
+    session.cookies.update(jar)
+
+    assert session.cookies.get("token") == "secret"
+    assert session.cookies.get("token", domain=LOCAL_STORAGE_DOMAIN) == "secret"
+
+    client = session.ensure_client()
+    for url in (
+        "https://localstorage/",
+        "http://localstorage/",
+        "https://foo.localstorage/",
+        "http://foo.localstorage/",
+    ):
+        assert client.get_cookies(url) is None
+    assert client.get_cookies("https://www.example.com/") == b"sid=real"
+
+    assert [(c.domain, c.name, c.value) for c in session.scoped_cookies()] == [(".example.com", "sid", "real")]

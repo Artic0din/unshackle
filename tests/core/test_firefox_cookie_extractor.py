@@ -11,9 +11,13 @@ import stat
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.request import Request as UrllibRequest
 
 import pytest
+import requests
 
+from unshackle.core.service import Service
+from unshackle.core.session import RnetSession
 from unshackle.core.utils import firefox_cookie_extractor as ff
 
 COOKIES = (
@@ -584,3 +588,52 @@ def test_snapshot_exhaustion_logs_warning(
         ff._snapshot_sqlite(src, dest)
 
     assert any("cookies.sqlite" in r.getMessage() and "snapshot attempts" in r.getMessage() for r in caplog.records)
+
+
+def test_local_storage_cookie_is_readable_but_never_sent_on_http_requests(profile: Path) -> None:
+    _write(profile / "cookies.sqlite", COOKIES, COOKIE_ROW, [("", "sid", "cookie", ".example.com")])
+    _lsng(profile, "https+++www.example.com", [("token", UTF8, PLAIN, b"ls-secret")])
+
+    jar = ff.get_firefox_cookies({"hosts": ["example.com"], "local_storage": True})
+    assert jar is not None
+
+    localstorage_urls = (
+        "https://localstorage/",
+        "http://localstorage/",
+        "https://foo.localstorage/",
+        "http://foo.localstorage/",
+    )
+
+    # Direct FirefoxCookieJar: never matches .localstorage hosts, still sends real cookies.
+    for url in localstorage_urls:
+        req = UrllibRequest(url)
+        jar.add_cookie_header(req)
+        assert req.get_header("Cookie") is None
+    real_req = UrllibRequest("https://www.example.com/")
+    jar.add_cookie_header(real_req)
+    assert real_req.get_header("Cookie") == "sid=cookie"
+
+    # Both plain requests.Session and Service.get_session() (ServerExpiryJar): lookup works, wire stays clean.
+    for session in (requests.Session(), Service.get_session()):
+        session.cookies.update(jar)
+        assert session.cookies.get("token") == "ls-secret"
+        assert session.cookies.get("token", domain=ff.LOCAL_STORAGE_DOMAIN) == "ls-secret"
+        assert session.cookies["token"] == "ls-secret"
+        for url in localstorage_urls:
+            prep = requests.Request("GET", url).prepare()
+            prep.prepare_cookies(session.cookies)
+            assert prep.headers.get("Cookie") is None
+        real_prep = requests.Request("GET", "https://www.example.com/").prepare()
+        real_prep.prepare_cookies(session.cookies)
+        assert real_prep.headers.get("Cookie") == "sid=cookie"
+
+    # RnetSession: lookup works, client jar never receives the synthetic LocalStorage entry.
+    rnet_session = RnetSession()
+    rnet_session.cookies.update(jar)
+    assert rnet_session.cookies.get("token") == "ls-secret"
+    assert rnet_session.cookies.get("token", domain=ff.LOCAL_STORAGE_DOMAIN) == "ls-secret"
+    assert rnet_session.cookies["token"] == "ls-secret"
+    client = rnet_session.ensure_client()
+    for url in localstorage_urls:
+        assert client.get_cookies(url) is None
+    assert client.get_cookies("https://www.example.com/") == b"sid=cookie"

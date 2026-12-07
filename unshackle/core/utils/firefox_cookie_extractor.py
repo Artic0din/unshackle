@@ -12,7 +12,7 @@ import sqlite3
 import tempfile
 import time
 from contextlib import closing
-from http.cookiejar import Cookie, CookieJar
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path, PurePath
 from urllib.parse import urlsplit
 
@@ -36,7 +36,7 @@ class FirefoxCookieJar(CookieJar):
     """
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(policy=DefaultCookiePolicy(blocked_domains=[LOCAL_STORAGE_DOMAIN]))
         self.local_storage: dict[str, dict[str, str]] = {}
 
 
@@ -398,8 +398,8 @@ def get_firefox_cookies(service_settings: dict) -> FirefoxCookieJar | None:
                         version=0,
                         name=key,
                         value=val,
-                        port=None,
-                        port_specified=False,
+                        port="none",
+                        port_specified=True,
                         domain=LOCAL_STORAGE_DOMAIN,
                         domain_specified=True,
                         domain_initial_dot=False,

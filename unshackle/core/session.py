@@ -16,7 +16,7 @@ from collections.abc import Iterator, MutableMapping
 from copy import copy
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from http.cookiejar import Cookie, CookieJar
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import ParseResult, urlencode, urlparse, urlsplit, urlunparse
@@ -28,6 +28,7 @@ from requests.cookies import RequestsCookieJar, create_cookie
 from requests.structures import CaseInsensitiveDict
 
 from unshackle.core.config import config
+from unshackle.core.constants import LOCAL_STORAGE_DOMAIN
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import get_debug_logger, log_event
 from unshackle.core.utils import run_proxy
@@ -334,6 +335,10 @@ class RnetSessionHeaders(CaseInsensitiveDict):
         self.rebuild()
 
 
+def _is_local_storage(cookie: Cookie) -> bool:
+    return (getattr(cookie, "domain", None) or "").lower() == LOCAL_STORAGE_DOMAIN
+
+
 class ServerExpiryJar(RequestsCookieJar):
     """A requests cookie jar that also keeps, in :attr:`server_expired`, the key of each cookie a response expired.
 
@@ -342,7 +347,7 @@ class ServerExpiryJar(RequestsCookieJar):
     """
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(policy=DefaultCookiePolicy(blocked_domains=[LOCAL_STORAGE_DOMAIN]))
         self.server_expired: set[tuple[str, str, str]] = set()
         self._reading: dict[int, str] = {}  # thread id: the effective host of the response that thread reads
 
@@ -405,7 +410,7 @@ class RnetCookieAdapter(MutableMapping):
 
     def push(self, cookie: Cookie) -> None:
         """Set *cookie* on the rnet client; before the client exists the store buffers it."""
-        if self._client is not None:
+        if self._client is not None and not _is_local_storage(cookie):
             try:
                 self._client.set_cookie(self.client_url(cookie), self.to_rnet(cookie))
             except Exception:
@@ -437,7 +442,7 @@ class RnetCookieAdapter(MutableMapping):
         HTTP session has requested, and every stored path of the cookie *name*.
         """
         cookies = self.snapshot()
-        hosts = {self.client_url(c) for c in cookies} | {"https://localhost"}
+        hosts = {self.client_url(c) for c in cookies if not _is_local_storage(c)} | {"https://localhost"}
         if self._session is not None:
             hosts |= set(self._session._origins)
         if domain is not None:
@@ -486,6 +491,8 @@ class RnetCookieAdapter(MutableMapping):
             if server_domain and host != server_domain and not host.endswith(f".{server_domain}"):
                 continue  # the client refuses a Domain the response host may not set
             for cookie in self.snapshot():
+                if _is_local_storage(cookie):
+                    continue
                 domain = cookie.domain or ""
                 if cookie.name != server_cookie.name or cookie.path != path or not domain:
                     continue
@@ -1125,6 +1132,8 @@ class RnetSession:
                 jar.set_cookie(create_cookie(name, value, domain=host))
                 hosts.setdefault(name, set()).add(host)
         for cookie in self.cookies.snapshot():
+            if _is_local_storage(cookie):
+                continue
             bare = (cookie.domain or "").lstrip(".")
             live = any(h == bare or h.endswith("." + bare) for h in hosts.get(cookie.name, ()))
             if not (live and cookie.path in ("", "/")):
