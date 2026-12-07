@@ -23,7 +23,7 @@ import socket
 import ssl
 import struct
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -320,6 +320,30 @@ def tunnel_proxy(tunnel_id: str, owner: str | None) -> str | None:
     """The loopback proxy URI for the tunnel ``tunnel_id`` that the caller owns, or None."""
     tunnel = TUNNELS.get(tunnel_id)
     return tunnel.proxy_uri if tunnel and tunnel.owner == owner else None
+
+
+@contextlib.contextmanager
+def keep_tunnels_readable() -> Iterator[None]:
+    """Keep active tunnel WebSockets readable while ``on_shutdown`` closes sessions.
+
+    aiohttp's ``BaseRunner.cleanup()`` calls ``pre_shutdown()`` before ``app.on_shutdown``,
+    setting ``protocol._close = True`` on every connection. ``RequestHandler.data_received()``
+    then drops incoming frames even on upgraded WebSockets, which would stall any service
+    ``close()`` hook that talks through a ``--local-proxy`` tunnel during shutdown.
+    """
+    protocols: list[Any] = []
+    for tunnel in list(TUNNELS.values()):
+        link = tunnel.link
+        req = getattr(link.ws, "_req", None) if link is not None else None
+        protocol = getattr(req, "protocol", None)
+        if protocol is not None and getattr(protocol, "_close", False) and not getattr(protocol, "_force_close", False):
+            protocol._close = False
+            protocols.append(protocol)
+    try:
+        yield
+    finally:
+        for protocol in protocols:
+            protocol._close = True
 
 
 async def close_tunnels(_: web.Application) -> None:

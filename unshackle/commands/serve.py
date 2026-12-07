@@ -58,7 +58,10 @@ class _MaskAccessKey(logging.Filter):
 
 
 def _install_session_store(app: web.Application) -> None:
-    """Start the remote session store's idle sweep with the app and close the store on cleanup.
+    """Start the remote session store's idle sweep with the app and close the store on shutdown.
+
+    Closing on shutdown ahead of ``close_tunnels`` lets service ``close()`` hooks reach a
+    ``--local-proxy`` tunnel before tunnels disconnect.
 
     aiohttp raises on each SIGTERM, and a second one would end the cleanup before it closes the store. After its cleanup
     it restores the default action, and so does the exit of Python for each Python handler: one more SIGTERM would then
@@ -80,14 +83,20 @@ def _install_session_store(app: web.Application) -> None:
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop_once)
         await session_store.start_cleanup_loop()
 
-    async def stop(_app: web.Application) -> None:
-        await session_store.close()
+    async def shutdown(_app: web.Application) -> None:
+        from unshackle.core.tunnel import keep_tunnels_readable
+
+        with keep_tunnels_readable():
+            await session_store.close()
+
+    async def cleanup(_app: web.Application) -> None:
         if stopping:
             asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     app.on_startup.append(start)
-    app.on_cleanup.append(stop)
+    app.on_shutdown.insert(0, shutdown)
+    app.on_cleanup.append(cleanup)
 
 
 def _install_service_refresh(app: web.Application) -> None:

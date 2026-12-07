@@ -189,3 +189,74 @@ async def test_close_service_is_idempotent(store: SessionStore) -> None:
     entry.close_service()
     entry.close_service()
     assert len(service.closes) == 1
+
+
+async def test_graceful_shutdown_closes_sessions_before_disconnecting_tunnels(
+    store: SessionStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.server
+    import socketserver
+
+    import requests
+    from aiohttp import web
+
+    from unshackle.commands.serve import _install_session_store
+    from unshackle.core import tunnel
+    from unshackle.core.api.routes import setup_routes
+
+    monkeypatch.setattr(tunnel, "is_public_ip", lambda _address: True)
+    monkeypatch.setattr(tunnel, "dialled_itself", lambda _writer: False)
+
+    hits: list[str] = []
+
+    class LeaseTarget(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            body = b"released"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    target = socketserver.ThreadingTCPServer(("127.0.0.1", 0), LeaseTarget)
+    threading.Thread(target=target.serve_forever, daemon=True).start()
+    target_port = target.server_address[1]
+
+    app = web.Application()
+    _install_session_store(app)
+    setup_routes(app, remote_only=True)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    client = tunnel.TunnelClient(f"http://127.0.0.1:{port}", {"X-Secret-Key": "alice"})
+    close_results: list[int | Exception] = []
+    try:
+        tunnel_id = await asyncio.to_thread(client.start)
+        proxy = tunnel.tunnel_proxy(tunnel_id, "alice")
+        assert proxy is not None
+
+        class LeaseService:
+            def close(self) -> None:
+                try:
+                    resp = requests.get(f"http://127.0.0.1:{target_port}/release", proxies={"all": proxy}, timeout=5)
+                    close_results.append(resp.status_code)
+                except Exception as exc:
+                    close_results.append(exc)
+
+        await store.create("EXAMPLE", LeaseService(), session_id="lease-session")
+
+        await asyncio.wait_for(runner.cleanup(), timeout=5)
+    finally:
+        await asyncio.to_thread(client.stop)
+        target.shutdown()
+        target.server_close()
+
+    assert close_results == [200]
+    assert hits == ["/release"]
+    assert not tunnel.TUNNELS
