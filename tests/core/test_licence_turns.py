@@ -56,8 +56,17 @@ def widevine(*kids: UUID) -> Widevine:
     return Widevine(pssh=PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=list(kids)))
 
 
-def prepare(keys: ContentKeyResolver, drm: Any, track_kid: UUID | None, table: Table, all_drm: bool = False) -> None:
-    keys.licence_for(SimpleNamespace(drm=[drm]), None, table, all_drm)(drm, track_kid=track_kid)
+def prepare(
+    keys: ContentKeyResolver,
+    drm: Any,
+    track_kid: UUID | None,
+    table: Table,
+    all_drm: bool = False,
+    require_all_kids: bool = False,
+) -> None:
+    keys.licence_for(SimpleNamespace(drm=[drm]), None, table, all_drm, require_all_kids=require_all_kids)(
+        drm, track_kid=track_kid
+    )
 
 
 def test_a_track_waiting_for_its_turn_sends_no_licence_after_a_failure(licences: Licences) -> None:
@@ -153,6 +162,43 @@ def test_a_held_track_key_needs_no_licence(licences: Licences) -> None:
 
     assert licences == []
     assert drm.content_keys == {KID_A: KEYS[KID_A]}
+
+
+def test_require_all_kids_licenses_missing_secondary_key_when_track_kid_is_cached(licences: Licences) -> None:
+    keys = resolver()
+    ContentKeyResolver.LICENSE_KEY_CACHE[KID_A] = KEYS[KID_A]
+    drm = widevine(KID_A, KID_B)
+
+    prepare(keys, drm, KID_A, key_table(), require_all_kids=True)
+
+    assert len(licences) == 1
+    assert drm.content_keys[KID_A] == KEYS[KID_A]
+    assert drm.content_keys[KID_B] == KEYS[KID_B]
+
+
+def test_require_all_kids_raises_when_secondary_key_licence_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Widevine, "get_content_keys", refuse_licence)
+    keys = resolver()
+    ContentKeyResolver.LICENSE_KEY_CACHE[KID_A] = KEYS[KID_A]
+
+    with pytest.raises(click.ClickException, match="^Licence request failed$"):
+        prepare(keys, widevine(KID_A, KID_B), KID_A, key_table(), require_all_kids=True)
+
+
+def test_require_all_kids_raises_when_licence_omits_secondary_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def only_primary(self: Widevine, **_: Any) -> None:
+        self.content_keys[KID_A] = KEYS[KID_A]
+
+    monkeypatch.setattr(Widevine, "get_content_keys", only_primary)
+    keys = resolver()
+    ContentKeyResolver.LICENSE_KEY_CACHE[KID_A] = KEYS[KID_A]
+
+    with pytest.raises(Widevine.Exceptions.CEKNotFound, match=KID_B.hex):
+        prepare(keys, widevine(KID_A, KID_B), KID_A, key_table(), require_all_kids=True)
 
 
 def test_force_licenses_a_held_track_key_again(licences: Licences) -> None:

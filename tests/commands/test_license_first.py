@@ -21,27 +21,43 @@ from unshackle.core.tracks import Audio, Chapters, Track, Tracks, Video
 pytestmark = pytest.mark.usefixtures("example_service")
 
 KIDS = {"video": UUID(int=1), "audio": UUID(int=2)}
+SECONDARY_VIDEO_KID = UUID(int=3)
 
 
 class Run:
     """One ``dl EXAMPLE`` run of a movie with an encrypted video and audio track; only the file fetch is fake."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refuse: str | None = None) -> None:
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        refuse: str | None = None,
+        *,
+        video_kids: list[UUID] | None = None,
+        cached_keys: dict[UUID, str] | None = None,
+        omit_kids: set[UUID] | None = None,
+    ) -> None:
         self.licences: list[str] = []
         self.fetched: list[str] = []
         self.downloaded: list[Path | None] = []
+        self.completed_keys: dict[str, dict[UUID, str]] = {}
         self.monkeypatch = monkeypatch
         self.tmp_path = tmp_path
         self.refuse = refuse
+        self.video_kids = video_kids or [KIDS["video"]]
+        self.cached_keys = dict(cached_keys or {})
+        self.omit_kids = set(omit_kids or ())
 
     def licence(self, *_: Any, challenge: bytes, track: Track, **__: Any) -> dict:
         self.licences.append(track.id)
         if track.id == self.refuse:
             raise click.ClickException(f"Licence refused for track {track.id}")
-        kid = KIDS[track.id]
+        track_kids = self.video_kids if track.id == "video" else [KIDS[track.id]]
         return {
             "keys": [
                 {"kty": "oct", "kid": b64url_encode_nopad(kid.bytes), "k": b64url_encode_nopad(bytes(range(1, 17)))}
+                for kid in track_kids
+                if kid not in self.omit_kids
             ]
         }
 
@@ -50,9 +66,9 @@ class Run:
         (output_dir / filename).write_bytes(b"media bytes")
         yield {"file_downloaded": output_dir / filename}
 
-    @staticmethod
-    def complete(track: Track, ctx: Any, drm: Any, **_: Any) -> None:
+    def complete(self, track: Track, ctx: Any, drm: Any, **_: Any) -> None:
         """Hand the fetched file to the track as decrypted, as the media bytes are not CENC."""
+        self.completed_keys[track.id] = dict(getattr(drm, "content_keys", {}))
         track.path = ctx.save_path
         track.drm = None
 
@@ -62,7 +78,8 @@ class Run:
             Audio(id_="audio", url="https://example.invalid/a.mp4", language="en", codec=Audio.Codec.AAC),
         )
         for track in tracks:
-            track.drm = [ClearKeyCENC(kids=[KIDS[track.id]])]
+            kids = self.video_kids if track.id == "video" else [KIDS[track.id]]
+            track.drm = [ClearKeyCENC(kids=kids)]
             track.downloader = self.fetch
         return tracks
 
@@ -81,7 +98,7 @@ class Run:
         patch(service, "on_track_downloaded", lambda _, track: self.downloaded.append(track.path))
         patch(Track, "get_key_id", lambda track, *a, **k: KIDS[track.id])
         patch(url, "complete_track", self.complete)
-        patch(ContentKeyResolver, "LICENSE_KEY_CACHE", {})
+        patch(ContentKeyResolver, "LICENSE_KEY_CACHE", dict(self.cached_keys))
         patch(dl_module.TitleMetadata, "search", lambda self, *a, **k: None)
         patch(dl_module.config, "key_vaults", [])
         patch(dl_module.config, "output_template", {"movies": "{title}"})
@@ -172,3 +189,77 @@ def test_the_licence_pass_does_not_end_the_progress_bar(cancelled: bool, shown: 
         DOWNLOAD_CANCELLED.clear()
 
     assert states == shown
+
+
+def test_license_first_refuses_before_download_when_secondary_advertised_key_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = Run(
+        monkeypatch,
+        tmp_path,
+        refuse="video",
+        video_kids=[KIDS["video"], SECONDARY_VIDEO_KID],
+        cached_keys={KIDS["video"]: "11" * 16, KIDS["audio"]: "22" * 16},
+    )
+
+    result = run("--license-first")
+
+    assert "Licence refused for track video" in result.output
+    assert result.exit_code == 1
+    assert run.licences == ["video"]
+    assert run.fetched == []
+
+
+def test_license_first_fails_before_download_when_secondary_advertised_key_is_omitted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = Run(
+        monkeypatch,
+        tmp_path,
+        video_kids=[KIDS["video"], SECONDARY_VIDEO_KID],
+        cached_keys={KIDS["video"]: "11" * 16, KIDS["audio"]: "22" * 16},
+        omit_kids={SECONDARY_VIDEO_KID},
+    )
+
+    result = run("--license-first")
+
+    assert SECONDARY_VIDEO_KID.hex in result.output
+    assert result.exit_code == 1
+    assert run.licences == ["video"]
+    assert run.fetched == []
+
+
+def test_license_first_fetches_secondary_advertised_key_once_and_reuses_it_on_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = Run(
+        monkeypatch,
+        tmp_path,
+        video_kids=[KIDS["video"], SECONDARY_VIDEO_KID],
+        cached_keys={KIDS["video"]: "11" * 16, KIDS["audio"]: "22" * 16},
+    )
+
+    result = run("--license-first")
+
+    assert result.exit_code == 0, result.output
+    assert run.licences == ["video"]
+    assert sorted(run.fetched) == ["Audio_audio.mp4", "Video_video.mp4"]
+    assert set(run.completed_keys["video"]) == {KIDS["video"], SECONDARY_VIDEO_KID}
+
+
+@pytest.mark.parametrize("extra_args", [(), ("--skip-dl",)], ids=["normal", "skip-dl"])
+def test_without_license_first_cached_primary_skips_secondary_advertised_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extra_args: tuple[str, ...]
+) -> None:
+    run = Run(
+        monkeypatch,
+        tmp_path,
+        refuse="video",
+        video_kids=[KIDS["video"], SECONDARY_VIDEO_KID],
+        cached_keys={KIDS["video"]: "11" * 16, KIDS["audio"]: "22" * 16},
+    )
+
+    result = run(*extra_args)
+
+    assert result.exit_code == 0, result.output
+    assert run.licences == []

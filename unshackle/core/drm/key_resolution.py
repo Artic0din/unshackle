@@ -140,15 +140,37 @@ class ContentKeyResolver:
         """The server key source's vault, which gets the proven content keys over --remote."""
         return self.source.server_vault if self.source else None
 
-    def licence_for(self, track: AnyTrack, title: Title_T, table: Table, all_drm: bool = False) -> partial:
+    def licence_for(
+        self,
+        track: AnyTrack,
+        title: Title_T,
+        table: Table,
+        all_drm: bool = False,
+        require_all_kids: bool = False,
+    ) -> partial:
         """The licence callback for ``track``: call it as ``fn(drm, track_kid=None)``.
 
         It gives the DRM its content keys and adds the key tree to ``table``. With ``all_drm`` it
-        licenses each DRM system the track offers.
+        licenses each DRM system the track offers. With ``require_all_kids`` it requests every
+        advertised KID on the DRM even when ``track_kid`` already has a content key.
         """
-        prepare = partial(self._prepare_drm, track=track, title=title, table=table, cdm_only=self.cdm_only)
+        prepare = partial(
+            self._prepare_drm,
+            track=track,
+            title=title,
+            table=table,
+            cdm_only=self.cdm_only,
+            require_all_kids=require_all_kids,
+        )
         if all_drm:
-            return partial(self._licence_all_drm, prepare, track, self.best_available, force=self.cdm_only)
+            return partial(
+                self._licence_all_drm,
+                prepare,
+                track,
+                self.best_available,
+                force=self.cdm_only,
+                require_all_kids=require_all_kids,
+            )
         return prepare
 
     def decrypt_verified(
@@ -639,11 +661,12 @@ class ContentKeyResolver:
         table: Table,
         cdm_only: bool,
         force: bool,
+        require_all_kids: bool = False,
     ) -> None:
         """Give a Widevine, PlayReady, ClearKey or plugin DRM its content keys: run cache, then key vaults, then ``get_keys``.
 
-        A held key for ``track_kid`` skips the licence, as the file is encrypted with that KID;
-        ``decrypt_verified`` licenses any other KID the file turns out to use.
+        A held key for ``track_kid`` skips the licence unless ``require_all_kids`` is set, as the file is
+        encrypted with that KID; ``decrypt_verified`` licenses any other KID the file turns out to use.
         ``force`` skips the run cache, so the licence runs again for each KID no vault answers.
         A licence can answer a KID with a blank or null key; a vault key for that KID wins.
         Every content key of the licence goes to the vaults and to the server key source's vault at once; those of a
@@ -701,7 +724,9 @@ class ContentKeyResolver:
                 show_error(msg)
                 raise drm.Exceptions.CEKNotFound(msg)
 
-            need_license = bool(missing) and (force or not track_kid or track_kid not in drm.content_keys)
+            need_license = bool(missing) and (
+                require_all_kids or force or not track_kid or track_kid not in drm.content_keys
+            )
             if need_license:
                 # force licenses again, so the turn takes no cached keys
                 self._take_licence_turn(licence_turn, drm, [] if force else all_kids, track, track_kid, cek_tree)
@@ -725,7 +750,11 @@ class ContentKeyResolver:
                 except DownloadCancelled:
                     raise
                 except Exception as e:
-                    if drm.content_keys and (track_kid in drm.content_keys if track_kid else self.source is None):
+                    if (
+                        not require_all_kids
+                        and drm.content_keys
+                        and (track_kid in drm.content_keys if track_kid else self.source is None)
+                    ):
                         self.log.warning(
                             f"Licence failed, using the {len(drm.content_keys)} known key(s): {redact_secrets(str(e))}"
                         )
@@ -771,8 +800,10 @@ class ContentKeyResolver:
                 if not needs_decode_check(drm):
                     self.vaults.licensed(licensed, track, self.server_vault)
 
-            if track_kid and track_kid not in drm.content_keys:
-                msg = f"No Content Key for KID {track_kid.hex} was returned in the License"
+            required_kids = [track_kid, *(k for k in all_kids if k != track_kid)] if require_all_kids else [track_kid]
+            missing_required = next((kid for kid in required_kids if kid and kid not in drm.content_keys), None)
+            if missing_required:
+                msg = f"No Content Key for KID {missing_required.hex} was returned in the License"
                 show_error(msg)
                 raise drm.Exceptions.CEKNotFound(msg)
 
@@ -847,6 +878,7 @@ class ContentKeyResolver:
         drm: DRM_T,
         track_kid: UUID | None = None,
         force: bool = False,
+        require_all_kids: bool = False,
     ) -> None:
         """License the track with each DRM system it offers, not only the one the downloader selected.
 
@@ -899,7 +931,8 @@ class ContentKeyResolver:
                 self.cdms.cdm = loaded_cdm
 
         track_keys = getattr(drm, "content_keys", {})
-        if error and (not track_keys or (track_kid and track_kid not in track_keys)):
+        needed = self._with_track_kid(drm, track_kid) if require_all_kids else ([track_kid] if track_kid else [])
+        if error and (not track_keys or any(kid not in track_keys for kid in needed)):
             raise error
 
     def _prepare_drm(
@@ -911,6 +944,7 @@ class ContentKeyResolver:
         track_kid: UUID | None = None,
         cdm_only: bool = False,
         force: bool = False,
+        require_all_kids: bool = False,
     ) -> None:
         """
         Prepare the DRM by getting decryption data like KIDs, Keys, and such.
@@ -940,21 +974,36 @@ class ContentKeyResolver:
                 vault_kids = self._with_track_kid(drm, track_kid)
                 self._take_known_keys(drm, vault_kids, track, track_kid, None, use_vaults=not cdm_only)
 
-                def missing_track_key() -> bool:
-                    return not drm.content_keys or bool(track_kid and track_kid not in drm.content_keys)
+                def missing_kids() -> list[UUID]:
+                    if require_all_kids:
+                        return [kid for kid in vault_kids if kid not in drm.content_keys]
+                    if not drm.content_keys:
+                        return vault_kids
+                    return [track_kid] if track_kid and track_kid not in drm.content_keys else []
 
-                if missing_track_key():
+                if not drm.content_keys or missing_kids():
                     self._take_licence_turn(licence_turn, drm, vault_kids, track, track_kid, None)
                 known_keys = set(drm.content_keys)
 
                 answer = HeldKeys()
-                if missing_track_key():
-                    server_keys = remote.license_track(track, drm, track_kid)
-                    if server_keys is None:
-                        licensed_locally = True
-                    else:
-                        answer = server_keys
-                        drm.content_keys.update(answer.keys)
+                needed_kids = missing_kids()
+                if not drm.content_keys or needed_kids:
+                    request_kids: list[UUID | None] = (
+                        list(needed_kids) if require_all_kids and needed_kids else [track_kid]
+                    )
+                    for req_kid in request_kids:
+                        if req_kid and req_kid in drm.content_keys:
+                            continue
+                        server_keys = remote.license_track(track, drm, req_kid)
+                        if server_keys is None:
+                            licensed_locally = True
+                            break
+                        answer = HeldKeys(
+                            keys={**answer.keys, **server_keys.keys},
+                            vault_kids=answer.vault_kids | server_keys.vault_kids,
+                            file_key=server_keys.file_key or answer.file_key,
+                        )
+                        drm.content_keys.update(server_keys.keys)
                 drop_null_keys(drm)
 
                 server_vault = remote.server_vault
@@ -987,8 +1036,10 @@ class ContentKeyResolver:
                     click.ClickException(f"The server sent no {drm_name} content key for track {track.id}"),
                     APIErrorCode.DRM_ERROR,
                 )
-            if track_kid and track_kid not in drm.content_keys:
-                msg = f"No Content Key for KID {track_kid.hex} was returned by the server CDM"
+            required_kids = [track_kid, *(k for k in vault_kids if k != track_kid)] if require_all_kids else [track_kid]
+            missing_required = next((kid for kid in required_kids if kid and kid not in drm.content_keys), None)
+            if missing_required:
+                msg = f"No Content Key for KID {missing_required.hex} was returned by the server CDM"
                 if isinstance(drm, PlayReady):
                     raise PlayReady.Exceptions.CEKNotFound(msg)
                 raise Widevine.Exceptions.CEKNotFound(msg)
@@ -1055,7 +1106,9 @@ class ContentKeyResolver:
             if local_drm is not None and local_drm is not drm:
                 assert not isinstance(local_drm, ClearKey)
                 # a mid-download handover leaves drm on the server's DRM system, and the caller decrypts with it
-                self._prepare_drm(local_drm, track, title, table, track_kid, cdm_only)
+                self._prepare_drm(
+                    local_drm, track, title, table, track_kid, cdm_only, require_all_kids=require_all_kids
+                )
                 with self.drm_lock(drm):
                     drm.content_keys.update(local_drm.content_keys)
                 return
@@ -1091,6 +1144,8 @@ class ContentKeyResolver:
             else:
                 certificate = partial(self.service.get_widevine_service_certificate, title=title, track=track)
                 get_keys = partial(drm.get_content_keys, cdm=track_cdm, licence=licence, certificate=certificate)
-            self._license_drm(drm, get_keys, track, title, track_kid, table, cdm_only, force)
+            self._license_drm(
+                drm, get_keys, track, title, track_kid, table, cdm_only, force, require_all_kids=require_all_kids
+            )
             if self.export:
                 self.export(title, track, drm)
