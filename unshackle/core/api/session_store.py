@@ -62,7 +62,6 @@ class SessionEntry:
     service_instance: Any
     titles: Any = None  # Titles_T from get_titles()
     title_map: dict[str, Any] = field(default_factory=dict)
-    active_titles: dict[str, Any] = field(default_factory=dict)
     current_title_id: str | None = None  # title the client last asked tracks for
     tracks: dict[str, Track] = field(default_factory=dict)
     served_keys: dict[str, tuple[str, str]] = field(
@@ -94,6 +93,8 @@ class SessionEntry:
     retired: bool = field(default=False, init=False, repr=False, compare=False)
     _close_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _service_closed: bool = field(default=False, init=False, repr=False, compare=False)
+    active_titles: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+    track_owners: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.input_bridge is not None:
@@ -111,26 +112,33 @@ class SessionEntry:
         title_tracks: dict[str, Track] = {str(t.id): t for t in [*tracks.videos, *tracks.audio, *tracks.subtitles]}
         self.tracks.update(title_tracks)
         self.tracks_by_title[title_id] = title_tracks
+        for track_id in title_tracks:
+            self.track_owners[track_id] = title_id
 
     def mark_title_active(self, title_id: str, title: Any) -> None:
         """Record a title that the client has started working on and not yet released."""
-        self.active_titles[title_id] = title
+        with self._close_lock:
+            if not self._service_closed:
+                self.active_titles[title_id] = title
 
     def mark_track_active(self, track_id: str) -> None:
-        """Record the title that owns ``track_id`` as active when the session knows it."""
-        for title_id, tracks_dict in self.tracks_by_title.items():
-            if track_id in tracks_dict and title_id in self.title_map:
-                self.active_titles[title_id] = self.title_map[title_id]
-                return
-        if self.current_title_id and self.current_title_id in self.title_map:
-            self.active_titles[self.current_title_id] = self.title_map[self.current_title_id]
-        elif self.title_map:
-            first_id = next(iter(self.title_map))
-            self.active_titles[first_id] = self.title_map[first_id]
+        """Record the title that currently owns ``track_id`` as active."""
+        title_id = self.track_owners.get(track_id)
+        if title_id is None:
+            title_id = next(
+                (tid for tid, tracks_dict in reversed(list(self.tracks_by_title.items())) if track_id in tracks_dict),
+                None,
+            )
+        if title_id is None:
+            return
+        title = self.title_map.get(title_id)
+        if title is not None:
+            self.mark_title_active(title_id, title)
 
     def clear_active_title(self, title_id: str) -> None:
         """Forget a title the client has already released."""
-        self.active_titles.pop(title_id, None)
+        with self._close_lock:
+            self.active_titles.pop(title_id, None)
 
     @contextlib.asynccontextmanager
     async def work(self) -> AsyncIterator[None]:
@@ -188,7 +196,7 @@ class SessionEntry:
         if callable(release_playback):
             for title_id, title in remaining_titles:
                 try:
-                    release_playback(title, outcome="failed")
+                    release_playback(title, "failed")
                 except (Exception, SystemExit) as e:
                     log.warning(
                         f"Could not release the playback of {sanitize_log(title_id)} "

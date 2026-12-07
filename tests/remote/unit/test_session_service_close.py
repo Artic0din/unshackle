@@ -396,7 +396,7 @@ async def test_normal_release_clears_active_title_so_retirement_does_not_double_
     assert service.events == [("release", "title-1", "completed"), ("close",)]
 
 
-async def test_failed_release_handler_still_clears_active_title_on_retirement(
+async def test_failed_release_handler_keeps_active_title_for_retirement_retry(
     store: SessionStore,
 ) -> None:
     service = PlaybackService(release_errors={"title-1": RuntimeError})
@@ -407,7 +407,37 @@ async def test_failed_release_handler_still_clears_active_title_on_retirement(
     await store.delete("sess")
     await settled(store)
 
-    assert service.events == [("release", "title-1", "completed"), ("close",)]
+    assert service.events == [
+        ("release", "title-1", "completed"),
+        ("release", "title-1", "failed"),
+        ("close",),
+    ]
+
+
+async def test_reused_track_id_across_episodes_does_not_reactivate_completed_episode(
+    store: SessionStore,
+) -> None:
+    from unshackle.core.tracks import Tracks, Video
+
+    service = PlaybackService()
+    entry = await _session_with_titles(store, service, title_ids=("ep-1", "ep-2"))
+
+    entry.add_tracks("ep-1", Tracks([Video(id_="v1", url="https://example.invalid/1.mp4", language="en")]))
+    entry.mark_track_active("v1")
+    await handlers.session_release_handler({"title_id": "ep-1", "outcome": "completed"}, "sess")
+
+    entry.add_tracks("ep-2", Tracks([Video(id_="v1", url="https://example.invalid/2.mp4", language="en")]))
+    entry.mark_track_active("v1")
+    await handlers.session_release_handler({"title_id": "ep-2", "outcome": "completed"}, "sess")
+
+    await store.delete("sess")
+    await settled(store)
+
+    assert service.events == [
+        ("release", "ep-1", "completed"),
+        ("release", "ep-2", "completed"),
+        ("close",),
+    ]
 
 
 @pytest.mark.parametrize("error", [RuntimeError, SystemExit], ids=["raises", "exits"])

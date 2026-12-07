@@ -4244,12 +4244,13 @@ async def session_release_handler(
         raise APIError(APIErrorCode.INVALID_INPUT, f"Title not found in session: {title_id}")
 
     async with session.work():
-        session.clear_active_title(title_id)
         try:
             await asyncio.to_thread(session.service_instance.release_playback, title, outcome)
         except (Exception, SystemExit) as e:
             log.warning(f"The service could not release the playback of {sanitize_log(title_id)}: {redact_all(str(e))}")
             return web.json_response({"released": False})
+        else:
+            session.clear_active_title(title_id)
         finally:
             session.touch()
     return web.json_response({"released": True})
