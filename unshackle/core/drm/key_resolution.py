@@ -1003,7 +1003,11 @@ class ContentKeyResolver:
                             vault_kids=answer.vault_kids | server_keys.vault_kids,
                             file_key=server_keys.file_key or answer.file_key,
                         )
-                        drm.content_keys.update(server_keys.keys)
+                        for k, v in server_keys.keys.items():
+                            if v and not all(c == "0" for c in v):
+                                drm.content_keys[k] = v
+                            else:
+                                drm.content_keys.setdefault(k, v)
                 drop_null_keys(drm)
 
                 server_vault = remote.server_vault
