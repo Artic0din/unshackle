@@ -95,6 +95,16 @@ class ClosedCaptionService(FakeService):
             "en",
             id="service1-only-falls-back-to-title-language",
         ),
+        pytest.param(
+            [
+                {"instream_id": "CC3", "language": "es"},
+                {"instream_id": "CC1", "language": "123!!"},
+            ],
+            "en",
+            "ja",
+            "en",
+            id="malformed-cc1-language-falls-back-to-title-language",
+        ),
     ],
 )
 def test_ccextractor_prefers_cc1_language_before_fallbacks(

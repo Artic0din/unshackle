@@ -118,6 +118,7 @@ from unshackle.core.utilities import (
     sdh_mode_filter,
     suggest_font_packages,
     time_elapsed_since,
+    valid_language,
 )
 from unshackle.core.utils import tags
 from unshackle.core.utils.bitrate import apply_real_bitrates, manifest_seconds, playlist_size
@@ -3096,10 +3097,10 @@ class dl:
                                 cc1_lang = (
                                     next(
                                         (
-                                            cc["language"]
+                                            tag
                                             for cc in video_track.closed_captions
                                             if (cc.get("instream_id") or "").strip().strip('"').upper() == "CC1"
-                                            and cc.get("language")
+                                            and (tag := valid_language(cc.get("language")))
                                         ),
                                         None,
                                     )
