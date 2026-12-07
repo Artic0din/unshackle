@@ -3532,6 +3532,7 @@ async def session_tracks_handler(
     try:
         service_instance = session.service_instance
         async with session.work():
+            session.mark_title_active(str(title_id), title)
             try:
                 tracks = await asyncio.to_thread(probed_tracks, service_instance, title)
             finally:
@@ -4043,6 +4044,9 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
         )
 
     if mode == "server_cdm" and track_ids:
+        for tid in track_ids:
+            if tid in session.tracks:
+                session.mark_track_active(tid)
         batch = server_keys.resolve_batch(session, track_ids, drm_type, session_policy(session, request))
         response = LicenseReply(keys=batch.keys)
         if batch.clear_tracks:
@@ -4073,6 +4077,7 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, reques
         )
 
     try:
+        session.mark_track_active(track_id)
         title = server_keys.find_title_for_track(track_id, session)
         service = session.service_instance
 
@@ -4239,6 +4244,7 @@ async def session_release_handler(
         raise APIError(APIErrorCode.INVALID_INPUT, f"Title not found in session: {title_id}")
 
     async with session.work():
+        session.clear_active_title(title_id)
         try:
             await asyncio.to_thread(session.service_instance.release_playback, title, outcome)
         except (Exception, SystemExit) as e:
