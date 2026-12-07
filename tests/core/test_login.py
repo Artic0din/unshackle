@@ -637,3 +637,19 @@ def test_named_profile_sign_in_does_not_revive_dangling_default_symlink(
     work_file = tmp_path / "EXAMPLE" / "work.txt"
     assert work_file.exists()
     assert _names(login.load_cookie_file(work_file)) == {"sid": "WORK_ONLY"}
+
+
+def test_parse_cookie_text_marks_legacy_localstorage_non_routable() -> None:
+    """Legacy .localstorage rows stay readable after copying into a plain requests.Session without being sent."""
+    import requests
+
+    jar = login.parse_cookie_text(
+        ".localstorage\tTRUE\t/\tFALSE\t0\tls_token\tsecret-token\n",
+        "legacy.txt",
+    )
+    session = requests.Session()
+    session.cookies.update(jar)
+
+    assert session.cookies.get("ls_token", domain=".localstorage") == "secret-token"
+    prepared = session.prepare_request(requests.Request("GET", "https://api.localstorage/path"))
+    assert "Cookie" not in prepared.headers

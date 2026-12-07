@@ -104,6 +104,10 @@ def parse_cookie_text(text: str, source: str) -> MozillaCookieJar:
         cookie_data[i] = prefix + "\t".join(line_data)
     cookie_data.insert(0, "# Netscape HTTP Cookie File")
     cookie_jar._really_load(StringIO("\n".join(cookie_data)), source, True, True)  # type: ignore[attr-defined]
+    for cookie in cookie_jar:
+        if is_local_storage(cookie):
+            cookie.port = "none"
+            cookie.port_specified = True
     if not len(cookie_jar):
         raise ValueError(f"{source} holds no cookies; export it again in Netscape format")
     return cookie_jar
