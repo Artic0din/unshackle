@@ -3099,7 +3099,7 @@ class dl:
                                         (
                                             tag
                                             for cc in video_track.closed_captions
-                                            if (cc.get("instream_id") or "").strip().strip('"').upper() == "CC1"
+                                            if (cc.get("instream_id") or "").strip().strip('"').strip().upper() == "CC1"
                                             and (tag := valid_language(cc.get("language")))
                                         ),
                                         None,

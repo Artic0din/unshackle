@@ -57,7 +57,7 @@ class ClosedCaptionService(FakeService):
         pytest.param(
             [
                 {"instream_id": "CC3", "language": "es"},
-                {"instream_id": ' "cc1" ', "language": "de"},
+                {"instream_id": ' " cc1 " ', "language": "de"},
             ],
             "en",
             "ja",
