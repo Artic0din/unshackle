@@ -2837,7 +2837,12 @@ class dl:
                         disk_check: DiskCheck | None,
                         licence_only: bool = False,
                     ) -> None:
-                        if licence_only and isinstance(track, Subtitle) and not track.drm:
+                        if (
+                            licence_only
+                            and isinstance(track, Subtitle)
+                            and not track.drm
+                            and track.descriptor in (Track.Descriptor.URL, Track.Descriptor.ISM)
+                        ):
                             return
                         # read before the download, whose decrypt of a held-key DRM clears track.drm
                         held = next((drm for drm in track.drm or [] if held_key(drm)), None)
