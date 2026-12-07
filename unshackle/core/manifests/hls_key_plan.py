@@ -203,10 +203,11 @@ class HlsKeyPlan:
 
     def _license_span(self, span: KeySpan | None, drm: DRM_T, ctx: DownloadContext, kid: UUID | None) -> None:
         if DOWNLOAD_ALL_DRM.is_set() and isinstance(drm, (Widevine, PlayReady)) and span is not None:
+            effective_kid = kid or drm._kid
             previous_drm = self.track.drm
-            self.track.drm = [drm, *self._alternate_drm(span, drm, kid)]
+            self.track.drm = [drm, *self._alternate_drm(span, drm, effective_kid)]
             try:
-                license_drm(self.track, drm, ctx, kid)
+                license_drm(self.track, drm, ctx, effective_kid)
             finally:
                 self.track.drm = previous_drm
         else:
